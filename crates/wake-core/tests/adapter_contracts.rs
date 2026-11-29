@@ -3416,9 +3416,11 @@ fn antigravity_transcripts_replace_index_cards() {
         sorted_links(adapter.as_ref()),
         vec![edge("antigravity:ag-3", "antigravity:ag-1")]
     );
-    // 同一个 id 的卡片与转录同时出现时,转录胜出
-    assert_eq!(adapter.dedup_rank(&refs[1].file_path), 0);
-    assert_eq!(adapter.dedup_rank(&refs[0].file_path), 1);
+    // 同一个 id 的完整转录(0) > 精简转录(1) > 索引卡片(2)
+    let full_path = t1.with_file_name("transcript_full.jsonl");
+    assert_eq!(adapter.dedup_rank(&full_path.to_string_lossy()), 0);
+    assert_eq!(adapter.dedup_rank(&refs[1].file_path), 1);
+    assert_eq!(adapter.dedup_rank(&refs[0].file_path), 2);
     // 子会话的转录与卡片都标成派出去的;没进索引的转录(ag-4)认不出,按用户的算
     let spawned = |ix: usize| adapter.parse_session(&refs[ix]).unwrap().meta.spawned;
     assert_eq!(

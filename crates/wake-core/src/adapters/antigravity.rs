@@ -14,16 +14,18 @@ use std::sync::Arc;
 /// - `~/.gemini/antigravity-cli/conversation_summaries.db`:跨端的会话索引(WAL)。只有元数据
 ///   ——标题在 preview 列(title 列常空)、时间、workspace、父会话、会话所在的 app 数据目录
 ///   (`app_data_dir`,老库没有这一列);正文另存为加密 .pb,读不到。
-/// - `<app 数据目录>/brain/<id>/.system_generated/logs/transcript.jsonl`:新版本写下的明文转录
-///   (桌面端 `~/.gemini/antigravity/brain`、IDE `~/.gemini/antigravity-ide/brain`、CLI
-///   `~/.gemini/antigravity-cli/brain`),用户贴图在同会话的 `.user_uploaded/media_<毫秒>.<ext>`。
+/// - `<app 数据目录>/brain/<id>/.system_generated/logs/transcript_full.jsonl`（以及精简版
+///   `transcript.jsonl`）:新版本写下的明文转录(桌面端 `~/.gemini/antigravity/brain`、IDE
+///   `~/.gemini/antigravity-ide/brain`、CLI `~/.gemini/antigravity-cli/brain`),用户贴图在同会话
+///   的 `.user_uploaded/media_<毫秒>.<ext>`。两份 JSONL 结构一致,但精简版会把较长的正文、
+///   思考和工具输出截断为 `<truncated N bytes>` 并记入 `truncated_fields`。
 ///   格式来自 PR #52(@iroha3)对桌面端与 IDE 真实数据的整理,CLI 那份由 PR #71(@dingtwo)
 ///   用真实转录核过同一形态;本机的 brain 目录还没有转录,未经真机验证。
 ///
-/// 两种都如实列出,同一会话转录与卡片的胜负交给 scanner 的副本裁决(`dedup_rank`:转录恒胜,
-/// 转录读不出时卡片接得住);转录的标题、工作区与来自哪一端仍以索引为准。索引里记了父会话
-/// (`parent_conversation_id`)的是派生出来的子会话,经 `parent_links` 挂到父会话下;
-/// `nesting_depth` 大于 0 却没记父会话的挂不上,不列。
+/// 完整转录、精简转录与卡片都如实列出,同一会话的胜负交给 scanner 的副本裁决(`dedup_rank`:
+/// 完整转录 > 精简转录 > 卡片,前者读不出时逐级回退);转录的标题、工作区与来自哪一端仍以索引
+/// 为准。索引里记了父会话(`parent_conversation_id`)的是派生出来的子会话,经 `parent_links`
+/// 挂到父会话下;`nesting_depth` 大于 0 却没记父会话的挂不上,不列。
 pub struct AntigravityAdapter {
     /// 会话索引;选中的自定义 location 不含它时为 None
     db: Option<PathBuf>,
@@ -37,8 +39,12 @@ const DB_FILE: &str = "conversation_summaries.db";
 /// 写 `brain` 的 app 数据目录(`~/.gemini` 下):桌面端、IDE 与 CLI(索引库也在 CLI 目录里;
 /// 索引的 `app_data_dir` 列记的就是这几个名字)
 const APP_DIRS: [&str; 3] = ["antigravity", "antigravity-ide", "antigravity-cli"];
-/// 会话目录里转录的相对路径
-const TRANSCRIPT: [&str; 3] = [".system_generated", "logs", "transcript.jsonl"];
+/// 会话目录里转录所在的相对子目录
+const TRANSCRIPT_DIR: [&str; 2] = [".system_generated", "logs"];
+/// 完整转录优先于精简转录(精简版会把长字段截断为 `<truncated N bytes>`)
+const TRANSCRIPT_FULL: &str = "transcript_full.jsonl";
+const TRANSCRIPT_COMPACT: &str = "transcript.jsonl";
+const TRANSCRIPT_FILES: [&str; 2] = [TRANSCRIPT_FULL, TRANSCRIPT_COMPACT];
 const ENCRYPTED_NOTE: &str =
     "Antigravity stores this conversation encrypted — only its summary is available in Wake.";
 
@@ -278,21 +284,30 @@ fn surface(app_dir: &str) -> Option<String> {
     (app_dir == "antigravity-ide").then(|| "IDE".to_string())
 }
 
+fn transcript_rank(path: &Path) -> Option<u8> {
+    match path.file_name().and_then(|n| n.to_str())? {
+        TRANSCRIPT_FULL => Some(0),
+        TRANSCRIPT_COMPACT => Some(1),
+        _ => None,
+    }
+}
+
 fn is_transcript(path: &str) -> bool {
-    Path::new(path).file_name().and_then(|n| n.to_str()) == Some(TRANSCRIPT[2])
+    transcript_rank(Path::new(path)).is_some()
 }
 
-/// 会话目录里转录的相对路径,按平台分隔符拼(写死 `/` 的话 Windows 上与 watcher 报来的
-/// 路径对不上)
-fn transcript_rel() -> PathBuf {
-    TRANSCRIPT.iter().collect()
+/// 会话目录里转录所在子目录的相对路径,按平台分隔符拼(写死 `/` 的话 Windows 上与 watcher
+/// 报来的路径对不上)
+fn transcript_dir_rel() -> PathBuf {
+    TRANSCRIPT_DIR.iter().collect()
 }
 
-/// `<brain>/<id>/.system_generated/logs/transcript.jsonl` → `<brain>/<id>`(形状不对给 None)
+/// `<brain>/<id>/.system_generated/logs/transcript[_full].jsonl` → `<brain>/<id>`(形状不对给 None)
 fn session_dir(transcript: &Path) -> Option<&Path> {
-    transcript
-        .ends_with(transcript_rel())
-        .then(|| transcript.ancestors().nth(TRANSCRIPT.len()))
+    transcript_rank(transcript)?;
+    let logs = transcript.parent()?;
+    logs.ends_with(transcript_dir_rel())
+        .then(|| logs.ancestors().nth(TRANSCRIPT_DIR.len()))
         .flatten()
 }
 
@@ -635,19 +650,22 @@ impl AgentAdapter for AntigravityAdapter {
         let index = self
             .known_index()
             .ok_or_else(|| anyhow!("cannot read the Antigravity conversation index"))?;
-        let rel = transcript_rel();
+        let logs_rel = transcript_dir_rel();
         let mut refs = Vec::new();
         for brain in &self.brains {
             let Ok(entries) = std::fs::read_dir(brain) else {
                 continue;
             };
-            refs.extend(
-                entries
-                    .flatten()
-                    .filter_map(|entry| transcript_ref(Some(&index), &entry.path().join(&rel))),
-            );
+            for entry in entries.flatten() {
+                let logs = entry.path().join(&logs_rel);
+                for file in TRANSCRIPT_FILES {
+                    if let Some(r) = transcript_ref(Some(&index), &logs.join(file)) {
+                        refs.push(r);
+                    }
+                }
+            }
         }
-        // 有转录的会话也照列卡片:scanner 按 dedup_rank 取转录,转录读不出时退回卡片
+        // 完整转录、精简转录与卡片都如实列出:scanner 按 dedup_rank 裁决,前者读不出时逐级回退
         if let Some(db) = &self.db {
             refs.extend(
                 index
@@ -713,9 +731,10 @@ impl AgentAdapter for AntigravityAdapter {
         })
     }
 
-    /// 同一会话的转录永远压过库里的卡片——卡片只是转录还没写出来时的占位
+    /// 同一会话的副本裁决:完整转录(0) > 精简转录(1) > 索引卡片(2)——完整版缺失或读不出时
+    /// 逐级回退,精简版后续更新也不会覆盖已入库的完整版
     fn dedup_rank(&self, path: &str) -> u8 {
-        u8::from(!is_transcript(path))
+        transcript_rank(Path::new(path)).unwrap_or(2)
     }
 
     /// 转录是整个会话目录(贴图、生成的产物都在里面),整目录进废纸篓;卡片是库里的行,
@@ -824,20 +843,28 @@ mod tests {
 
     #[test]
     fn transcript_paths_have_one_shape() {
-        let path: PathBuf = ["/h", ".gemini", "antigravity-ide", "brain", "abc"]
-            .iter()
-            .collect::<PathBuf>()
-            .join(transcript_rel());
         let session: PathBuf = ["/h", ".gemini", "antigravity-ide", "brain", "abc"]
             .iter()
             .collect();
-        assert_eq!(session_dir(&path), Some(session.as_path()));
-        assert_eq!(app_dir_of(&path), Some("antigravity-ide"));
+        let logs = session.join(transcript_dir_rel());
+        let full = logs.join(TRANSCRIPT_FULL);
+        let compact = logs.join(TRANSCRIPT_COMPACT);
+        for path in [&full, &compact] {
+            assert_eq!(session_dir(path), Some(session.as_path()));
+            assert_eq!(app_dir_of(path), Some("antigravity-ide"));
+            assert!(is_transcript(&path.to_string_lossy()));
+        }
+        assert_eq!(transcript_rank(&full), Some(0));
+        assert_eq!(transcript_rank(&compact), Some(1));
+        assert_eq!(session_dir(&logs.join("other.jsonl")), None);
         assert_eq!(
             session_dir(Path::new("/h/brain/abc/logs/transcript.jsonl")),
             None
         );
-        assert!(is_transcript(&path.to_string_lossy()));
+        assert_eq!(
+            session_dir(Path::new("/h/brain/abc/logs/transcript_full.jsonl")),
+            None
+        );
         assert!(!is_transcript(
             "/h/.gemini/antigravity-cli/conversation_summaries.db#abc"
         ));

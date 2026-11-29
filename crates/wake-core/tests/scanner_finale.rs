@@ -1926,6 +1926,96 @@ fn antigravity_transcript_takes_over_its_index_card() {
     assert_eq!(rows(), 1);
 }
 
+/// Antigravity 同一会话同时有 `transcript_full.jsonl` 与精简版 `transcript.jsonl`:
+/// 完整版恒胜(含老库已入库精简版后的升级),精简版后续更新不覆盖完整版;
+/// 完整版写坏或被删时回退精简版,整目录被删才退回索引卡片
+#[test]
+fn antigravity_full_transcript_outranks_compact() {
+    use wake_core::adapters::antigravity::AntigravityAdapter;
+    const KEY: &str = "antigravity:ag-full";
+    let home = tempfile::tempdir().unwrap();
+    let gemini = home.path().join(".gemini");
+    common::build_antigravity_index(
+        &gemini,
+        &[common::AgIndexRow {
+            id: "ag-full",
+            preview: "Dashboard buttons",
+            workspace: "/Users/tester/Github/dashboard",
+            app: "antigravity-ide",
+            ..Default::default()
+        }],
+    );
+    let adapters: Vec<Box<dyn AgentAdapter>> =
+        vec![AntigravityAdapter::new().with_custom_root(gemini.clone())];
+    let dir = tempfile::tempdir().unwrap();
+    let store = temp_store(dir.path());
+    let rows = || {
+        store
+            .list_sessions(&SessionFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .1
+    };
+
+    let brain = gemini.join("antigravity-ide").join("brain");
+    let compact = common::stage_antigravity_transcript(&brain, "ag-full", &[]);
+    let full = compact.with_file_name("transcript_full.jsonl");
+    let full_bytes = std::fs::read(&compact).unwrap();
+
+    // 1. 只有精简转录时,精简转录压过索引卡片
+    run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
+    let s = store.get_session(KEY).unwrap().expect("精简转录入库");
+    assert_eq!(s.file_path, compact.to_string_lossy());
+    assert_eq!(rows(), 1);
+
+    // 2. 完整转录写坏(一条消息都读不出):回退到精简转录,不掉回卡片
+    std::fs::write(&full, "{\"type\":\"USER_INPUT\",\"content\":\"trunc").unwrap();
+    run_scan(&adapters, &store, &Recorder::new(), false).unwrap();
+    let s = store.get_session(KEY).unwrap().expect("坏完整版回退精简版");
+    assert_eq!(s.file_path, compact.to_string_lossy());
+    assert_eq!(rows(), 1);
+
+    // 3. 完整转录写好:增量与全量扫描均自动升级为完整转录
+    std::fs::write(&full, &full_bytes).unwrap();
+    let full_ref = adapters[0].file_ref(&full).expect("完整转录是这个会话的");
+    scan_files(&adapters, &store, &Recorder::new(), vec![full_ref]);
+    let s = store.get_session(KEY).unwrap().expect("完整转录接替");
+    assert_eq!(s.file_path, full.to_string_lossy());
+    assert_eq!(rows(), 1);
+
+    run_scan(&adapters, &store, &Recorder::new(), false).unwrap();
+    let s = store.get_session(KEY).unwrap().unwrap();
+    assert_eq!(s.file_path, full.to_string_lossy());
+    assert_eq!(rows(), 1);
+
+    // 4. 精简转录后续更新(watcher 触发增量写入):不能覆盖已入库的完整转录
+    std::fs::write(&compact, &full_bytes).unwrap();
+    let compact_ref = adapters[0].file_ref(&compact).expect("精简转录仍可识别");
+    scan_files(&adapters, &store, &Recorder::new(), vec![compact_ref]);
+    let s = store.get_session(KEY).unwrap().unwrap();
+    assert_eq!(
+        s.file_path,
+        full.to_string_lossy(),
+        "精简转录更新不得覆盖完整转录"
+    );
+    assert_eq!(rows(), 1);
+
+    // 5. 删掉完整转录:回退到精简转录;整目录删掉:回退到索引卡片
+    std::fs::remove_file(&full).unwrap();
+    run_scan(&adapters, &store, &Recorder::new(), false).unwrap();
+    let s = store.get_session(KEY).unwrap().unwrap();
+    assert_eq!(s.file_path, compact.to_string_lossy());
+    assert_eq!(rows(), 1);
+
+    std::fs::remove_dir_all(brain.join("ag-full")).unwrap();
+    run_scan(&adapters, &store, &Recorder::new(), false).unwrap();
+    let s = store.get_session(KEY).unwrap().unwrap();
+    assert!(s.file_path.ends_with("#ag-full"));
+    assert_eq!(rows(), 1);
+}
+
 /// Antigravity 的父子关系记在整个 `.gemini` 共用的索引里,转录却可能归另一个只选了 brain
 /// 的 location:父子两条会话的转录都在那边时,报边的默认实例两头都不拥有,关系照样挂上
 ///(`parent_links_global`,Codex 那张总表的同一条兜底)
