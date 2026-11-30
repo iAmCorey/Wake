@@ -32,13 +32,14 @@ pub enum AgentId {
     MimoCode,
     DoubaoWork,
     QwenWork,
+    Finch,
 }
 
 impl AgentId {
     /// 全部 agent,**枚举声明序**(= Ord = 用户钉的侧栏展示序;面板成组、
     /// 表单下拉共用同一顺序)。曾误抄 create_adapters 的构造序,下拉与侧栏
     /// 排序当场对不上——契约测试现在卡它与 Ord 一致
-    pub const ALL: [AgentId; 26] = [
+    pub const ALL: [AgentId; 27] = [
         AgentId::ClaudeCode,
         AgentId::Codex,
         AgentId::Grok,
@@ -65,6 +66,7 @@ impl AgentId {
         AgentId::MimoCode,
         AgentId::DoubaoWork,
         AgentId::QwenWork,
+        AgentId::Finch,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -95,6 +97,7 @@ impl AgentId {
             AgentId::MimoCode => "mimo-code",
             AgentId::DoubaoWork => "doubao-work",
             AgentId::QwenWork => "qwenwork",
+            AgentId::Finch => "finch",
         }
     }
 
@@ -126,6 +129,7 @@ impl AgentId {
             "mimo-code" => Some(AgentId::MimoCode),
             "doubao-work" => Some(AgentId::DoubaoWork),
             "qwenwork" => Some(AgentId::QwenWork),
+            "finch" => Some(AgentId::Finch),
             _ => None,
         }
     }
@@ -161,6 +165,8 @@ impl AgentId {
             // 阿里的桌面 agent,app 里显示的名字是「千问办公」;与别家一样用拉丁字母,取包名
             // QwenWorkCN 的写法(Doubao Work 先例)。中文名在 parse_agent 里当别名认
             AgentId::QwenWork => "Qwen Work",
+            // 桌面 app,界面里就叫 Finch;与 ZCode 一样直接用 app 名
+            AgentId::Finch => "Finch",
         }
     }
 
@@ -279,6 +285,9 @@ impl AgentId {
             AgentId::DoubaoWork => "brands/doubao-work.png",
             // 官方 app 图标(QwenWorkCN.app 的 icon.icns),两模式通用,ZCode 同款
             AgentId::QwenWork => "brands/qwenwork.png",
+            // 官方 app 图标(Finch.app 的 icon.icns 导出的 256px 位图),深色底与浅色底都
+            // 自带白羽与描边,两模式通用
+            AgentId::Finch => "brands/finch.png",
         }
     }
 }

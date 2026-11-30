@@ -9,6 +9,7 @@ pub mod cursor_ide;
 pub mod devin;
 pub mod doubao;
 pub mod dsh;
+pub mod finch;
 pub mod gemini;
 pub mod grok;
 pub mod grok_bot;
@@ -429,6 +430,7 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(grok_bot::GrokBotAdapter::new()),
         Box::new(mimo::MimoAdapter::new()),
         Box::new(doubao::DoubaoAdapter::new()),
+        Box::new(finch::FinchAdapter::new()),
         // 千问办公一家两个数据源(Kilo 同款):现用的目录在前,前身 QoderWork 国内版的在后
         Box::new(qoder::QoderAdapter::qwenwork()),
         Box::new(qoder::QoderAdapter::qwenwork_legacy()),

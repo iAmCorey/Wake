@@ -211,6 +211,15 @@ pub const REMOTE_LAYOUTS: &[RemoteAgentLayout] = &[
         exclude: &[],
     },
     RemoteAgentLayout {
+        agent: AgentId::Finch,
+        // 只要会话转录:.finch 同层还有 auth/(凭证)、mcp/ 与 state/ 的 app.db(设置、Bot、
+        // 用量),都不在白名单里。标题与工作目录都在转录自己的事件里,pi/sessions.db 这个
+        // 索引库不拉(库变更本来也不在监听范围)
+        mount: ".finch/pi/sessions",
+        sync_paths: &[".finch/pi/sessions"],
+        exclude: &[],
+    },
+    RemoteAgentLayout {
         agent: AgentId::Zcode,
         // home 形态:cli/db/db.sqlite、v2/tasks-index.sqlite 与 cli/memories 全相对
         // 派生。只拉两个库文件 + 记忆目录(里面只有 Markdown)——凭证

@@ -37,6 +37,7 @@ export const AGENTS: Agent[] = [
   { id: 'mimo-code', name: 'MiMo Code', icon: 'mimo-code', color: '#FF6900', where: '~/.local/share/mimocode' },
   { id: 'doubao-work', name: 'Doubao Work', icon: 'doubao-work', color: '#367B7D', where: 'Doubao/<profile>/.doubao/agent_mode' },
   { id: 'qwenwork', name: 'Qwen Work', icon: 'qwenwork', color: '#0B8A4C', where: '~/.qwenworkcn/projects' },
+  { id: 'finch', name: 'Finch', icon: 'finch', color: '#1B9891', where: '~/.finch/pi/sessions' },
 ];
 
 export const AGENT_BY_ID = Object.fromEntries(AGENTS.map((a) => [a.id, a])) as Record<string, Agent>;

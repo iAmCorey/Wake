@@ -135,6 +135,9 @@ pub fn agent_series_color(agent: wake_core::models::AgentId) -> u32 {
         // app 图标的品牌绿 #00CB5E 离 Qoder 绿只有 ΔE00 6.1,压深一档:最近的 Qoder、Copilot
         // 都是 14.1
         QwenWork => 0x0B8A4C,
+        // app 图标的薄荷绿与 Pi、WorkBuddy、Qwen Work 三个绿都只有 ΔE00 3~7;压深转青一档,
+        // 最近的 Pi 11.1、第二近 11.2(与 Kilo、MiMo 的 11.7/11.9 同一量级)
+        Finch => 0x1B9891,
     }
 }
 
