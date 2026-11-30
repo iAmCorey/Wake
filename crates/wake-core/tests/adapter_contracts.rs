@@ -24,6 +24,7 @@ use wake_core::adapters::cursor_ide::CursorIdeAdapter;
 use wake_core::adapters::devin::DevinAdapter;
 use wake_core::adapters::doubao::DoubaoAdapter;
 use wake_core::adapters::dsh::DshAdapter;
+use wake_core::adapters::finch::FinchAdapter;
 use wake_core::adapters::gemini::GeminiAdapter;
 use wake_core::adapters::grok::GrokAdapter;
 use wake_core::adapters::grok_bot::GrokBotAdapter;
@@ -2727,6 +2728,115 @@ fn pi_parse_contract() {
             .tokens_used,
         s2.meta.tokens_used
     );
+}
+
+#[test]
+fn finch_parse_contract() {
+    setup();
+    let adapter = FinchAdapter::new();
+    let path = fixture("finch/pi/sessions/--Users-tester-Github-wakefx--/2026-11-20T10-00-00-000Z_7f7f0001-1111-4222-8333-444455556666.jsonl");
+    // file_ref 是公开 API:<timestamp>_<uuid>.jsonl 应剥出 uuid 作 native_id
+    let r = adapter.file_ref(&path).expect("finch file_ref");
+    assert_eq!(r.native_id, "7f7f0001-1111-4222-8333-444455556666");
+
+    let s = adapter.parse_session(&r).expect("finch parse_session");
+    let t = adapter
+        .parse_transcript(&r)
+        .expect("finch parse_transcript");
+
+    // 改名走 pi.session.name(后写),盖过更早的 finch.session_info
+    assert_eq!(s.meta.title, "二维码 useEffect 泄漏");
+    assert_eq!(s.meta.key, "finch:7f7f0001-1111-4222-8333-444455556666");
+    // cwd 来自 header,不反推有损编码的目录名
+    assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(s.meta.project_name, "wakefx");
+    assert_eq!(s.meta.model.as_deref(), Some("deepseek-v4.1-flash"));
+    // 被重新生成掉的那条 assistant 不在当前分支上:它的 usage 不算
+    assert_eq!(s.meta.tokens_used, Some(4242 + 430));
+    assert_eq!(t.meta.tokens_used, s.meta.tokens_used);
+    assert_eq!(s.meta.message_count, 3);
+    assert_eq!(s.meta.created_at, 1795168800000);
+    assert_eq!(s.meta.updated_at, 1795168812500);
+    assert_eq!(s.meta.source, None);
+    // wibble 事件计 unknown;value/list/usage 是已知运行时状态,不计
+    assert_eq!(s.unknown_line_count, 1);
+
+    // 当前分支:user → assistant(thinking + toolCall,末尾合并进同一条)
+    // → compaction 摘要 → assistant;链外的 e4 不出现在转录里
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::CompactSummary),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    let a = &t.mainline[1];
+    // 这一轮只有 thinking 与工具调用,正文为空
+    assert!(a.text.is_empty());
+    assert_eq!(a.thinking.as_deref(), Some("先找 QrScanner 的挂载点。"));
+    assert_eq!(a.tool_calls.len(), 1);
+    assert_eq!(a.tool_calls[0].name, "bash");
+    assert!(a.tool_calls[0]
+        .output
+        .as_deref()
+        .unwrap_or_default()
+        .contains("QrScanner"));
+    assert!(!a.tool_calls[0].is_error);
+    assert!(t.mainline[2].text.contains("补 QrScanner 的 resize 清理"));
+    assert_eq!(
+        s.units.iter().map(|u| u.seq).collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
+
+    // 会话内 fork:header 的 parentSessionId + finch.session_fork_committed 截点
+    let fork_path = fixture("finch/pi/sessions/--Users-tester-Github-wakefx--/2026-11-21T09-00-00-000Z_7f7f0002-aaaa-4bbb-8ccc-ddddeeeeffff.jsonl");
+    let fr = adapter.file_ref(&fork_path).expect("finch fork file_ref");
+    let fs = adapter
+        .parse_session(&fr)
+        .expect("finch fork parse_session");
+    let ft = adapter
+        .parse_transcript(&fr)
+        .expect("finch fork parse_transcript");
+    // 分支自己没起过名:标题回退首条自己的提问,不是复制来的父会话那句话
+    assert_eq!(
+        fs.meta.title,
+        "接着刚才的修复,把 resize 监听改成 AbortController"
+    );
+    // 创建时间是分出分支的时刻,复制来的历史不把它推到父会话的旧时间
+    assert_eq!(fs.meta.created_at, 1795251600000);
+    // 用量只算分支自己的(复制来的 4242 已经算在父会话上)
+    assert_eq!(fs.meta.tokens_used, Some(400));
+    // 复制来的两条 Text 折成一条 Meta 标记,分支自己的两句照常
+    assert_eq!(
+        roles_kinds(&ft.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert!(ft.mainline[0].text.contains("2 messages"));
+    assert!(ft.mainline[0]
+        .text
+        .contains("inherited from the parent session"));
+    assert_eq!(fs.meta.message_count, 2);
+
+    // 父会话 id 写在子会话自己的首行里:关系按会话 key 报,父会话可以单独删
+    let rooted = adapter.with_custom_root(fixture("finch"));
+    assert_eq!(rooted.homes(), vec![fixture("finch")]);
+    assert_eq!(
+        sorted_links(rooted.as_ref()),
+        vec![(
+            "finch:7f7f0002-aaaa-4bbb-8ccc-ddddeeeeffff".to_string(),
+            "finch:7f7f0001-1111-4222-8333-444455556666".to_string(),
+        )]
+    );
+    assert!(adapter.child_outlives_parent(&fork_path.to_string_lossy()));
+    assert!(!adapter.child_outlives_parent(&path.to_string_lossy()));
+    // fork 是用户自己分出去的分支,不是 agent 派出去的子会话
+    assert!(!fs.meta.spawned);
 }
 
 #[test]

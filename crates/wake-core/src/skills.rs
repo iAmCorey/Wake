@@ -364,7 +364,9 @@ fn user_dirs(agent: AgentId) -> Option<UserDirs> {
         | AgentId::Copilot
         // HERMES_HOME 与各 profile 各一个
         | AgentId::Hermes
-        | AgentId::Openclaw => FromHome("skills"),
+        | AgentId::Openclaw
+        // Finch 的用户级 skill 在 `~/.finch/skills`(手装的与小程序带的都在这里)
+        | AgentId::Finch => FromHome("skills"),
         // 每个工作区一个
         AgentId::CraftAgents => FromHome("workspaces/*/skills"),
         // 新版桌面端 / IDE、CLI,与旧版(本机还有)
@@ -412,6 +414,7 @@ fn project_dirs(agent: AgentId) -> &'static [&'static str] {
         AgentId::Devin => &[".devin/skills"],
         AgentId::Kilo => &[".kilo/skills"],
         AgentId::MimoCode => &[".mimocode/skills"],
+        AgentId::Finch => &[".finch/skills"],
         AgentId::Openclaw
         | AgentId::CraftAgents
         | AgentId::Kimi

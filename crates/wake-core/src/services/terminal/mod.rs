@@ -167,6 +167,9 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::MimoCode => Some("mimo"),
         // 豆包工作是豆包电脑版里的模式,没有命令行
         AgentId::DoubaoWork => None,
+        // Finch 只有桌面 app(会话在 app 里续,`finch://open?id=` 是 app 内深链、
+        // 不是终端命令),不画 Open In
+        AgentId::Finch => None,
     }
 }
 
@@ -250,6 +253,8 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         AgentId::MimoCode => Some((vec!["--session".into(), id.into()], true)),
         // 豆包工作:只有桌面 app,没有能按会话接着聊的命令或深链——不画 Open In
         AgentId::DoubaoWork => None,
+        // Finch 同理:只有桌面 app,`finch://open?id=` 只打开 app 内的会话
+        AgentId::Finch => None,
         // Kiro / Gemini CLI 没有按会话 id 续会话的形制
         AgentId::Kiro | AgentId::Gemini => None,
     }
