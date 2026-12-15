@@ -498,6 +498,160 @@ pub fn doubao_user_data(home: &Path) -> PathBuf {
     }
 }
 
+/// Alma:userData 下的 `chat_threads.db`(合成,列取真库 0.4.2687 的子集)加一张缓存里的图片。
+/// 单独摆:cli / mcp / remote_sync 也用 stage_sidecars,不往它们的索引里塞会话。返回库的路径。
+/// - `alma-main`:项目工作区;`activePath` 选的是编辑后那一支(u1 → a1 → u2b → a2b),编辑前的追问、
+///   它的回答与重新生成的那一版(同一个 slot_id)都不在路径上,用量也不算;u1 带一张缓存里的图,
+///   a1 有思考、两个工具调用(一个出错)、一段 data-* 界面状态
+/// - `alma-branch`:从 alma-main 分出来的线程,开头两条是复制来的(metadata 带指回原线程的 slotId)
+/// - `alma-run`:后台转交出去的任务(personalRun,记了父线程),在内置 Default 工作区
+/// - `alma-cron`:定时任务开的线程(标题 "⏰ Cron:" 开头)
+/// - `alma-session`:Alma 单建的对话目录(is_session)、还叫 "New Chat"、没有 activePath(按时间全列),
+///   夹着一条 Task 子代理的消息(parent_tool_call_id)
+/// - `alma-incog`:无痕,不列;`alma-empty`:没有消息,不列
+pub fn stage_alma(home: &Path) -> PathBuf {
+    let data = electron_user_data(home, "alma");
+    fs::create_dir_all(data.join("gallery_cache")).expect("mkdir alma gallery cache");
+    fs::write(
+        data.join("gallery_cache").join("upload-fixture.png"),
+        b"\x89PNG\r\n\x1a\nfixture",
+    )
+    .expect("write alma gallery image");
+    let db = data.join("chat_threads.db");
+    build_alma_db(&db, &data.join("workspaces").join("default"));
+    db
+}
+
+pub fn build_alma_db(path: &Path, default_workspace: &Path) {
+    let conn = rusqlite::Connection::open(path).expect("create alma fixture db");
+    conn.execute_batch(
+        r#"
+        CREATE TABLE workspaces (
+            id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL,
+            is_temporary INTEGER NOT NULL DEFAULT 0, show_in_list INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            is_worktree INTEGER NOT NULL DEFAULT 0, is_session INTEGER NOT NULL DEFAULT 0,
+            remote_host_id TEXT, archived_at TEXT
+        );
+        CREATE TABLE chat_threads (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT,
+            is_generating BOOLEAN DEFAULT FALSE, reasoning_effort TEXT DEFAULT 'medium',
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            is_favorited INTEGER DEFAULT 0, is_incognito INTEGER DEFAULT 0,
+            workspace_id TEXT, parent_thread_id TEXT
+        );
+        CREATE TABLE chat_messages (
+            id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT, slot_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL, timestamp TEXT NOT NULL,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            parent_tool_call_id TEXT
+        );
+        CREATE TABLE usage_records (
+            id TEXT PRIMARY KEY, message_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+            model TEXT, provider_id TEXT, date TEXT NOT NULL,
+            input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+            total_tokens INTEGER DEFAULT 0, timestamp TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE providers (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, api_key TEXT NOT NULL
+        );
+        INSERT INTO providers VALUES ('codex-acp', 'Codex CLI (ACP)', 'acp', 'not-a-real-key');
+        INSERT INTO workspaces (id, path, name, created_at, updated_at, is_session) VALUES
+            ('ws-proj', '/Users/tester/Github/wakefx', 'wakefx', '2026-12-14T08:00:00.000Z', '2026-12-14T08:00:00.000Z', 0),
+            ('ws-chat', '/Users/tester/Documents/Alma/2026-12-14/chat-x', 'Alma chat', '2026-12-14T08:00:00.000Z', '2026-12-14T08:00:00.000Z', 1);
+        INSERT INTO chat_threads (id, title, model, metadata, created_at, updated_at, is_incognito, workspace_id, parent_thread_id) VALUES
+            ('alma-main', 'Alma 扫码修复', 'codex-acp:gpt-6.3-astra',
+             '{"activePath":["alma-main--u1","alma-main--a1","alma-main--u2b","alma-main--a2b"],"_activePathRebuilt":true,"autoTitle":"Alma 扫码修复"}',
+             '2026-12-14T09:00:00.000Z', '2026-12-14T09:10:00.000Z', 0, 'ws-proj', NULL),
+            ('alma-branch', 'Branch of Alma 扫码修复 - 编辑后的追问', 'codex-acp:gpt-6.3-astra',
+             '{"branchOf":"alma-main","activePath":["alma-branch--c1","alma-branch--c2","alma-branch--n1","alma-branch--n2"]}',
+             '2026-12-14T09:20:00.000Z', '2026-12-14T09:21:10.000Z', 0, 'ws-proj', 'alma-main'),
+            ('alma-run', '整理今天的邮件', 'codex-acp:gpt-6.3-astra',
+             '{"personalRun":{"runId":"run-1","kind":"dispatch","parentThreadId":"alma-main"}}',
+             '2026-12-14T09:30:00.000Z', '2026-12-14T09:30:20.000Z', 0, 'ws-default', 'alma-main'),
+            ('alma-cron', '⏰ Cron: Check in', 'codex-acp:gpt-6.3-astra', '{}',
+             '2026-12-14T09:40:00.000Z', '2026-12-14T09:40:30.000Z', 0, 'ws-default', NULL),
+            ('alma-session', 'New Chat', 'codex-acp:gpt-6.3-astra', '{}',
+             '2026-12-14T09:50:00.000Z', '2026-12-14T09:50:30.000Z', 0, 'ws-chat', NULL),
+            ('alma-incog', '无痕的对话', 'codex-acp:gpt-6.3-astra', '{}',
+             '2026-12-14T10:00:00.000Z', '2026-12-14T10:00:30.000Z', 1, NULL, NULL),
+            ('alma-empty', 'New Chat', NULL, '{"activePath":[]}',
+             '2026-12-14T10:10:00.000Z', '2026-12-14T10:10:00.000Z', 0, NULL, NULL);
+        INSERT INTO chat_messages (id, thread_id, parent_id, slot_id, depth, message, timestamp, metadata, created_at, updated_at, parent_tool_call_id) VALUES
+            ('alma-main--u1', 'alma-main', NULL, 'alma-main--u1', 0,
+             '{"id":"u1","role":"user","parts":[{"type":"text","text":"Alma 看看二维码为什么闪退"},{"type":"file","mediaType":"image/png","filename":"shot.png","url":"http://localhost:23001/api/gallery/cache/upload-fixture.png"}]}',
+             '2026-12-14T09:00:01.000Z', '{"source":"app"}', '2026-12-14T09:00:01.000Z', '2026-12-14T09:00:01.000Z', NULL),
+            ('alma-main--a1', 'alma-main', 'alma-main--u1', 'alma-main--a1', 1,
+             '{"id":"a1","role":"assistant","parts":[{"type":"step-start"},{"type":"reasoning","text":"先看组件源码","state":"done"},{"type":"text","text":"我先查一下。","state":"done"},{"type":"tool-Bash","toolCallId":"call_1","state":"output-available","input":{"command":"rg useEffect src"},"output":"src/Qr.tsx:12"},{"type":"dynamic-tool","toolName":"mcp_search","toolCallId":"call_2","state":"output-error","input":{"q":"qr"},"errorText":"timeout"},{"type":"data-status","data":{"phase":"done"}},{"type":"text","text":"是依赖数组的问题。","state":"done"}]}',
+             '2026-12-14T09:00:10.000Z', '{"turnEndReason":"end_turn"}', '2026-12-14T09:00:10.000Z', '2026-12-14T09:00:11.000Z', NULL),
+            ('alma-main--u2', 'alma-main', 'alma-main--a1', 'alma-main--u2', 2,
+             '{"id":"u2","role":"user","parts":[{"type":"text","text":"编辑前的追问"}]}',
+             '2026-12-14T09:05:00.000Z', '{}', '2026-12-14T09:05:00.000Z', '2026-12-14T09:05:00.000Z', NULL),
+            ('alma-main--a2', 'alma-main', 'alma-main--u2', 'alma-main--a2', 3,
+             '{"id":"a2","role":"assistant","parts":[{"type":"text","text":"编辑前的回答"}]}',
+             '2026-12-14T09:05:10.000Z', '{}', '2026-12-14T09:05:10.000Z', '2026-12-14T09:05:10.000Z', NULL),
+            ('alma-main--a2r', 'alma-main', 'alma-main--u2', 'alma-main--a2', 3,
+             '{"id":"a2r","role":"assistant","parts":[{"type":"text","text":"重新生成的回答"}]}',
+             '2026-12-14T09:06:00.000Z', '{}', '2026-12-14T09:06:00.000Z', '2026-12-14T09:06:00.000Z', NULL),
+            ('alma-main--u2b', 'alma-main', 'alma-main--a1', 'alma-main--u2', 2,
+             '{"id":"u2b","role":"user","parts":[{"type":"text","text":"编辑后的追问"}]}',
+             '2026-12-14T09:08:00.000Z', '{}', '2026-12-14T09:08:00.000Z', '2026-12-14T09:08:00.000Z', NULL),
+            ('alma-main--a2b', 'alma-main', 'alma-main--u2b', 'alma-main--a2b', 3,
+             '{"id":"a2b","role":"assistant","parts":[{"type":"step-start"},{"type":"text","text":"编辑后的回答"}]}',
+             '2026-12-14T09:08:10.000Z', '{}', '2026-12-14T09:08:10.000Z', '2026-12-14T09:10:00.000Z', NULL),
+            ('alma-branch--c1', 'alma-branch', NULL, NULL, 0,
+             '{"id":"c1","role":"user","parts":[{"type":"text","text":"Alma 看看二维码为什么闪退"}]}',
+             '2026-12-14T09:20:00.001Z', '{"source":"app","slotId":"alma-main--u1","depth":0,"versionIndex":0,"versionCount":1}', '2026-12-14T09:20:00.001Z', '2026-12-14T09:20:00.001Z', NULL),
+            ('alma-branch--c2', 'alma-branch', 'alma-branch--c1', NULL, 1,
+             '{"id":"c2","role":"assistant","parts":[{"type":"text","text":"是依赖数组的问题。"}]}',
+             '2026-12-14T09:20:00.002Z', '{"usage":{"totalTokens":100},"slotId":"alma-main--a1","depth":1,"versionIndex":0,"versionCount":1}', '2026-12-14T09:20:00.002Z', '2026-12-14T09:20:00.002Z', NULL),
+            ('alma-branch--n1', 'alma-branch', 'alma-branch--c2', 'alma-branch--n1', 2,
+             '{"id":"n1","role":"user","parts":[{"type":"text","text":"分支里的新问题"}]}',
+             '2026-12-14T09:21:00.000Z', '{"source":"app"}', '2026-12-14T09:21:00.000Z', '2026-12-14T09:21:00.000Z', NULL),
+            ('alma-branch--n2', 'alma-branch', 'alma-branch--n1', 'alma-branch--n2', 3,
+             '{"id":"n2","role":"assistant","parts":[{"type":"text","text":"分支里的回答"}]}',
+             '2026-12-14T09:21:10.000Z', '{}', '2026-12-14T09:21:10.000Z', '2026-12-14T09:21:10.000Z', NULL),
+            ('alma-run--r1', 'alma-run', NULL, 'alma-run--r1', 0,
+             '{"id":"r1","role":"user","parts":[{"type":"text","text":"整理今天的邮件"}]}',
+             '2026-12-14T09:30:01.000Z', '{}', '2026-12-14T09:30:01.000Z', '2026-12-14T09:30:01.000Z', NULL),
+            ('alma-run--r2', 'alma-run', 'alma-run--r1', 'alma-run--r2', 1,
+             '{"id":"r2","role":"assistant","parts":[{"type":"text","text":"已整理。"}]}',
+             '2026-12-14T09:30:20.000Z', '{}', '2026-12-14T09:30:20.000Z', '2026-12-14T09:30:20.000Z', NULL),
+            ('alma-cron--k1', 'alma-cron', NULL, 'alma-cron--k1', 0,
+             '{"id":"k1","role":"user","parts":[{"type":"text","text":"Check in: anything new?"}]}',
+             '2026-12-14T09:40:01.000Z', '{}', '2026-12-14T09:40:01.000Z', '2026-12-14T09:40:01.000Z', NULL),
+            ('alma-cron--k2', 'alma-cron', 'alma-cron--k1', 'alma-cron--k2', 1,
+             '{"id":"k2","role":"assistant","parts":[{"type":"text","text":"No updates."}]}',
+             '2026-12-14T09:40:30.000Z', '{}', '2026-12-14T09:40:30.000Z', '2026-12-14T09:40:30.000Z', NULL),
+            ('alma-session--s1', 'alma-session', NULL, 'alma-session--s1', 0,
+             '{"id":"s1","role":"user","parts":[{"type":"text","text":"会话目录里的第一句"}]}',
+             '2026-12-14T09:50:01.000Z', '{}', '2026-12-14T09:50:01.000Z', '2026-12-14T09:50:01.000Z', NULL),
+            ('alma-session--sub1', 'alma-session', NULL, NULL, 0,
+             '{"id":"sub1","role":"user","parts":[{"type":"text","text":"子代理收到的任务"}]}',
+             '2026-12-14T09:50:05.000Z', '{}', '2026-12-14T09:50:05.000Z', '2026-12-14T09:50:05.000Z', 'call_9'),
+            ('alma-session--s2', 'alma-session', 'alma-session--s1', 'alma-session--s2', 1,
+             '{"id":"s2","role":"assistant","parts":[{"type":"text","text":"会话目录里的回答"}]}',
+             '2026-12-14T09:50:30.000Z', '{}', '2026-12-14T09:50:30.000Z', '2026-12-14T09:50:30.000Z', NULL),
+            ('alma-incog--i1', 'alma-incog', NULL, 'alma-incog--i1', 0,
+             '{"id":"i1","role":"user","parts":[{"type":"text","text":"无痕里说的话"}]}',
+             '2026-12-14T10:00:01.000Z', '{}', '2026-12-14T10:00:01.000Z', '2026-12-14T10:00:01.000Z', NULL);
+        INSERT INTO usage_records (id, message_id, thread_id, model, provider_id, date, input_tokens, output_tokens, total_tokens, timestamp, created_at) VALUES
+            ('ur-1', 'alma-main--a1', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 90, 10, 100, '2026-12-14T09:00:10.000Z', '2026-12-14T09:00:10.000Z'),
+            ('ur-2', 'alma-main--a2', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 900, 100, 1000, '2026-12-14T09:05:10.000Z', '2026-12-14T09:05:10.000Z'),
+            ('ur-3', 'alma-main--a2r', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 1900, 100, 2000, '2026-12-14T09:06:00.000Z', '2026-12-14T09:06:00.000Z'),
+            ('ur-4', 'alma-main--a2b', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 280, 20, 300, '2026-12-14T09:08:10.000Z', '2026-12-14T09:08:10.000Z'),
+            ('ur-5', 'alma-branch--n2', 'alma-branch', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 45, 5, 50, '2026-12-14T09:21:10.000Z', '2026-12-14T09:21:10.000Z');
+        "#,
+    )
+    .expect("populate alma fixture db");
+    conn.execute(
+        "INSERT INTO workspaces (id, path, name, created_at, updated_at) VALUES
+            ('ws-default', ?1, 'Default', '2026-12-14T08:00:00.000Z', '2026-12-14T08:00:00.000Z')",
+        [default_workspace.to_string_lossy()],
+    )
+    .expect("insert alma default workspace");
+}
+
 /// 豆包工作:检入的明文树(两个用过任务模式的 profile)原样拷进用户数据目录,另放一个不是
 /// profile 的 Chromium 目录。返回用户数据目录
 pub fn stage_doubao(home: &Path) -> PathBuf {

@@ -1,5 +1,5 @@
 //! macOS 平台原语:AppleScript/`open` 驱动的终端与 Finder、Finder 废纸篓、
-//! 深链目标(Kooky、Claude Desktop、Codex Desktop)。接口与 linux.rs 同形,
+//! 深链目标(Kooky、Claude Desktop、Codex Desktop、Alma)。接口与 linux.rs 同形,
 //! 策略(dir/file 分发、路径过滤、线程化)在 mod.rs,这里只做动作本身。
 
 use super::{
@@ -48,6 +48,9 @@ pub enum TerminalApp {
     /// codex://threads/<uuid> 打开本地会话(路由 kind "localConversation",
     /// desktop 的 threads 表与 CLI 共库、行内 rollout_path 即 CLI 文件)。
     CodexDesktop,
+    /// Alma(bundle id com.yetone.alma):`alma://thread/<id>` 在 app 里打开那个线程(包内
+    /// server.mjs 给 agent 的说明里写着这条深链)。Alma 没有续会话的命令,这是它唯一的目标
+    AlmaDesktop,
 }
 
 impl TerminalApp {
@@ -60,6 +63,7 @@ impl TerminalApp {
             TerminalApp::Kooky => "Kooky",
             TerminalApp::ClaudeDesktop => "Claude Desktop",
             TerminalApp::CodexDesktop => "Codex Desktop",
+            TerminalApp::AlmaDesktop => "Alma",
         }
     }
 
@@ -73,6 +77,7 @@ impl TerminalApp {
             TerminalApp::Kooky => "kooky",
             TerminalApp::ClaudeDesktop => "claude-desktop",
             TerminalApp::CodexDesktop => "codex-desktop",
+            TerminalApp::AlmaDesktop => "alma",
         }
     }
 
@@ -82,6 +87,7 @@ impl TerminalApp {
     pub fn brand_icon(&self) -> Option<&'static str> {
         match self {
             TerminalApp::CodexDesktop => Some("brands/codex.png"),
+            TerminalApp::AlmaDesktop => Some("brands/alma.png"),
             _ => None,
         }
     }
@@ -99,6 +105,7 @@ impl TerminalApp {
             // Codex desktop 的 app 名不固定:有的机器上与旧版 ChatGPT 同名(旧版改叫
             // ChatGPT Classic),有的仍叫 Codex.app(PR #55),两个都试、靠 bundle id 区分
             TerminalApp::CodexDesktop => &["/Applications/ChatGPT.app", "/Applications/Codex.app"],
+            TerminalApp::AlmaDesktop => &["/Applications/Alma.app"],
         };
         let home = dirs::home_dir().unwrap_or_default().join("Applications");
         for c in candidates {
@@ -122,6 +129,7 @@ impl TerminalApp {
         let marker: &[u8] = match self {
             TerminalApp::ClaudeDesktop => b"com.anthropic.claudefordesktop",
             TerminalApp::CodexDesktop => b"com.openai.codex",
+            TerminalApp::AlmaDesktop => b"com.yetone.alma",
             _ => return true,
         };
         std::fs::read(app.join("Contents/Info.plist"))
@@ -145,8 +153,34 @@ pub(super) fn deep_link_resume(
         TerminalApp::Kooky => Some(launch_kooky(meta, env)),
         TerminalApp::ClaudeDesktop => Some(launch_claude_desktop(meta)),
         TerminalApp::CodexDesktop => Some(launch_desktop_id(&meta.id, "codex://threads/", term)),
+        TerminalApp::AlmaDesktop => {
+            Some(open_deep_link(format!("alma://thread/{}", meta.id), term))
+        }
         _ => None,
     }
+}
+
+/// 桌面 app 的深链打开的是哪家 agent 的会话(不经它的命令行);终端与 Kooky 给 None。哪个 app 认
+/// 哪家只写在这里:`terminals_for` 的筛选、没有续会话命令的家能列哪些目标都从它来
+fn app_agent(term: TerminalApp) -> Option<AgentId> {
+    match term {
+        TerminalApp::ClaudeDesktop => Some(AgentId::ClaudeCode),
+        TerminalApp::CodexDesktop => Some(AgentId::Codex),
+        TerminalApp::AlmaDesktop => Some(AgentId::Alma),
+        _ => None,
+    }
+}
+
+/// 不靠 agent 的命令就能打开会话的目标(各家桌面 app 的深链)。没有续会话命令的家(Alma)只列这些
+pub(super) fn opens_without_cli(term: TerminalApp) -> bool {
+    app_agent(term).is_some()
+}
+
+/// 本机装着能直接打开这家会话的桌面 app:只看进程内缓存的已装列表,不 stat——详情页每帧都问
+pub(super) fn has_app_for(agent: AgentId) -> bool {
+    installed_terminals()
+        .iter()
+        .any(|term| app_agent(*term) == Some(agent))
 }
 
 /// Shell 类目标的命令注入分发(深链目标已被 deep_link_resume 拦下,
@@ -157,7 +191,10 @@ pub(super) fn launch_shell(term: TerminalApp, command: &str) -> anyhow::Result<(
         TerminalApp::ITerm => launch_iterm(command),
         TerminalApp::Warp => launch_warp(command),
         TerminalApp::Ghostty => launch_ghostty(command),
-        TerminalApp::Kooky | TerminalApp::ClaudeDesktop | TerminalApp::CodexDesktop => {
+        TerminalApp::Kooky
+        | TerminalApp::ClaudeDesktop
+        | TerminalApp::CodexDesktop
+        | TerminalApp::AlmaDesktop => {
             anyhow::bail!("{} is a deep-link target", term.display_name())
         }
     }
@@ -272,9 +309,7 @@ pub fn terminals_for(agent: AgentId, env: &[EnvVar]) -> Vec<TerminalApp> {
         .copied()
         .filter(|t| match t {
             TerminalApp::Kooky => kooky_speaks(agent, env),
-            TerminalApp::ClaudeDesktop => env.is_empty() && agent == AgentId::ClaudeCode,
-            TerminalApp::CodexDesktop => env.is_empty() && agent == AgentId::Codex,
-            _ => true,
+            term => app_agent(*term).is_none_or(|owner| owner == agent && env.is_empty()),
         })
         .collect()
 }
@@ -291,6 +326,7 @@ pub fn installed_terminals() -> &'static [TerminalApp] {
             TerminalApp::Kooky,
             TerminalApp::ClaudeDesktop,
             TerminalApp::CodexDesktop,
+            TerminalApp::AlmaDesktop,
             TerminalApp::ITerm,
             TerminalApp::Warp,
             TerminalApp::Ghostty,
@@ -658,7 +694,11 @@ fn launch_desktop_id(id: &str, prefix: &str, term: TerminalApp) -> ResumeOutcome
             )),
         };
     }
-    let url = format!("{prefix}{id}");
+    open_deep_link(format!("{prefix}{id}"), term)
+}
+
+/// `open <url>` 交给注册了 scheme 的 app。id 已经由 `resume_session_in` 按 `is_resume_id` 卡过
+fn open_deep_link(url: String, term: TerminalApp) -> ResumeOutcome {
     let ok = Command::new("open")
         .arg(&url)
         .output()
@@ -852,8 +892,24 @@ mod tests {
             TerminalApp::Kooky,
             TerminalApp::ClaudeDesktop,
             TerminalApp::CodexDesktop,
+            TerminalApp::AlmaDesktop,
         ] {
             assert!(launch_shell(term, "echo hi").is_err());
         }
+    }
+
+    /// 没有续会话命令的 Alma 只认自己的桌面 app;别家的桌面 app 不收 Alma 的会话
+    #[test]
+    fn only_alma_opens_alma_threads() {
+        assert!(opens_without_cli(TerminalApp::AlmaDesktop));
+        assert!(!opens_without_cli(TerminalApp::Terminal));
+        assert!(!opens_without_cli(TerminalApp::Kooky));
+        assert!(terminals_for(AgentId::Alma, &[])
+            .into_iter()
+            .filter(|t| opens_without_cli(*t))
+            .all(|t| t == TerminalApp::AlmaDesktop));
+        assert!(!terminals_for(AgentId::Codex, &[]).contains(&TerminalApp::AlmaDesktop));
+        // 没有续会话命令、也没有自家 app 的家
+        assert!(!has_app_for(AgentId::DoubaoWork));
     }
 }

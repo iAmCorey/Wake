@@ -65,6 +65,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 | MiMo Code | `~/.local/share/mimocode/mimocode.db` | ✅ | — |
 | Doubao Work | the Doubao desktop app's agent mode (`Doubao/<profile>/.doubao/agent_mode/workspace/.sessions`) | — | — |
 | Qwen Work (千问办公) | `~/.qwenworkcn/projects/*/*.jsonl` + the QoderWork CN folder it migrated from (`~/.qoderworkcn/projects`) | ✅ | — |
+| Alma | the Alma desktop app's `chat_threads.db` (`~/Library/Application Support/alma` on macOS) | ✅ | — |
 
 Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respected, and Settings → Session locations adds folders anywhere else.
 
@@ -73,6 +74,7 @@ Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respe
 - **Codex** — background threads (auto-review, `/review`, compaction) are skipped; `spawn_agent` sub-agents are listed under their parent
 - **Cursor** — chats are read from transcripts, or from Cursor's own database when there is no transcript
 - **Craft Agents** — on a Claude connection, Wake shows the Craft session and hides the duplicate Claude Code copy
+- **Alma** — each chat shows the version you're looking at after editing or regenerating; when Alma runs Codex, Wake shows the Alma chat and hides the copies Codex saves
 - **Kilo Code** — the new extension, CLI and JetBrains plugin share `kilo.db`; tasks from the legacy extension are listed too
 - **Grok Bot** — conversations live in Grok Bot's cloud; Wake reads the latest messages the desktop app keeps on this computer, a conversation it no longer keeps stays listed with its last message, and deleting one in Wake only hides it
 - **Qwen Work** — runs the Qoder engine; its background memory-compaction and command-check runs are skipped, and sessions are titled by the first thing you typed

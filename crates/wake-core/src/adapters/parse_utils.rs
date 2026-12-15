@@ -1695,6 +1695,8 @@ pub fn is_injected_user_content(text: &str) -> bool {
         // 一条 role=user 消息喂进来,里面含父会话的 assistant 输出。不认它
         // 的话,父会话里 AI 说的话会显示成这个会话里用户发的
         "The following is the Codex agent history",
+        // Alma 经 ACP 跑别家引擎时,首轮塞在用户的话前面的系统提示(见 `shell_context`)
+        ALMA_SYSTEM_PROMPT,
     ];
     if PREFIXES.iter().any(|p| t.starts_with(p)) {
         return true;
@@ -1707,6 +1709,41 @@ pub fn is_injected_user_content(text: &str) -> bool {
         || t.contains(r"\.codex\plugins\")
         || ((t.contains("/plugins/cache/") || t.contains(r"\plugins\cache\"))
             && t.contains("SKILL.md"))
+}
+
+/// Alma 塞的系统提示的开头(首轮那一块)
+const ALMA_SYSTEM_PROMPT: &str = "System: You are running inside Alma";
+/// Alma 每轮塞的上下文的开头(之后各轮那一块)
+const ALMA_TURN_CONTEXT: &str = "[Context: ";
+/// Alma 写在每块上下文里的线程 id(分支的块里先有原线程、后有分支自己的,取最后一处)
+const ALMA_THREAD_ID: &str = "Your current thread ID is: ";
+
+/// 外壳产品借别家引擎开会话时塞在用户的话前面的一块上下文:是谁塞的,原件在外壳那边的 id
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellContext {
+    pub shell: AgentId,
+    pub thread: Option<String>,
+}
+
+/// 认外壳塞的上下文块(引擎那一家逐块问,认出来的块不是用户的话)。现在只有 Alma:经 ACP 跑 Codex
+/// 时首轮是它的系统提示,之后每轮一段 `[Context: …]`,块里都写着 Alma 的线程 id——引擎那份转录是
+/// 那个线程的副本(`ParsedSession::copy_of`)。只看块本身、不看前文,`[Context: ` 开头的块要带着
+/// 线程 id 才算,用户自己这么写的话照常是提问
+pub fn shell_context(text: &str) -> Option<ShellContext> {
+    let text = text.trim_start();
+    let thread = text.rfind(ALMA_THREAD_ID).and_then(|at| {
+        let id: String = text[at + ALMA_THREAD_ID.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        (!id.is_empty()).then_some(id)
+    });
+    let alma = text.starts_with(ALMA_SYSTEM_PROMPT)
+        || (text.starts_with(ALMA_TURN_CONTEXT) && thread.is_some());
+    alma.then_some(ShellContext {
+        shell: AgentId::Alma,
+        thread,
+    })
 }
 
 /// tool 输入的单行摘要
@@ -1753,6 +1790,28 @@ pub fn make_preview(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alma 塞的上下文:系统提示块没有线程 id,每轮的 `[Context: ` 块要带着线程 id 才算;分支那块里
+    /// 先写自己的、后提原线程,取 "current thread ID" 那一处
+    #[test]
+    fn shell_context_reads_alma_blocks() {
+        let alma = |thread: Option<&str>| {
+            Some(ShellContext {
+                shell: AgentId::Alma,
+                thread: thread.map(String::from),
+            })
+        };
+        let prompt = "System: You are running inside Alma, a desktop app: the user talks to you";
+        assert_eq!(shell_context(prompt), alma(None));
+        assert_eq!(shell_context(&format!("  {prompt}")), alma(None));
+        assert!(is_injected_user_content(prompt));
+        let turn = "[Context: <reminder>…</reminder>\n\nTHREAD ID - Your current thread ID is: mxn3fgukwz7iz0moynr. Use this…\n\nPARENT THREAD — forked from thread \"你好\" (mxn1o9ig94994xx4fg1).]";
+        assert_eq!(shell_context(turn), alma(Some("mxn3fgukwz7iz0moynr")));
+        // 用户自己这么写的话、Codex 的 guardian 审查转述的整段对话,都不是
+        assert_eq!(shell_context("[Context: 我自己写的]"), None);
+        assert_eq!(shell_context("你好"), None);
+        assert_eq!(shell_context(&format!("[1] user: {prompt}")), None);
+    }
 
     /// 戳没变给缓存;读不出报错、不交回旧内容(旧内容配上新戳入库就再也不会重读);文件不在给空的
     #[test]

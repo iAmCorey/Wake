@@ -135,6 +135,9 @@ pub fn agent_series_color(agent: wake_core::models::AgentId) -> u32 {
         // app 图标的品牌绿 #00CB5E 离 Qoder 绿只有 ΔE00 6.1,压深一档:最近的 Qoder、Copilot
         // 都是 14.1
         QwenWork => 0x0B8A4C,
+        // 品牌是黑白线条画,色板里已有两档灰(Grok Build、ZCode);在中等亮度里给离全部现有颜色最远
+        // 的一档铁锈红(最近的 OpenClaw 红 ΔE00 20.7)
+        Alma => 0xA04000,
     }
 }
 

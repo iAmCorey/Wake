@@ -294,6 +294,9 @@ pub const NOT_SYNCED: &[AgentId] = &[
     // 豆包电脑版只有 macOS / Windows 版,远程 host 上没有它;会话目录又在 Chromium profile 里,
     // 旁边就是 Cookies、Login Data
     AgentId::DoubaoWork,
+    // Alma 的会话只在 chat_threads.db 里,同一个库还有 providers(API key)、secrets、MCP 的
+    // OAuth token、邮箱账号与屏幕活动的 OCR 记录;拉会话就得连这些一起拷到本机
+    AgentId::Alma,
 ];
 
 /// host 名合法性:进 session key 作中段(不能有 ':')、直接作为 ssh/rsync

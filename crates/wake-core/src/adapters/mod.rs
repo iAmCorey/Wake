@@ -1,3 +1,4 @@
+pub mod alma;
 pub mod antigravity;
 pub mod claude;
 pub mod codebuddy;
@@ -432,6 +433,7 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         // 千问办公一家两个数据源(Kilo 同款):现用的目录在前,前身 QoderWork 国内版的在后
         Box::new(qoder::QoderAdapter::qwenwork()),
         Box::new(qoder::QoderAdapter::qwenwork_legacy()),
+        Box::new(alma::AlmaAdapter::new()),
     ]
 }
 
@@ -769,6 +771,7 @@ impl ParsedSession {
             wake_lookups: wake_lookups_from_messages(messages),
             meta,
             unknown_line_count,
+            copy_of: None,
         }
     }
 }

@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   unknown_lines  INTEGER DEFAULT 0,
   parent_key     TEXT NOT NULL DEFAULT '',
   host           TEXT NOT NULL DEFAULT '',
-  spawned        INTEGER NOT NULL DEFAULT 0
+  spawned        INTEGER NOT NULL DEFAULT 0,
+  copy_of        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_agent   ON sessions(agent_id, updated_at DESC);
@@ -204,11 +205,14 @@ CREATE INDEX IF NOT EXISTS idx_wake_lookups_session ON wake_lookups(session_key)
 -- SDK,引擎在 ~/.claude/projects 里另落一份转录,同一段对话会以 Claude Code 身份再列一次)。
 -- key 是替身的会话 key,claimant 是认领方 agent。被认领的 key 不入库(写入闸门在
 -- write_session_guarded / write_meta_only 的事务里),认领落地时已入库的一并删掉;
--- 每轮扫描按认领方整组替换,认领方的会话没了,替身下一轮就回来。只有 GUI 与写库的
--- CLI 碰它,只读读者不查(NEWEST_* 不动)
+-- 每轮扫描按认领方整组替换,认领方的会话没了,替身下一轮就回来。另一种是引擎自己认出的副本
+-- (Alma 用 ACP 跑的 Codex):original 是原件的 key,原件在索引里才认领、不在了就放回来
+-- (sync_linked_claims;整组替换只管 original 为空的)。只有 GUI 与写库的 CLI 碰它,只读读者
+-- 不查(NEWEST_* 不动)
 CREATE TABLE IF NOT EXISTS claimed_sessions (
   key      TEXT PRIMARY KEY,
-  claimant TEXT NOT NULL
+  claimant TEXT NOT NULL,
+  original TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -261,8 +265,10 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 ///       切下来单独一条 Meta,提问不再跟着成 Meta、照常进搜索与提问数;CodeBuddy 改用同一个切法。
 ///       "23" 推上 main 时还没有这条,所以另起一档;
 /// "25" = 用户按停时补写的 `[Request interrupted by user…]` 不算提问(Claude Code 等;原先当用户消息
-///       显示、计数);Qoder 收进 IDE / Qoder CN 的任务转录(PR #81)。"24" 已推上 main,所以另起一档
-pub const FTS_FORMAT: &str = "25";
+///       显示、计数);Qoder 收进 IDE / Qoder CN 的任务转录(PR #81)。"24" 已推上 main,所以另起一档;
+/// "26" = Codex 认出 Alma 用 ACP 开的会话:Alma 塞的系统提示与每轮的上下文切成 Meta(提问不再带着
+///       它们、标题不再是系统提示),会话记上原件(sessions.copy_of),Alma 那个线程在索引里时归它认领
+pub const FTS_FORMAT: &str = "26";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,
@@ -389,6 +395,21 @@ fn open_conn(path: &Path) -> Result<Connection> {
     if !table_has_column(&conn, "sessions", "spawned")? {
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN spawned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // 引擎自己认出的副本记下原件(2026-12-15,Alma 用 ACP 跑的 Codex):原件不在索引里时副本照常
+    // 入库,原件来了按这一列收成认领(sync_linked_claims);认领表记着原件,原件没了放回来。只有
+    // 扫描读它们,不进 NEWEST_COLUMN;老行是空串,FTS_FORMAT "26" 的重解析把 copy_of 写对
+    if !table_has_column(&conn, "sessions", "copy_of")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN copy_of TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !table_has_column(&conn, "claimed_sessions", "original")? {
+        conn.execute(
+            "ALTER TABLE claimed_sessions ADD COLUMN original TEXT NOT NULL DEFAULT ''",
             [],
         )?;
     }
@@ -874,6 +895,7 @@ impl Store {
     /// 同一事务,先查再删再写会让并发写入的第三份副本被误删;单凭 file_mtime=0
     /// 推断占位也不行,真实文件同样可能给 0(Codex review 二、三、四轮)。
     /// 返回 false = 本次是败方副本,一字未写
+    #[allow(clippy::too_many_arguments)]
     pub fn write_session_guarded(
         &self,
         meta: &SessionMeta,
@@ -882,6 +904,7 @@ impl Store {
         lookups: &[WakeLookup],
         rank_of: &dyn Fn(&str) -> u8,
         supersedes: Option<(&str, i64)>,
+        copy_of: Option<&str>,
     ) -> Result<bool> {
         let mut conn = self.write.lock().unwrap();
         let tx = conn.transaction()?;
@@ -915,9 +938,59 @@ impl Store {
                 }
             }
         }
+        // 引擎自己认出的副本(`ParsedSession::copy_of`):原件在(`original_present`)就改记成认领、
+        // 已入库的旧行删掉(删了才算库变了),枚举此后按 key 跳过它;原件不在照常入库、记下原件。
+        // 放在副本裁决之后:同一会话的旧备份收到事件时,不能借它认出的原件把胜出的那份删掉
+        if let Some(original) = copy_of {
+            if original_present(&tx, original)? {
+                let removed = claim_copy(&tx, &meta.key, original)?;
+                tx.commit()?;
+                return Ok(removed);
+            }
+        }
         write_session_tx(&tx, meta, file_mtime, units, lookups)?;
+        tx.prepare_cached("UPDATE sessions SET copy_of = ?2 WHERE key = ?1 AND copy_of <> ?2")?
+            .execute(params![meta.key, copy_of.unwrap_or_default()])?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// 引擎自己认出的副本(sessions.copy_of / claimed_sessions.original)按原件在不在
+    /// (`original_present`)对账:原件没了的认领撤销(副本下一轮扫描回来),原件进了索引的副本
+    /// 收成认领并删行。扫描开头、写库循环之后各跑一次——冷启动时外壳(Alma)排在 roster 末尾,
+    /// 它的线程比副本后入库。都没有要动的只在读连接上看一眼。返回库是否变了
+    pub fn sync_linked_claims(&self) -> Result<bool> {
+        const STALE: &str = "SELECT c.key FROM claimed_sessions c WHERE c.original <> ''
+                             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.key = c.original)
+                             AND NOT EXISTS (SELECT 1 FROM tombstones b WHERE b.key = c.original)";
+        const DUE: &str = "SELECT s.key, s.copy_of FROM sessions s WHERE s.copy_of <> ''
+                           AND (EXISTS (SELECT 1 FROM sessions o WHERE o.key = s.copy_of)
+                                OR EXISTS (SELECT 1 FROM tombstones b WHERE b.key = s.copy_of))";
+        let pending = |conn: &Connection| -> Result<bool> {
+            Ok(conn.query_row(
+                &format!("SELECT EXISTS ({STALE}) OR EXISTS ({DUE})"),
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        if !pending(&self.read.lock().unwrap())? {
+            return Ok(false);
+        }
+        let mut conn = self.write.lock().unwrap();
+        let tx = conn.transaction()?;
+        let released = tx.execute(
+            &format!("DELETE FROM claimed_sessions WHERE key IN ({STALE})"),
+            [],
+        )?;
+        let due: Vec<(String, String)> = tx
+            .prepare(DUE)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (key, original) in &due {
+            claim_copy(&tx, key, original)?;
+        }
+        tx.commit()?;
+        Ok(released > 0 || !due.is_empty())
     }
 
     pub fn write_meta_only(&self, metas: &[(SessionMeta, i64)]) -> Result<()> {
@@ -1913,7 +1986,8 @@ impl Store {
     /// 撤销,否则它藏起来的替身就一直藏着
     pub fn claimants(&self) -> Result<Vec<AgentId>> {
         let conn = self.read.lock().unwrap();
-        let mut stmt = conn.prepare_cached("SELECT DISTINCT claimant FROM claimed_sessions")?;
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT claimant FROM claimed_sessions WHERE original = ''")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let names: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
         Ok(names.iter().filter_map(|n| AgentId::from_str(n)).collect())
@@ -1926,7 +2000,7 @@ impl Store {
         let wanted: std::collections::BTreeSet<&str> = keys.iter().map(String::as_str).collect();
         let unchanged = |conn: &Connection| -> Result<bool> {
             let mut stmt = conn.prepare_cached(
-                "SELECT key FROM claimed_sessions WHERE claimant = ?1 ORDER BY key",
+                "SELECT key FROM claimed_sessions WHERE claimant = ?1 AND original = '' ORDER BY key",
             )?;
             let held: Vec<String> = stmt
                 .query_map(params![claimant.as_str()], |r| r.get::<_, String>(0))?
@@ -1945,26 +2019,11 @@ impl Store {
             return Ok(false);
         }
         tx.execute(
-            "DELETE FROM claimed_sessions WHERE claimant = ?1",
+            "DELETE FROM claimed_sessions WHERE claimant = ?1 AND original = ''",
             params![claimant.as_str()],
         )?;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO claimed_sessions(key, claimant) VALUES (?1, ?2)",
-            )?;
-            for key in &wanted {
-                insert.execute(params![key, claimant.as_str()])?;
-            }
-        }
-        let indexed: Vec<String> = tx
-            .prepare_cached(
-                "SELECT s.key FROM sessions s JOIN claimed_sessions c ON c.key = s.key
-                 WHERE c.claimant = ?1",
-            )?
-            .query_map(params![claimant.as_str()], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for key in &indexed {
-            delete_session_row(&tx, key)?;
+        for key in &wanted {
+            claim_key(&tx, key, claimant.as_str(), "")?;
         }
         tx.commit()?;
         Ok(true)
@@ -3696,12 +3755,56 @@ fn is_claimed(conn: &Connection, key: &str) -> Result<bool> {
 }
 
 /// 从库里删掉一条会话:派生行、标题索引与会话行本身。删除(remove_sessions)与认领
-/// (replace_claims)共用,墓碑由调用方决定
+/// (`claim_key`)共用,墓碑由调用方决定
 fn delete_session_row(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
     clear_session_rows(tx, key)?;
     tx.execute("DELETE FROM titles_fts WHERE key = ?1", params![key])?;
     tx.execute("DELETE FROM sessions WHERE key = ?1", params![key])?;
     Ok(())
+}
+
+/// 把一个会话记成认领、删掉已入库的那一行(同一事务):外壳列出的替身 `original` 为空(按认领方
+/// 整组替换),引擎认出的副本记着原件。返回删没删掉行
+fn claim_key(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    claimant: &str,
+    original: &str,
+) -> Result<bool> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO claimed_sessions(key, claimant, original) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![key, claimant, original])?;
+    // 没入库的不删:titles_fts 按 key 删是整表扫描
+    let indexed = is_indexed(tx, key)?;
+    if indexed {
+        delete_session_row(tx, key)?;
+    }
+    Ok(indexed)
+}
+
+/// 引擎认出的副本:认领方是原件那一家(key 的第一段)
+fn claim_copy(tx: &rusqlite::Transaction<'_>, key: &str, original: &str) -> Result<bool> {
+    let claimant = original.split(':').next().unwrap_or_default();
+    claim_key(tx, key, claimant, original)
+}
+
+fn is_indexed(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sessions WHERE key = ?1")?
+        .exists(params![key])?)
+}
+
+/// 引擎认出的副本的原件算不算"在":在索引里,或被用户在 Wake 里隐藏了(墓碑按 key 记着)——
+/// 隐藏原件是不想再看到这段对话,不能让它换成副本的身份回来。`sync_linked_claims` 的
+/// STALE / DUE 是同一个判据的 SQL 写法
+fn original_present(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE key = ?1)
+                 OR EXISTS (SELECT 1 FROM tombstones WHERE key = ?1)",
+        )?
+        .query_row(params![key], |r| r.get(0))?)
 }
 
 /// write_session / write_session_guarded 共用的事务内核

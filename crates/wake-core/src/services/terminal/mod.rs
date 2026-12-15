@@ -167,6 +167,8 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::MimoCode => Some("mimo"),
         // 豆包工作是豆包电脑版里的模式,没有命令行
         AgentId::DoubaoWork => None,
+        // Alma 是桌面 app;包里的 alma 命令是给 agent 管定时任务用的,不能接着聊
+        AgentId::Alma => None,
     }
 }
 
@@ -250,6 +252,9 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         AgentId::MimoCode => Some((vec!["--session".into(), id.into()], true)),
         // 豆包工作:只有桌面 app,没有能按会话接着聊的命令或深链——不画 Open In
         AgentId::DoubaoWork => None,
+        // Alma 没有续会话的命令;macOS 上由 `alma://thread/<id>` 深链在 app 里打开(只列 Alma 这个
+        // 目标,见 `opens_without_cli`)
+        AgentId::Alma => None,
         // Kiro / Gemini CLI 没有按会话 id 续会话的形制
         AgentId::Kiro | AgentId::Gemini => None,
     }
@@ -340,13 +345,21 @@ pub enum ResumeTarget {
 /// (`adapters::resumable`);要设环境变量的会话(`adapters::resume_env`,#83)只列能把
 /// 变量带进去的目标——深链类 app 只认它们自己的数据目录
 pub fn resume_targets(adapters: &[Box<dyn AgentAdapter>], meta: &SessionMeta) -> Vec<ResumeTarget> {
-    // 不支持恢复或 id 不安全的会话不列目标;本地/远程同源于 resume_args。
-    if resume_args(meta).is_none() || !crate::adapters::resumable(adapters, meta) {
+    // 有续会话命令的家列全部目标;没有的(Alma)只列本机能直接打开它会话的桌面 app,远程的只能
+    // 复制 ssh 命令、也就没有。这几样是静态判断,先于下面查 roster 的两步——详情页每帧都调
+    let has_cli = resume_args(meta).is_some();
+    let local = meta.host.is_empty();
+    if !is_resume_id(&meta.id) || !(has_cli || (local && platform::has_app_for(meta.agent))) {
         return Vec::new();
     }
-    if meta.host.is_empty() {
+    // 不能单独打开的会话(子代理)
+    if !crate::adapters::resumable(adapters, meta) {
+        return Vec::new();
+    }
+    if local {
         terminals_for(meta.agent, &crate::adapters::resume_env(adapters, meta))
             .into_iter()
+            .filter(|term| has_cli || platform::opens_without_cli(*term))
             .map(ResumeTarget::App)
             .collect()
     } else {
@@ -694,6 +707,7 @@ mod tests {
             TerminalApp::Kooky,
             TerminalApp::ClaudeDesktop,
             TerminalApp::CodexDesktop,
+            TerminalApp::AlmaDesktop,
         ];
         #[cfg(target_os = "linux")]
         let terminals = [TerminalApp::GnomeTerminal];

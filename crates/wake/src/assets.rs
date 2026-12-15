@@ -72,6 +72,7 @@ brands!(
     "mimo-code-light",
     "doubao-work",
     "qwenwork",
+    "alma",
 );
 
 fn lookup_product(path: &str) -> Option<&'static [u8]> {

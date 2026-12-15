@@ -384,6 +384,8 @@ fn user_dirs(agent: AgentId) -> Option<UserDirs> {
         // 同样);它还读 `skill/` 单数与 `~/.mimocode`,常用的是这一处
         AgentId::MimoCode => Fixed(Base::Config, &["mimocode/skills"]),
         AgentId::Devin => Fixed(Base::AppConfig, &["devin/skills"]),
+        // Alma 文档写的个人 skill 目录,三个平台都在家目录的 .config 下(不跟 XDG_CONFIG_HOME)
+        AgentId::Alma => Fixed(Base::Home, &[".config/alma/skills"]),
         // 豆包工作:没核实过它读哪个 skill 目录
         AgentId::Kimi | AgentId::GrokBot | AgentId::Workbuddy | AgentId::DoubaoWork => return None,
     })
@@ -412,6 +414,8 @@ fn project_dirs(agent: AgentId) -> &'static [&'static str] {
         AgentId::Devin => &[".devin/skills"],
         AgentId::Kilo => &[".kilo/skills"],
         AgentId::MimoCode => &[".mimocode/skills"],
+        // 工作区里的 `.alma/skills`,工作区打开时 Alma 自动加载
+        AgentId::Alma => &[".alma/skills"],
         AgentId::Openclaw
         | AgentId::CraftAgents
         | AgentId::Kimi

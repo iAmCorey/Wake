@@ -661,6 +661,7 @@ fn run_scan_inner(
                     &parsed.wake_lookups,
                     &rank_of(adapters, meta.agent),
                     None,
+                    copy_key(item.adapter, &parsed.copy_of).as_deref(),
                 ) {
                     Ok(written) => item_written = written,
                     Err(e) => eprintln!("[scanner] write failed {}: {e}", item.r.file_path),
@@ -697,6 +698,7 @@ fn run_scan_inner(
                                 &parsed.wake_lookups,
                                 &rank_of(adapters, meta.agent),
                                 Some((item.r.file_path.as_str(), item.r.mtime_ms)),
+                                copy_key(fb_adapter.as_ref(), &parsed.copy_of).as_deref(),
                             ) {
                                 Ok(written) => item_written = written,
                                 Err(e) => eprintln!(
@@ -725,6 +727,11 @@ fn run_scan_inner(
     }
 
     if sync_parent_links(adapters, store, None)? {
+        events.on_sessions_changed();
+    }
+    // 引擎认出的副本按原件再对一次账:冷启动时原件(Alma 的线程,排在 roster 末尾)比副本后入库,
+    // 这一轮删掉的原件也在这里放开认领(副本下一轮扫描回来)
+    if store.sync_linked_claims()? {
         events.on_sessions_changed();
     }
     if sync_memories(adapters, store) {
@@ -1106,7 +1113,17 @@ fn sync_claims(adapters: &[Box<dyn AgentAdapter>], store: &Arc<Store>) -> Result
             changed |= store.replace_claims(claimant, &keys)?;
         }
     }
+    // 引擎认出的副本按原件在不在对账
+    changed |= store.sync_linked_claims()?;
     Ok(changed)
+}
+
+/// 引擎认出的副本(`ParsedSession::copy_of`)的原件 key:按报它的实例的 host 拼——原件与副本在
+/// 同一台机器上(远程镜像来的副本,原件也该是那台机器的)
+fn copy_key(adapter: &dyn AgentAdapter, copy_of: &Option<(AgentId, String)>) -> Option<String> {
+    copy_of
+        .as_ref()
+        .map(|(agent, id)| session_key(*agent, adapter.host(), id))
 }
 
 /// 对账认领并通知列表;全量扫描开头与 watcher(认领方的快照事件,写库之前)共用。
@@ -1222,6 +1239,7 @@ fn reparse_for_parent_change(
         &parsed.wake_lookups,
         &rank_of(adapters, agent),
         None,
+        copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),
     ) {
         Ok(written) => written,
         Err(error) => {
@@ -1309,6 +1327,7 @@ pub fn scan_files(
                             &parsed.wake_lookups,
                             &rank_of(adapters, meta.agent),
                             None,
+                            copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),
                         )
                         .unwrap_or(false)
                     {

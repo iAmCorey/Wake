@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New: Alma chats are indexed from the Alma desktop app (`chat_threads.db`, read-only), showing the version you're looking at after editing or regenerating. Chats you branch off a message are listed under the original, and threads Alma opens for scheduled tasks and background runs are marked as the agent's own. Incognito chats are left out. On macOS, Open In opens the chat in Alma (#93, thanks @Felictycf)
+- New: When Alma runs Codex for you, the copies Codex saves are hidden behind the Alma chat instead of being listed twice; they come back if Alma is removed
+
 ## [0.10.4] — 2026-11-25
 
 - New: Qwen Work (千问办公) sessions are indexed from `~/.qwenworkcn/projects`, together with the ones its predecessor QoderWork CN left in `~/.qoderworkcn/projects`; a session that exists in both is listed once. Prompts and titles show what you typed, not the system reminder the app puts in front of it, and the app's background memory-compaction and command-check runs are left out. No Open In, since it has no command line (#81, thanks @245678000000)

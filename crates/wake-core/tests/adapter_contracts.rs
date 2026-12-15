@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use wake_core::adapters::alma::AlmaAdapter;
 use wake_core::adapters::antigravity::AntigravityAdapter;
 use wake_core::adapters::claude::ClaudeAdapter;
 use wake_core::adapters::codebuddy::CodebuddyAdapter;
@@ -65,6 +66,8 @@ struct TestEnv {
     grok_bot_store: PathBuf,
     /// 豆包电脑版的用户数据目录(profile 在它下面一层)
     doubao_user_data: PathBuf,
+    /// Alma 的 chat_threads.db
+    alma_db: PathBuf,
     /// 假 HOME 目录本体,持有 TempDir 保证整个测试进程期间不被清理
     _home: tempfile::TempDir,
 }
@@ -102,6 +105,7 @@ fn setup() -> &'static TestEnv {
         // Grok Bot 单独摆:cli / mcp / remote_sync 也用 stage_sidecars,不往它们的索引里塞会话
         let grok_bot_store = common::stage_grok_bot(home.path());
         let doubao_user_data = common::stage_doubao(home.path());
+        let alma_db = common::stage_alma(home.path());
 
         common::isolate_home(home.path());
         TestEnv {
@@ -122,6 +126,7 @@ fn setup() -> &'static TestEnv {
             mimo_db: sc.mimo_db,
             grok_bot_store,
             doubao_user_data,
+            alma_db,
             _home: home,
         }
     })
@@ -4218,6 +4223,13 @@ fn seq_contract_holds_for_all_agents() {
             db_ref(AgentId::MimoCode, &env.mimo_db, id),
         ));
     }
+    // Alma:主线(切换过的版本、贴图)、分支(复制来的那段折叠)、自己工作区的会话
+    for id in ["alma-main", "alma-branch", "alma-session"] {
+        checks.push((
+            Box::new(AlmaAdapter::new()),
+            db_ref(AgentId::Alma, &env.alma_db, id),
+        ));
+    }
     // 豆包工作:列出来的每一条(主代理、组织者、助手、只有一个 agent 的、另一个 profile 的)
     let doubao = DoubaoAdapter::new();
     for r in doubao.list_session_files().unwrap() {
@@ -4889,6 +4901,13 @@ fn unreadable_session_databases_freeze_instead_of_emptying() {
     let mimo = MimoAdapter::new().with_custom_root(fresh("mimocode.db"));
     assert!(mimo.list_session_files().unwrap().is_empty());
     assert_eq!(mimo.parent_links(), Some(Vec::new()));
+
+    let alma = AlmaAdapter::new().with_custom_root(bad("chat_threads.db"));
+    assert!(alma.list_session_files().is_err());
+    assert_eq!(alma.parent_links(), None);
+    let alma = AlmaAdapter::new().with_custom_root(fresh("chat_threads.db"));
+    assert!(alma.list_session_files().unwrap().is_empty());
+    assert_eq!(alma.parent_links(), Some(Vec::new()));
 }
 
 /// 只有 agent 派生的子会话不算 Insights 里的会话:sessions_spawn 起的可见子会话只记
@@ -9198,4 +9217,436 @@ fn grok_bot_reads_framed_keys_and_custom_roots() {
             .data_roots(),
         vec![copy]
     );
+}
+
+/// Alma:`chat_threads.db` 一个库。按 `activePath` 读当前显示的那一支(编辑、重新生成换下来的不读、
+/// 不算 token);无痕与空线程不列;分支开头复制来的消息折成一条;后台运行、定时任务标 spawned;
+/// Alma 自建的对话目录与内置 Default 工作区不算项目;Task 子代理的消息不在主线上
+#[test]
+fn alma_parse_contract() {
+    let env = setup();
+    let adapter = AlmaAdapter::new();
+    let listed = adapter.list_session_files().expect("alma list");
+    let mut ids: Vec<&str> = listed.iter().map(|r| r.native_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "alma-branch",
+            "alma-cron",
+            "alma-main",
+            "alma-run",
+            "alma-session"
+        ]
+    );
+    assert!(listed
+        .iter()
+        .all(|r| r.file_path == format!("{}#{}", env.alma_db.display(), r.native_id)));
+
+    let r = db_ref(AgentId::Alma, &env.alma_db, "alma-main");
+    let s = adapter.parse_session(&r).expect("alma parse_session");
+    let t = adapter.parse_transcript(&r).expect("alma parse_transcript");
+    assert_eq!(s.meta.key, "alma:alma-main");
+    assert_eq!(s.meta.title, "Alma 扫码修复");
+    assert_eq!(s.meta.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
+    // 当前显示那一支:a1 的 100 + a2b 的 300;编辑前的回答与重新生成的那一版不算
+    assert_eq!(s.meta.tokens_used, Some(400));
+    assert_eq!(s.meta.created_at, ms("2026-12-14T09:00:00Z"));
+    assert_eq!(s.meta.updated_at, ms("2026-12-14T09:10:00Z"));
+    assert!(!s.meta.spawned);
+    assert_eq!(s.meta.source, None);
+    assert_eq!(s.unknown_line_count, 0);
+    assert_eq!(
+        t.mainline
+            .iter()
+            .map(|m| (m.role, m.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Role::User, "Alma 看看二维码为什么闪退"),
+            (Role::Assistant, "我先查一下。\n\n是依赖数组的问题。"),
+            (Role::User, "编辑后的追问"),
+            (Role::Assistant, "编辑后的回答"),
+        ]
+    );
+    // 图片从缓存目录读出来;扫描不解码,留 [image] 占位
+    assert_eq!(t.mainline[0].images.len(), 1);
+    assert!(s.units[0].text.contains("[image]"));
+    let a = &t.mainline[1];
+    assert_eq!(a.thinking.as_deref(), Some("先看组件源码"));
+    assert_eq!(a.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(
+        a.tool_calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.output.as_deref(), c.is_error))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Bash", Some("src/Qr.tsx:12"), false),
+            ("mcp_search", Some("timeout"), true),
+        ]
+    );
+    assert!(a.tool_calls[0].input_preview.contains("rg useEffect"));
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("编辑前") || u.text.contains("重新生成")));
+
+    // 分支:开头复制来的两条折成一条,token 只算分支自己的那次调用
+    let branch_ref = db_ref(AgentId::Alma, &env.alma_db, "alma-branch");
+    let branch = adapter.parse_transcript(&branch_ref).unwrap();
+    assert_eq!(
+        roles_kinds(&branch.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert!(branch.mainline[0]
+        .text
+        .contains("2 messages inherited from the parent thread"));
+    assert_eq!(branch.mainline[1].text, "分支里的新问题");
+    assert_eq!(branch.meta.tokens_used, Some(50));
+    assert_eq!(branch.meta.title, "Branch of Alma 扫码修复 - 编辑后的追问");
+    assert!(!branch.meta.spawned);
+
+    // agent 自己开的:后台运行与定时任务;内置 Default 工作区不算项目
+    let run = adapter
+        .parse_session(&db_ref(AgentId::Alma, &env.alma_db, "alma-run"))
+        .unwrap();
+    assert!(run.meta.spawned);
+    assert_eq!(run.meta.source.as_deref(), Some("dispatch"));
+    assert_eq!(run.meta.project_path, "");
+    let cron = adapter
+        .parse_session(&db_ref(AgentId::Alma, &env.alma_db, "alma-cron"))
+        .unwrap();
+    assert!(cron.meta.spawned);
+    assert_eq!(cron.meta.source.as_deref(), Some("cron"));
+    assert_eq!(cron.meta.project_path, "");
+
+    // 单建的对话目录不算项目;还叫 New Chat 的取首条提问;没有 activePath 按时间全列,子代理的消息不在里面
+    let session_ref = db_ref(AgentId::Alma, &env.alma_db, "alma-session");
+    let session = adapter.parse_transcript(&session_ref).unwrap();
+    assert_eq!(session.meta.title, "会话目录里的第一句");
+    assert_eq!(session.meta.project_path, "");
+    assert_eq!(
+        session
+            .mainline
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["会话目录里的第一句", "会话目录里的回答"]
+    );
+
+    // 关系记在子线程那一行;分支比原线程活得久,后台运行随父线程走
+    assert_eq!(
+        sorted_links(&adapter),
+        vec![
+            ("alma:alma-branch".to_string(), "alma:alma-main".to_string()),
+            ("alma:alma-run".to_string(), "alma:alma-main".to_string()),
+        ]
+    );
+    assert!(adapter.parent_links_in_child());
+    assert!(adapter.child_outlives_parent(&branch_ref.file_path));
+    assert!(
+        !adapter.child_outlives_parent(&db_ref(AgentId::Alma, &env.alma_db, "alma-run").file_path)
+    );
+}
+
+/// 只改线程行的那几样(切换显示的版本、改名;Alma 写 metadata 时还跳过 updated_at)也要让列表的
+/// 变更戳变:并进 size 的指纹
+#[test]
+fn alma_switching_the_shown_version_changes_the_stamp() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    common::build_alma_db(&db, &dir.path().join("workspaces").join("default"));
+    let adapter = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let stamp = |adapter: &dyn AgentAdapter| {
+        let r = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.native_id == "alma-main")
+            .unwrap();
+        (r.mtime_ms, r.size)
+    };
+    let before = stamp(adapter.as_ref());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE chat_threads SET metadata = ?1 WHERE id = 'alma-main'",
+        [r#"{"activePath":["alma-main--u1","alma-main--a1","alma-main--u2","alma-main--a2r"]}"#],
+    )
+    .unwrap();
+    drop(conn);
+    touch_forward(&db, 5);
+    let fresh = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let after = stamp(fresh.as_ref());
+    assert_eq!(before.0, after.0, "updated_at 没动");
+    assert_ne!(before.1, after.1, "显示的版本换了,戳要变");
+    let t = fresh
+        .parse_transcript(&db_ref(AgentId::Alma, &db, "alma-main"))
+        .unwrap();
+    assert_eq!(t.mainline.last().unwrap().text, "重新生成的回答");
+    assert_eq!(t.meta.tokens_used, Some(2100));
+}
+
+/// 解析要读、却动不了 updated_at 的几样也进变更戳:用量晚写一行、后台运行的种类改了、原线程在
+/// Alma 里删了(分支开头复制来的那段随之照原样列出)。库整个挪走后,同一个实例不再交出旧清单
+#[test]
+fn alma_stamp_follows_what_parsing_reads() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    common::build_alma_db(&db, &dir.path().join("workspaces").join("default"));
+    let adapter = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let stamp = |id: &str| {
+        let r = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.native_id == id)
+            .unwrap();
+        (r.mtime_ms, r.size)
+    };
+    let mut secs = 0;
+    let mut change = |id: &str, sql: &str| {
+        let before = stamp(id);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        secs += 5;
+        touch_forward(&db, secs);
+        let after = stamp(id);
+        assert_eq!(before.0, after.0, "{id}: updated_at 没动");
+        assert_ne!(before.1, after.1, "{id}: 戳要变");
+    };
+    change(
+        "alma-cron",
+        "INSERT INTO usage_records (id, message_id, thread_id, model, provider_id, date, input_tokens, output_tokens, total_tokens, timestamp, created_at) VALUES
+            ('ur-6', 'alma-cron--k2', 'alma-cron', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 9, 1, 10, '2026-12-14T09:40:30.000Z', '2026-12-14T09:40:30.000Z')",
+    );
+    change(
+        "alma-run",
+        r#"UPDATE chat_threads SET metadata = '{"personalRun":{"runId":"run-1","kind":"inbound","parentThreadId":"alma-main"}}' WHERE id = 'alma-run'"#,
+    );
+    change(
+        "alma-branch",
+        "DELETE FROM chat_messages WHERE thread_id = 'alma-main';
+         DELETE FROM chat_threads WHERE id = 'alma-main';",
+    );
+    let read = |id: &str| {
+        adapter
+            .parse_transcript(&db_ref(AgentId::Alma, &db, id))
+            .unwrap()
+    };
+    assert_eq!(read("alma-cron").meta.tokens_used, Some(10));
+    assert_eq!(read("alma-run").meta.source.as_deref(), Some("inbound"));
+    let branch = read("alma-branch");
+    assert_eq!(
+        branch
+            .mainline
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Alma 看看二维码为什么闪退",
+            "是依赖数组的问题。",
+            "分支里的新问题",
+            "分支里的回答"
+        ]
+    );
+    assert_eq!(branch.meta.tokens_used, Some(50));
+
+    fs::rename(&db, dir.path().join("moved.db")).unwrap();
+    assert!(adapter.list_session_files().unwrap().is_empty());
+    assert_eq!(adapter.parent_links(), Some(Vec::new()));
+}
+
+/// 老库没有后加的那几列与 usage_records:照样列出、读得出,token 退成没有
+#[test]
+fn alma_degrades_on_old_schema() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL, timestamp TEXT NOT NULL,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO chat_threads VALUES ('old-1', '老库的线程', 'openai:gpt-5', '{}',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z');
+        INSERT INTO chat_messages VALUES
+            ('old-1--u', 'old-1', NULL, 0, '{"id":"u","role":"user","parts":[{"type":"text","text":"老库里的提问"}]}',
+             '2026-01-01T00:00:01.000Z', '{}', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z'),
+            ('old-1--a', 'old-1', 'old-1--u', 1, '{"id":"a","role":"assistant","parts":[{"type":"text","text":"老库里的回答"},{"type":"brand-new-part"}]}',
+             '2026-01-01T00:00:30.000Z', '{}', '2026-01-01T00:00:30.000Z', '2026-01-01T00:00:30.000Z');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+    let adapter = AlmaAdapter::new().with_custom_root(db.clone());
+    let listed = adapter.list_session_files().unwrap();
+    assert_eq!(listed.len(), 1);
+    let s = adapter.parse_session(&listed[0]).unwrap();
+    assert_eq!(s.meta.title, "老库的线程");
+    assert_eq!(s.meta.model.as_deref(), Some("gpt-5"));
+    assert_eq!(s.meta.tokens_used, None);
+    assert_eq!(s.meta.message_count, 2);
+    // 不认识的 part 记一笔未知行
+    assert_eq!(s.unknown_line_count, 1);
+}
+
+/// 自定义 location:选数据目录或库文件本身都行;库不在是确定没有(读不出的库在共用的
+/// `unreadable_session_databases_freeze_instead_of_emptying` 里)
+#[test]
+fn alma_custom_root_shapes() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    let base = AlmaAdapter::new();
+    assert_eq!(
+        base.with_custom_root(dir.path().to_path_buf()).data_roots(),
+        vec![db.clone()]
+    );
+    assert_eq!(
+        base.with_custom_root(db.clone()).data_roots(),
+        vec![db.clone()]
+    );
+    // 库不在:确定没有
+    let missing = base.with_custom_root(db);
+    assert!(missing.list_session_files().unwrap().is_empty());
+    assert_eq!(missing.parent_links(), Some(Vec::new()));
+}
+
+/// Codex:Alma 经 ACP 开的会话,用户消息前面塞着 Alma 的系统提示(首轮)与每轮的上下文——
+/// 拆成 Meta、不当提问,来由写 Alma,会话记成上下文里写着的那个 Alma 线程的副本(分支的副本里先有
+/// 原线程、后有分支自己的,取最后一处)
+#[test]
+fn codex_recognizes_alma_driven_sessions() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let rollout = dir
+        .path()
+        .join("rollout-2026-12-14T17-02-47-01a273ca-4b9a-7ee1-b495-282f0b2d85c3.jsonl");
+    let lines = [
+        r#"{"timestamp":"2026-12-14T09:02:47.213Z","type":"session_meta","payload":{"id":"01a273ca-4b9a-7ee1-b495-282f0b2d85c3","timestamp":"2026-12-14T09:02:47.213Z","cwd":"/Users/tester/Documents/Alma/2026-12-14/chat-x","originator":"@agentclientprotocol/codex-acp","cli_version":"0.177.4","source":"vscode"}}"#,
+        r##"{"timestamp":"2026-12-14T09:02:50.054Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nalways response in Chinese\n</INSTRUCTIONS>"}]}}"##,
+        r#"{"timestamp":"2026-12-14T09:02:50.063Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"System: You are running inside Alma, a desktop app: the user talks to you through Alma's chat window."},{"type":"input_text","text":"[Context: <reminder>Authoritative Local DateTime: 2026-12-14 17:02:41</reminder>\n\nTHREAD ID - Your current thread ID is: alma-main. Use this when creating thread-specific files.]\n\n[Message sent-at: 2026-12-14 17:02:40]"},{"type":"input_text","text":"你好"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:02:52.968Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好呀!"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:44:08.324Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Context: <reminder>Authoritative Local DateTime: 2026-12-14 17:42:41</reminder>\n\nTHREAD ID - Your current thread ID is: alma-branch. Use this when creating thread-specific files.\n\nPARENT THREAD — This conversation was forked from thread \"你好\" (alma-main).]\n\n[Message sent-at: 2026-12-14 17:42:41]"},{"type":"input_text","text":"你好啊"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:44:42.567Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"又见面啦"}]}}"#,
+    ];
+    fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+    let r = SessionFileRef {
+        agent: AgentId::Codex,
+        native_id: "01a273ca-4b9a-7ee1-b495-282f0b2d85c3".into(),
+        file_path: rollout.to_string_lossy().into_owned(),
+        mtime_ms: 1,
+        size: 1,
+    };
+    let adapter = CodexAdapter::new();
+    let s = adapter.parse_session(&r).unwrap();
+    let t = adapter.parse_transcript(&r).unwrap();
+    assert_eq!(s.copy_of, Some((AgentId::Alma, "alma-branch".to_string())));
+    assert_eq!(s.meta.title, "你好");
+    assert_eq!(s.meta.source.as_deref(), Some("Alma"));
+    let users: Vec<&str> = t
+        .mainline
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(users, vec!["你好", "你好啊"]);
+    // Alma 塞的上下文各成一条 Meta(首轮的系统提示与上下文并成一条),排在各自那句提问前面
+    let metas: Vec<&TranscriptMessage> = t
+        .mainline
+        .iter()
+        .filter(|m| {
+            m.text.starts_with("System: You are running inside Alma")
+                || m.text.starts_with("[Context: ")
+        })
+        .collect();
+    assert_eq!(metas.len(), 2);
+    assert!(metas.iter().all(|m| m.kind == MessageKind::Meta));
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("running inside Alma")));
+
+    // 不是 Alma 开的会话,以 "[Context: " 开头、没有线程 id 的话照常是提问,也不是副本
+    let plain = dir
+        .path()
+        .join("rollout-2026-12-14T18-00-00-01a273ca-0000-7ee1-b495-282f0b2d85c3.jsonl");
+    fs::write(
+        &plain,
+        [
+            lines[0].replace("@agentclientprotocol/codex-acp", "codex_cli_rs"),
+            r#"{"timestamp":"2026-12-14T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Context: 这是我自己写的话]"}]}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let plain_ref = SessionFileRef {
+        file_path: plain.to_string_lossy().into_owned(),
+        ..r
+    };
+    let p = adapter.parse_session(&plain_ref).unwrap();
+    assert_eq!(p.copy_of, None);
+    assert_eq!(p.meta.title, "[Context: 这是我自己写的话]");
+
+    // 命令行里的会话贴了一段真的 Alma 上下文来排查:不是 ACP 起的,照常是提问、不算副本
+    let pasted = dir
+        .path()
+        .join("rollout-2026-12-14T18-10-00-01a273ca-1111-7ee1-b495-282f0b2d85c3.jsonl");
+    fs::write(
+        &pasted,
+        [
+            lines[0].replace("@agentclientprotocol/codex-acp", "codex_cli_rs"),
+            lines[4].to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let pasted_ref = SessionFileRef {
+        file_path: pasted.to_string_lossy().into_owned(),
+        ..plain_ref.clone()
+    };
+    let p = adapter.parse_session(&pasted_ref).unwrap();
+    assert_eq!(p.copy_of, None);
+    assert_eq!(p.meta.source.as_deref(), Some("CLI"));
+    assert!(p.units.iter().any(|u| u.text.contains("THREAD ID")));
+
+    // Codex 派出的子线程:Alma 的上下文只在复制来的父线程历史里,它自己干的活只有这一份,不算副本
+    let child = dir
+        .path()
+        .join("rollout-2026-12-14T17-55-50-01a273fa-e02b-79f2-9411-0e751493503d.jsonl");
+    let inherited = lines[2].replacen('{', r#"{"ordinal":1,"#, 1);
+    fs::write(
+        &child,
+        [
+            r#"{"timestamp":"2026-12-14T09:55:50.965Z","ordinal":0,"type":"session_meta","payload":{"id":"01a273fa-e02b-79f2-9411-0e751493503d","timestamp":"2026-12-14T09:55:50.965Z","cwd":"/Users/tester/Documents/Alma/2026-12-14/chat-x","originator":"@agentclientprotocol/codex-acp","cli_version":"0.177.4","source":{"subagent":{"thread_spawn":{"parent_thread_id":"01a273ca-4b9a-7ee1-b495-282f0b2d85c3","depth":1,"agent_path":"/root/list_directory"}}},"thread_source":"subagent","agent_path":"/root/list_directory","subagent_history_start_ordinal":2}}"#,
+            inherited.as_str(),
+            r#"{"timestamp":"2026-12-14T09:55:52.000Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"当前目录里只有一个文件"}]}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let child_ref = SessionFileRef {
+        native_id: "01a273fa-e02b-79f2-9411-0e751493503d".into(),
+        file_path: child.to_string_lossy().into_owned(),
+        ..plain_ref
+    };
+    let c = adapter.parse_session(&child_ref).unwrap();
+    assert_eq!(c.copy_of, None);
+    assert!(c.meta.spawned);
+    assert!(c.units.iter().any(|u| u.text.contains("只有一个文件")));
+    assert!(!c.units.iter().any(|u| u.text.contains("你好")));
 }

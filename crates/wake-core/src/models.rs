@@ -32,13 +32,14 @@ pub enum AgentId {
     MimoCode,
     DoubaoWork,
     QwenWork,
+    Alma,
 }
 
 impl AgentId {
     /// 全部 agent,**枚举声明序**(= Ord = 用户钉的侧栏展示序;面板成组、
     /// 表单下拉共用同一顺序)。曾误抄 create_adapters 的构造序,下拉与侧栏
     /// 排序当场对不上——契约测试现在卡它与 Ord 一致
-    pub const ALL: [AgentId; 26] = [
+    pub const ALL: [AgentId; 27] = [
         AgentId::ClaudeCode,
         AgentId::Codex,
         AgentId::Grok,
@@ -65,6 +66,7 @@ impl AgentId {
         AgentId::MimoCode,
         AgentId::DoubaoWork,
         AgentId::QwenWork,
+        AgentId::Alma,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -95,6 +97,7 @@ impl AgentId {
             AgentId::MimoCode => "mimo-code",
             AgentId::DoubaoWork => "doubao-work",
             AgentId::QwenWork => "qwenwork",
+            AgentId::Alma => "alma",
         }
     }
 
@@ -126,6 +129,7 @@ impl AgentId {
             "mimo-code" => Some(AgentId::MimoCode),
             "doubao-work" => Some(AgentId::DoubaoWork),
             "qwenwork" => Some(AgentId::QwenWork),
+            "alma" => Some(AgentId::Alma),
             _ => None,
         }
     }
@@ -161,6 +165,7 @@ impl AgentId {
             // 阿里的桌面 agent,app 里显示的名字是「千问办公」;与别家一样用拉丁字母,取包名
             // QwenWorkCN 的写法(Doubao Work 先例)。中文名在 parse_agent 里当别名认
             AgentId::QwenWork => "Qwen Work",
+            AgentId::Alma => "Alma",
         }
     }
 
@@ -279,6 +284,8 @@ impl AgentId {
             AgentId::DoubaoWork => "brands/doubao-work.png",
             // 官方 app 图标(QwenWorkCN.app 的 icon.icns),两模式通用,ZCode 同款
             AgentId::QwenWork => "brands/qwenwork.png",
+            // 官方 app 图标(白色圆角方块上的黑线条少女),两模式通用,ZCode 同款
+            AgentId::Alma => "brands/alma.png",
         }
     }
 }
@@ -491,6 +498,10 @@ pub struct ParsedSession {
     /// wake-cli / wake-mcp),落 wake_lookups 表。与 units 同一处派生
     /// (`ParsedSession::derive`):自指回声过滤把这些调用从索引里跳过了,不记就没有仪表
     pub wake_lookups: Vec<WakeLookup>,
+    /// 这条会话是外壳产品借本家引擎开的副本(Alma 用 ACP 跑的 Codex)时,原件是外壳那边的哪个会话:
+    /// (外壳, 原生 id)。引擎那一家解析时按内容认出来(`parse_utils::shell_context`);原件在索引里时
+    /// 扫描把它记成认领、不入库,原件不在了放回来(不变量 9,`Store::sync_linked_claims`)
+    pub copy_of: Option<(AgentId, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
