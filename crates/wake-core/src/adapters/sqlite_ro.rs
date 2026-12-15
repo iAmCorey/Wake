@@ -31,19 +31,7 @@ pub fn open_sqlite_ro(db: &Path, tag: &str) -> Option<SqliteRo> {
             return Some(SqliteRo { conn, _tmp: None });
         }
     }
-    // 目录名带库路径的哈希:同一 tag 的两个实例(Hermes 多档案、Codex 默认 + 自定义根、
-    // 多 host 镜像)并发走到这里时不能共用一个目录,否则互相覆盖 db.sqlite、先退出的
-    // 一方 remove_dir_all 把另一方的连接从脚下抽走(2026-09-22 review)
-    let path_hash = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        db.hash(&mut h);
-        h.finish()
-    };
-    let tmp = std::env::temp_dir().join(format!(
-        "wake-{tag}-{}-{path_hash:016x}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&tmp).ok()?;
+    let tmp = private_temp_dir(tag)?;
     let guard = TempDirGuard(tmp.clone());
     let db_copy = tmp.join("db.sqlite");
     fs::copy(db, &db_copy).ok()?;
@@ -58,6 +46,31 @@ pub fn open_sqlite_ro(db: &Path, tag: &str) -> Option<SqliteRo> {
         conn,
         _tmp: Some(guard),
     })
+}
+
+/// 拷贝那一档的临时目录:每次一个新目录(进程内计数)。同一 tag 的两个实例(Hermes 多档案、Codex
+/// 默认 + 自定义根、多 host 镜像)并发走到这里时不能共用,否则互相覆盖 db.sqlite、先退出的一方
+/// remove_dir_all 把另一方的连接从脚下抽走(2026-09-22 review)。目录只新建、不沿用已有的,Unix 上
+/// 权限 0700:别家的库里常带凭证(Alma 的 API key、Kilo / MiMo 的 token),Linux 的 /tmp 是各用户共用
+/// 的,同名目录可能是别人先建好的——撞上就换个名字,几次都撞上就放弃这一档
+fn private_temp_dir(tag: &str) -> Option<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..8 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wake-{tag}-{}-{n}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// 查不到是没有这张表;查询本身出错(文件不是 SQLite、读到一半出错)往上交,别当成没有——
@@ -140,4 +153,24 @@ pub fn db_cache_stamp(db: &Path) -> i64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (mtime, SCAN_EPOCH.load(Ordering::Relaxed)).hash(&mut h);
     h.finish() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 拷贝那一档每次一个新目录,Unix 上只有自己读得进去
+    #[test]
+    fn copy_fallback_dirs_are_fresh_and_private() {
+        let a = private_temp_dir("test").unwrap();
+        let b = private_temp_dir("test").unwrap();
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let _ = (fs::remove_dir(&a), fs::remove_dir(&b));
+    }
 }
