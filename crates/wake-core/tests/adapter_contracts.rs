@@ -1035,6 +1035,14 @@ fn desktop_status_does_not_hide_the_question() {
         assert_eq!(t.mainline[4].text, "下一步做什么");
         assert!(t.mainline[8].text.contains("Background (from the session"));
         assert_eq!(t.mainline[11].text, "截图里这个按钮对吗");
+        // 来源徽章:Claude 按每行的 entrypoint(claude-desktop);Qoder 的会话文件不在
+        // transcript/ 里就是命令行写的
+        let surface = if r.agent == AgentId::ClaudeCode {
+            "Desktop"
+        } else {
+            "CLI"
+        };
+        assert_eq!(t.meta.source.as_deref(), Some(surface), "{:?}", r.agent);
     }
 
     let claude = ClaudeAdapter::new().with_custom_root(projects);
@@ -1858,6 +1866,7 @@ fn qoder_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("qoder-performance"));
     assert_eq!(s.meta.tokens_used, Some(160));
     assert_eq!(s.meta.message_count, 4);
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_eq!(s.unknown_line_count, 1);
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -1910,6 +1919,7 @@ fn qoder_parse_contract() {
         child.title, "子代理任务：检查清理回调",
         "sidechain 行照常读"
     );
+    assert_eq!(child.source.as_deref(), Some("CLI"), "子代理随派它的会话");
     assert_eq!(
         path_links(rooted.as_ref()),
         vec![edge(
@@ -2133,6 +2143,13 @@ fn cursor_ide_parse_contract() {
     // 各有一份时,scanner 才能按同一 key 去重裁决
     assert_eq!(s.meta.key, "cursor:cide-0001");
     assert_eq!(s.meta.agent, AgentId::Cursor);
+    // IDE 库里的会话都是 IDE 起的,快路径给的 meta 也一样
+    assert_eq!(s.meta.source.as_deref(), Some("IDE"));
+    let quick = adapter.quick_meta(std::slice::from_ref(&r)).unwrap();
+    assert_eq!(
+        quick.get(&r.file_path).and_then(|m| m.source.as_deref()),
+        Some("IDE")
+    );
     assert_eq!(s.meta.title, "Cursor IDE QR fix");
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.project_name, "wakefx");
@@ -2312,6 +2329,8 @@ fn cursor_parse_contract() {
     for meta in [&s.meta, &t.meta] {
         assert_eq!(meta.model.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(meta.tokens_used, None);
+        // IDE 库里有这个会话的 composer:IDE 起的(两端都写转录)
+        assert_eq!(meta.source.as_deref(), Some("IDE"));
     }
     let custom = CursorAdapter::new()
         .with_custom_root(fixture("cursor"))
@@ -2319,6 +2338,10 @@ fn cursor_parse_contract() {
         .expect("cursor custom-root parse");
     assert_eq!(custom.meta.model, None);
     assert_eq!(custom.meta.tokens_used, None);
+    assert_eq!(
+        custom.meta.source, None,
+        "没有 IDE 库可查,也不在 CLI 的会话库里"
+    );
 
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -2903,6 +2926,9 @@ fn kimi_parse_contract() {
     assert_eq!(s.meta.created_at, ms("2026-08-06T12:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-06T12:30:00Z"));
     assert_eq!(s.meta.message_count, 2);
+    // 走 context.append_loop_event 的只有一条两端都写的 tool.result,助手回复在
+    // context.append_message 里:分不出是哪一端(命令行按步写的见 kimi_cli_wire_contract)
+    assert_eq!(s.meta.source, None, "tool.result 两端都写,不算");
     // wibble.record 计 unknown;metadata/config/tools/turn.*/append_loop_event 不计
     assert_eq!(s.unknown_line_count, 1);
 
@@ -2933,6 +2959,7 @@ fn kimi_parse_contract() {
         .parse_session(&placeholder)
         .expect("kimi placeholder parse");
     assert_eq!(s2.meta.title, "占位标题会话应回退到这句");
+    assert_eq!(s2.meta.source, None, "还没有助手回复,分不出是哪一端");
 }
 
 /// Kimi Code 桌面端(0.4x)的 wire(PR #61):助手回复在 agent.message.appended,包装层
@@ -3006,6 +3033,13 @@ fn kimi_desktop_wire_contract() {
     assert_eq!(s.meta.project_name, "wakefx");
     assert_eq!(s.meta.message_count, 5);
     assert_seq_contract(adapter.as_ref(), r);
+    // 桌面端:工具结果偶尔也走 context.append_loop_event,有 agent.message.appended 就是桌面端;
+    // 子代理一样
+    assert_eq!(s.meta.source.as_deref(), Some("Desktop"));
+    let sub = adapter
+        .parse_session(&sub_ref)
+        .expect("kimi desktop subagent");
+    assert_eq!(sub.meta.source.as_deref(), Some("Desktop"));
 }
 
 /// Kimi 派出去的子代理(`agents/<id>/wire.jsonl`,state.json 里 `type: "sub"`)作为子会话入库:
@@ -3225,6 +3259,7 @@ fn kimi_cli_wire_contract() {
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.message_count, 4);
     assert!(!s.meta.archived);
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_seq_contract(adapter.as_ref(), r);
 
     // 分叉:forked 之前从父会话复制来的那段折成一条;state.json 的 archived 照搬
@@ -3244,6 +3279,8 @@ fn kimi_cli_wire_contract() {
         .contains("2 messages inherited from the parent session"));
     assert_eq!(fork.mainline[2].text, "已抽成 useQrScanner。");
     assert!(fork.meta.archived);
+    // 来源看 forked 之后自己的记录(命令行按步写的)
+    assert_eq!(fork.meta.source.as_deref(), Some("CLI"));
     assert_eq!(
         adapter.parent_links(),
         Some(vec![(format!("kimi:{fork_id}"), format!("kimi:{main_id}"))])
@@ -3269,6 +3306,10 @@ fn kimi_cli_wire_contract() {
         Some("README.md")
     );
     assert_eq!(migrated.unknown_line_count, 0);
+    assert_eq!(
+        migrated.meta.source, None,
+        "迁移来的回复在 context.append_message 里,分不出是哪一端"
+    );
 
     // 自定义 location 只选到某个 wd_* 工作目录桶:会话照样列得出,工作目录照样查得到
     let bucket = KimiAdapter::new()
@@ -3317,6 +3358,7 @@ fn antigravity_parse_contract() {
     assert_eq!(s.meta.created_at, ms("2026-08-06T13:00:00Z"));
     assert_eq!(s.meta.message_count, 12); // step_count
     assert!(s.meta.file_path.ends_with("#ag-0001")); // 虚拟路径
+    assert_eq!(s.meta.source, None, "老库没有 app_data_dir,分不出是哪一端");
 
     // 正文加密:唯一一条 System 消息承载 preview 与说明,FTS 搜得到 preview
     assert_eq!(
@@ -3489,20 +3531,21 @@ fn antigravity_transcripts_replace_index_cards() {
     assert!(t.mainline[3].images.is_empty());
     assert_seq_contract(adapter.as_ref(), r);
 
-    // 卡片:preview 作标题,正文是加密说明;同一会话转录读不出时就是它
+    // 卡片:preview 作标题,正文是加密说明;同一会话转录读不出时就是它。来自哪一端按索引记的
+    // app 数据目录
     let card1 = adapter.parse_transcript(&refs[0]).expect("ag-1 card");
     assert_eq!(card1.meta.title, "Dashboard buttons");
     assert_eq!(card1.meta.source.as_deref(), Some("IDE"));
     let card2 = adapter.parse_transcript(&refs[2]).expect("ag-2 card");
     assert_eq!(card2.meta.title, "Card only conversation");
-    assert_eq!(card2.meta.source, None);
+    assert_eq!(card2.meta.source.as_deref(), Some("Desktop"));
     assert!(card2.mainline[0].text.contains("encrypted"));
 
-    // 没进索引的会话:工作区取工具的工作目录,桌面端不挂 via
+    // 没进索引的会话:工作区取工具的工作目录,来自哪一端看转录所在的 app 数据目录(桌面端)
     let r4 = refs.iter().find(|r| r.native_id == "ag-4").expect("ag-4");
     let s4 = adapter.parse_session(r4).expect("ag-4 parse_session");
     assert_eq!(s4.meta.project_path, "/Users/tester/Github/wakefx");
-    assert_eq!(s4.meta.source, None);
+    assert_eq!(s4.meta.source.as_deref(), Some("Desktop"));
     assert_eq!(s4.meta.title, "Fix the button layout on the dashboard");
 
     // watcher 入口与列表同一个判据(含索引那一行算进的指纹)
@@ -6648,7 +6691,7 @@ fn hermes_parse_contract() {
     assert_eq!(s.meta.title, "Hermes QR fix"); // 库内标题优先
     assert_eq!(s.meta.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(s.meta.tokens_used, Some(450));
-    assert_eq!(s.meta.source, None); // cli 不打徽章
+    assert_eq!(s.meta.source.as_deref(), Some("CLI")); // 库里记 cli
     assert_eq!(s.meta.project_path, ""); // 库里没有 cwd
     assert_eq!(s.meta.created_at, ms("2026-08-08T07:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-08T07:02:00Z"));
@@ -6892,7 +6935,7 @@ fn openclaw_parse_contract() {
     assert_eq!(s3.meta.title, "Node label");
     assert_eq!(s3.meta.model.as_deref(), Some("gpt-5.5"));
     assert_eq!(s3.meta.tokens_used, None);
-    assert_eq!(s3.meta.source, None); // cli 不打徽章
+    assert_eq!(s3.meta.source.as_deref(), Some("CLI")); // channel 记 cli
     assert_eq!(s3.meta.message_count, 2);
 
     // —— 旧版 jsonl:file_ref 只认 agents/<id>/sessions/ 下的活转录
@@ -7818,6 +7861,7 @@ fn codebuddy_parse_contract() {
     assert_eq!(s.meta.created_at, 1781000000000);
     assert_eq!(s.meta.updated_at, 1781000002400);
     assert_eq!(s.meta.key, "codebuddy:cb000001-aaaa-bbbb-cccc-000000000001");
+    assert_eq!(s.meta.source, None, "没有 session-meta 快照,分不出是哪一端");
     assert_eq!(s.unknown_line_count, 1); // wibble-row;summary/turn-metrics/file-history-snapshot 不计
 
     let roles: Vec<Role> = t.mainline.iter().map(|m| m.role).collect();
@@ -7894,6 +7938,8 @@ fn codebuddy_topic_title_and_model_id_fallback() {
     assert_eq!(s.meta.title, "Weekly report draft");
     assert_eq!(s.meta.model.as_deref(), Some("hy3"));
     assert_eq!(s.meta.tokens_used, Some(900 + 120));
+    // session-meta 快照记着宿主 `codebuddy.ai/hostKind: cli`
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_eq!(s.unknown_line_count, 0);
     assert_eq!(t.mainline.len(), 2);
     assert!(t.mainline[1]
@@ -8022,6 +8068,8 @@ fn codebuddy_ide_context_and_internal_rows() {
     );
     assert!(t.mainline[9].text.starts_with("<command-message>goal"));
     assert_eq!(s.meta.message_count, 6);
+    // session-meta 快照记着宿主 `codebuddy.ai/hostKind: ide`(作者的真实会话)
+    assert_eq!(s.meta.source.as_deref(), Some("IDE"));
     assert!(
         s.meta.title.starts_with("把二维码组件的轮询改成可取消的"),
         "{}",
@@ -8144,6 +8192,12 @@ fn workbuddy_is_a_codebuddy_twin() {
     assert_eq!(meta.agent, AgentId::Workbuddy);
     assert_eq!(meta.key, "workbuddy:cb000001-aaaa-bbbb-cccc-000000000001");
     assert_eq!(meta.title, "QR effect cleanup");
+    // 只有桌面 app:转录里记着宿主也不挂来源徽章
+    let hosted = refs
+        .iter()
+        .find(|r| r.native_id == "cb000002-aaaa-bbbb-cccc-000000000002")
+        .unwrap();
+    assert_eq!(rooted.parse_session(hosted).unwrap().meta.source, None);
     assert!(
         wake_core::services::terminal::resume_targets(&[], &meta).is_empty(),
         "没有 CLI 的 agent 不画 Open In"
@@ -8281,6 +8335,7 @@ fn qwenwork_is_a_qoder_twin() {
         "首条提问而不是 last-prompt 的\"继续\""
     );
     assert_eq!(s.meta.message_count, 4);
+    assert_eq!(s.meta.source, None, "只有桌面 app,不挂来源徽章");
     let t = rooted.parse_transcript(&refs[0]).unwrap();
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -8359,6 +8414,11 @@ fn qoder_task_transcripts_are_sessions() {
     assert_eq!(s.unknown_line_count, 0);
     assert_eq!(s.meta.title, "看看这个项目的代码质量");
     assert_eq!(s.meta.project_path, "/Users/tester/blog");
+    assert_eq!(
+        s.meta.source.as_deref(),
+        Some("IDE"),
+        "IDE / Qoder CN 的任务"
+    );
     let t = rooted.parse_transcript(&refs[0]).unwrap();
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -8381,6 +8441,22 @@ fn qoder_task_transcripts_are_sessions() {
         ],
         "删除时连同工具结果边车"
     );
+
+    // 子代理在派它的会话的同名目录里(任务的也在 `<project-key>/<id>/`,不在 transcript/ 里),
+    // 来源随那份会话;那份会话的文件两处都找不到就不挂
+    let subagent = |owner: &str| {
+        let dir = slug.join(owner).join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent-helper.jsonl");
+        let mut ask = base("user", "s1", "2026-07-27T15:32:30.000000Z");
+        ask["isSidechain"] = true.into();
+        ask["message"] = serde_json::json!({"role": "user", "content": "列一下 src 目录"});
+        fs::write(&file, jsonl(&[ask])).unwrap();
+        let r = fs_ref(AgentId::Qoder, &file, "agent-helper");
+        rooted.parse_session(&r).unwrap().meta.source
+    };
+    assert_eq!(subagent(id).as_deref(), Some("IDE"));
+    assert_eq!(subagent("gone-session"), None);
 }
 
 // ---------------------------------------------------------------- 记忆(只读镜像)

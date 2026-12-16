@@ -38,11 +38,11 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 
 | Agent | Data source | Model | Via |
 |---|---|---|---|
-| Claude Code | `~/.claude/projects/**/*.jsonl` | ✅ | — |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | ✅ | ✅ |
 | Codex CLI | `~/.codex/sessions/**/*.jsonl[.zst]` + `state_5.sqlite` | ✅ | ✅ |
-| Qoder | `~/.qoder/projects/*/*.jsonl` + Qoder IDE / Qoder CN tasks in `projects/*/transcript/*.jsonl` | ✅ | — |
+| Qoder | `~/.qoder/projects/*/*.jsonl` + Qoder IDE / Qoder CN tasks in `projects/*/transcript/*.jsonl` | ✅ | ✅ |
 | Copilot CLI | `~/.copilot/session-store.db` | — | — |
-| Cursor | `~/.cursor/projects/**/agent-transcripts` + Cursor's `state.vscdb` (IDE chats) | ✅ | — |
+| Cursor | `~/.cursor/projects/**/agent-transcripts` + Cursor's `state.vscdb` (IDE chats) | ✅ | ✅ |
 | OpenCode | `~/.local/share/opencode/opencode.db` | ✅ | — |
 | OpenCode 2 (`opencode2`) | `~/.local/share/opencode/{opencode.db,opencode-next.db}` | ✅ | — |
 | Kiro | `~/.kiro/sessions/cli` | ✅ | — |
@@ -50,12 +50,12 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` | ✅ | — |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | ✅ | — |
 | Grok Build | `~/.grok/sessions/**/updates.jsonl` | ✅ | — |
-| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` | — | — |
+| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` | — | ✅ |
 | Antigravity | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-ide/brain`, `~/.gemini/antigravity-cli/brain` + `~/.gemini/antigravity-cli/conversation_summaries.db` | ✅ | ✅ |
 | DeepSeek Harness (`dsh`) | `~/.dsh/sessions/**/session*.jsonl[.zstd]` | ✅ | — |
 | Hermes Agent | `~/.hermes/state.db` + `profiles/*/state.db` | ✅ | ✅ |
 | OpenClaw | `~/.openclaw/agents/*/agent/openclaw-agent.sqlite` + `agents/*/sessions/*.jsonl` | ✅ | ✅ |
-| CodeBuddy | `~/.codebuddy/projects/*/*.jsonl` | ✅ | — |
+| CodeBuddy | `~/.codebuddy/projects/*/*.jsonl` | ✅ | ✅ |
 | WorkBuddy | `~/.workbuddy/projects/*/*.jsonl` | ✅ | — |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | ✅ | — |
 | Craft Agents | `~/.craft-agent/workspaces/*/sessions/*/session.jsonl` | ✅ | ✅ |

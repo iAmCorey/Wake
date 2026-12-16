@@ -676,6 +676,19 @@ pub fn true_at(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
 }
 
+/// 会话自己记的"从哪里发起"(Hermes 的 source、OpenClaw 的 channel:cli / telegram / discord…;
+/// CodeBuddy 的宿主 hostKind:cli / ide)作来源徽章:命令行写成 "CLI"、IDE 写成 "IDE"——同一产品
+/// 有命令行又有别的入口的,两边都标出来,写法与 Codex 等家一致;消息渠道原样,空的不挂
+pub fn launch_surface(raw: Option<&str>) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let surface = match raw {
+        "cli" => "CLI",
+        "ide" => "IDE",
+        other => other,
+    };
+    Some(surface.to_string())
+}
+
 /// JSON 里"有就是非空字符串、否则没有"的字段:标题、模型名、cwd 一类
 pub fn optional_string(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)

@@ -267,8 +267,12 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 /// "25" = 用户按停时补写的 `[Request interrupted by user…]` 不算提问(Claude Code 等;原先当用户消息
 ///       显示、计数);Qoder 收进 IDE / Qoder CN 的任务转录(PR #81)。"24" 已推上 main,所以另起一档;
 /// "26" = Codex 认出 Alma 用 ACP 开的会话:Alma 塞的系统提示与每轮的上下文切成 Meta(提问不再带着
-///       它们、标题不再是系统提示),会话记上原件(sessions.copy_of),Alma 那个线程在索引里时归它认领
-pub const FTS_FORMAT: &str = "26";
+///       它们、标题不再是系统提示),会话记上原件(sessions.copy_of),Alma 那个线程在索引里时归它认领;
+/// "27" = 同一产品有命令行又有桌面端 / IDE 的几家挂上来源徽章(sessions.source):Claude Code 按
+///       entrypoint、Antigravity 按会话所在的 app 数据目录、Cursor、Qoder、Kimi Code、CodeBuddy;
+///       Hermes / OpenClaw 的命令行会话也挂 "CLI"。徽章是解析时派生的,老行靠这轮重解析写对。
+///       "26" 已推上 main,所以另起一档
+pub const FTS_FORMAT: &str = "27";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,
@@ -1025,22 +1029,31 @@ impl Store {
             let Some(update) = updates.get(&r.file_path) else {
                 continue;
             };
+            // 每轮扫描对每份胜出的副本都跑一遍,语句走缓存、不每行重新编译
             if let Some(project) = update.project.as_deref().filter(|p| !p.is_empty()) {
                 let name = crate::adapters::parse_utils::project_name_of(project);
-                changed |= tx.execute(
-                    "UPDATE sessions SET project_path = ?1, project_name = ?2
-                     WHERE file_path = ?3 AND file_mtime = ?4 AND file_size = ?5
-                       AND parent_key = '' AND (project_path <> ?1 OR project_name <> ?2)",
-                    params![project, name, r.file_path, r.mtime_ms, r.size],
-                )? > 0;
+                changed |= tx
+                    .prepare_cached(
+                        "UPDATE sessions SET project_path = ?1, project_name = ?2
+                         WHERE file_path = ?3 AND file_mtime = ?4 AND file_size = ?5
+                           AND parent_key = '' AND (project_path <> ?1 OR project_name <> ?2)",
+                    )?
+                    .execute(params![project, name, r.file_path, r.mtime_ms, r.size])?
+                    > 0;
             }
-            if let Some(model) = update.model.as_deref().filter(|m| !m.is_empty()) {
-                changed |= tx.execute(
-                    "UPDATE sessions SET model = ?1
-                     WHERE file_path = ?2 AND file_mtime = ?3 AND file_size = ?4
-                       AND model IS NOT ?1",
-                    params![model, r.file_path, r.mtime_ms, r.size],
-                )? > 0;
+            // 模型与来源徽章:侧档知道才写,不知道的不清掉库里已有的
+            for (column, value) in [("model", &update.model), ("source", &update.source)] {
+                let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                changed |= tx
+                    .prepare_cached(&format!(
+                        "UPDATE sessions SET {column} = ?1
+                         WHERE file_path = ?2 AND file_mtime = ?3 AND file_size = ?4
+                           AND {column} IS NOT ?1"
+                    ))?
+                    .execute(params![value, r.file_path, r.mtime_ms, r.size])?
+                    > 0;
             }
         }
         tx.commit()?;

@@ -2198,7 +2198,11 @@ fn antigravity_cli_transcript_is_read() {
         run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
         let s = store.get_session(KEY).unwrap().expect("会话入库");
         assert_eq!(s.file_path, transcript.to_string_lossy(), "转录压过卡片");
-        assert_eq!(s.source, None, "CLI 是默认形态,不挂 via 徽章");
+        assert_eq!(
+            s.source.as_deref(),
+            Some("CLI"),
+            "命令行起的会话也挂来源徽章"
+        );
     }
 }
 

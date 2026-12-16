@@ -503,6 +503,8 @@ impl SessionFileRef {
 pub struct SidecarMeta {
     pub project: Option<String>,
     pub model: Option<String>,
+    /// 来源徽章(Cursor:IDE 库里的 composer 晚于转录落盘时,解析那一刻还判不出是 IDE 起的)
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
