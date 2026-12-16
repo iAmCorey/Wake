@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use serde_json::json;
 use wake_core::adapters::claude::ClaudeAdapter;
 use wake_core::adapters::codex::CodexAdapter;
+use wake_core::adapters::droid::DroidAdapter;
 use wake_core::adapters::AgentAdapter;
 use wake_core::db::Store;
 use wake_core::mcp::tools::{self, TranscriptCache};
@@ -3238,4 +3239,63 @@ fn engine_copies_follow_their_original() {
     run_scan(&three, &store, &rec, false).unwrap();
     assert!(indexed("alma:t1"));
     assert!(!indexed("codex:copy-3") && claimed("codex:copy-3"));
+}
+
+/// 分支下面随父会话删的子会话停在分支上,不压到原会话(Droid:fork 派出去的 Task 子代理)。删原
+/// 会话时 fork 连同它派的子代理留下;删 fork 时子代理随它走(Codex review 2026-12-16)
+#[test]
+fn spawned_children_of_a_branch_stay_with_the_branch() {
+    const A: &str = "a0000000-0000-4000-8000-00000000000a";
+    const B: &str = "b0000000-0000-4000-8000-00000000000b";
+    const C: &str = "c0000000-0000-4000-8000-00000000000c";
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("sessions").join("-tmp-proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = |id: &str, text: &str, at: &str| {
+        json!({"type": "message", "id": id, "timestamp": at,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+    };
+    let write = |id: &str, rows: Vec<serde_json::Value>| {
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(project.join(format!("{id}.jsonl")), body).unwrap();
+    };
+    write(
+        A,
+        vec![
+            json!({"type": "session_start", "id": A, "title": "Original", "cwd": "/tmp/proj"}),
+            prompt("m1", "start here", "2026-12-15T09:00:00.000Z"),
+        ],
+    );
+    write(
+        B,
+        vec![
+            json!({"type": "session_start", "id": B, "title": "Fork", "cwd": "/tmp/proj",
+                "parent": A, "forkedAtMessageId": "m1"}),
+            prompt("m1", "start here", "2026-12-15T09:00:00.000Z"),
+            prompt("m2", "keep going in the fork", "2026-12-15T10:00:00.000Z"),
+        ],
+    );
+    write(
+        C,
+        vec![
+            json!({"type": "session_start", "id": C, "title": "Count files", "cwd": "/tmp/proj",
+                "callingSessionId": B, "callingToolUseId": "toolu_b"}),
+            prompt("s1", "count the files", "2026-12-15T10:01:00.000Z"),
+        ],
+    );
+    let adapters: Vec<Box<dyn AgentAdapter>> =
+        vec![DroidAdapter::new().with_custom_root(home.path().to_path_buf())];
+    let dir = tempfile::tempdir().unwrap();
+    let store = temp_store(dir.path());
+    run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
+    let key = |id: &str| format!("droid:{id}");
+    let deleted = |id: &str| {
+        let meta = store.get_session(&key(id)).unwrap().unwrap();
+        let plan = wake_core::cleanup::delete_plan(&store, &adapters, &meta).unwrap();
+        let keys: Vec<String> = plan.sessions.iter().map(|s| s.key.clone()).collect();
+        (keys, plan.kept_branches)
+    };
+
+    assert_eq!(deleted(A), (vec![key(A)], 1), "fork 连同它派的子代理留下");
+    assert_eq!(deleted(B), (vec![key(B), key(C)], 0), "子代理随 fork 走");
 }

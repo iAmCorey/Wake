@@ -1000,10 +1000,27 @@ fn sync_parent_links(
         }
 
         // 各 location 只能看见自己的直接/局部链；合并后再走到全局 root。转录放在父会话
-        // 目录里的子代理停在那个会话上(见 flattened_parent)
+        // 目录里的子代理、分支派出去的子会话停在各自的父会话上(见 flattened_parent)
+        let outlives = |key: &str| {
+            owner_by_key
+                .get(key)
+                .zip(source_by_key.get(key))
+                .is_some_and(|(&ix, path)| adapters[ix].child_outlives_parent(path))
+        };
+        // 是分支、自己又挂着子会话的那几条(只问这些,别的子会话不用读)
+        let parents: std::collections::HashSet<&str> =
+            direct.values().map(String::as_str).collect();
+        let branches: std::collections::HashSet<&str> = direct
+            .keys()
+            .map(String::as_str)
+            .filter(|key| parents.contains(key) && outlives(key))
+            .collect();
         let mut desired_map = std::collections::HashMap::new();
         for child in direct.keys() {
-            if let Some(parent) = flattened_parent(child, &direct, |key| pinned.contains(key)) {
+            let stop = |current: &str, parent: &str| {
+                pinned.contains(current) || (branches.contains(parent) && !outlives(current))
+            };
+            if let Some(parent) = flattened_parent(child, &direct, stop) {
                 desired_map.insert(child.clone(), parent);
             }
         }
@@ -1167,15 +1184,21 @@ pub fn refresh_parent_links(
     }
 }
 
-/// 沿直接关系往上走到根。`pinned` 的会话(父会话写在路径里的子代理,`parent_in_path`)
-/// 停在直接父会话上、不再往上走:它的转录在那个会话的目录里,删那个会话时连目录一起进
-/// 废纸篓,树得与目录一致——压到更上一层,删分支 / 分叉时它的墓碑就漏了,另一个 location
-/// 里的副本会再冒出来(Codex review 2026-10-12)。这种子代理的目录里不再套会话,也没有哪家
-/// 从子代理分叉,所以树最多两层:根 → 分支或分叉 → 它派的子代理(db 的 ROOT_* 汇总按两层算)
+/// 沿直接关系往上走到根,`stop(当前, 它的父会话)` 为真就停在那个父会话上。两种会话停在直接
+/// 父会话上、不再往上走:
+/// - 父会话写在路径里的子代理(`parent_in_path`):它的转录在那个会话的目录里,删那个会话时连
+///   目录一起进废纸篓,树得与目录一致——压到更上一层,删分支 / 分叉时它的墓碑就漏了,另一个
+///   location 里的副本会再冒出来(Codex review 2026-10-12);
+/// - 分支(`child_outlives_parent`)下面随父会话删的子会话:删原会话时分支留下,它派的子代理得
+///   跟着它留下,压到原会话上就会被一起删掉,删分支时反而留下(Droid 的 fork 派的 Task、Alma
+///   分支派的后台运行;Codex review 2026-12-16)。子代理再派的子代理也停在这个分支上。
+///
+/// 分支本身照常压到根,子代理的目录里不再套会话,也没有哪家从子代理分叉,所以树最多两层:
+/// 根 → 分支或分叉 → 它派的子会话(db 的 ROOT_* 汇总按两层算)
 fn flattened_parent(
     child: &str,
     direct: &std::collections::HashMap<String, String>,
-    pinned: impl Fn(&str) -> bool,
+    stop: impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let mut current = child;
     let mut seen = std::collections::HashSet::from([child]);
@@ -1184,7 +1207,7 @@ fn flattened_parent(
         if !seen.insert(parent.as_str()) {
             return None;
         }
-        if pinned(current) || !direct.contains_key(parent) {
+        if stop(current, parent) || !direct.contains_key(parent) {
             return Some(parent.clone());
         }
         current = parent;
