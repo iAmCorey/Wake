@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.10.5] — 2026-12-16
 
 - New: Alma chats are indexed from the Alma desktop app (`chat_threads.db`, read-only), showing the version you're looking at after editing or regenerating. Chats you branch off a message are listed under the original, and threads Alma opens for scheduled tasks and background runs are marked as the agent's own. Incognito chats are left out. On macOS, Open In opens the chat in Alma (#93, thanks @Felictycf)
 - New: When Alma runs Codex for you, the copies Codex saves are hidden behind the Alma chat instead of being listed twice; they come back if Alma is removed
