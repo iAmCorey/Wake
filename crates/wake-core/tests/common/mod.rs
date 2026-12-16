@@ -307,6 +307,7 @@ pub fn stage_dir_fixtures(home: &Path) {
         ("codebuddy", ".codebuddy"),
         ("codebuddy", ".workbuddy"),
         ("craft-agents", ".craft-agent"),
+        ("droid", ".factory"),
     ] {
         copy_tree(&fixture(src), &home.join(dst));
     }
@@ -1446,6 +1447,9 @@ pub fn clear_agent_env_overrides() {
         "ZCODE_STORAGE_DIR",
         "KIMI_CODE_HOME",
         "MIMOCODE_HOME",
+        // Droid 挪的是整个家目录(`<它>/.factory/sessions`),后一个只挪会话
+        "FACTORY_HOME_OVERRIDE",
+        "FACTORY_SESSIONS_HOME",
         // 库路径的覆盖:指向现存文件时会被加进数据根,读到合成 HOME 之外的真实库
         "OPENCODE_DB",
         "KILO_DB",

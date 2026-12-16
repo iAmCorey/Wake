@@ -4,6 +4,7 @@
 
 - New: Alma chats are indexed from the Alma desktop app (`chat_threads.db`, read-only), showing the version you're looking at after editing or regenerating. Chats you branch off a message are listed under the original, and threads Alma opens for scheduled tasks and background runs are marked as the agent's own. Incognito chats are left out. On macOS, Open In opens the chat in Alma (#93, thanks @Felictycf)
 - New: When Alma runs Codex for you, the copies Codex saves are hidden behind the Alma chat instead of being listed twice; they come back if Alma is removed
+- New: Droid (Factory) sessions are indexed from `~/.factory/sessions`. Sub-agents, forks and `/btw` side questions are listed under the session they came from, and Open In resumes a session with `droid --resume` (#89, thanks @toddyu)
 - Fix: On Linux, the copies Wake makes to read other apps' databases are kept in a folder only you can open
 
 ## [0.10.4] — 2026-11-25

@@ -419,11 +419,48 @@ fn subagent_sidecar(transcript: &std::path::Path) -> std::path::PathBuf {
 /// 子代理转录的引用,边车并进戳(列表与监听同一个)
 fn subagent_ref(agent: AgentId, transcript: &std::path::Path) -> Option<SessionFileRef> {
     let mut r = default_file_ref(agent, transcript)?;
-    if let Some((mtime, size)) = stat_stamp(&subagent_sidecar(transcript)) {
+    fold_stamp(&mut r, &subagent_sidecar(transcript));
+    Some(r)
+}
+
+/// 边车文件的戳并进会话的引用(mtime 取新的、size 相加):只有边车变了(改名、归档、换模型),全量
+/// 扫描按引用判脏也认得出。边车不在、不是普通文件就不动
+pub fn fold_stamp(r: &mut SessionFileRef, sidecar: &std::path::Path) {
+    if let Some((mtime, size)) = stat_stamp(sidecar) {
         r.mtime_ms = r.mtime_ms.max(mtime);
         r.size += size;
     }
-    Some(r)
+}
+
+/// Anthropic 形的 `tool_result` 块回填到发起它的调用上(`index` 按 tool_use_id 登记着 (消息下标,
+/// 调用下标)):正文写进 output,图片挂到那条消息末尾。对不上调用的不收,交 false
+pub fn fill_tool_result(
+    messages: &mut [TranscriptMessage],
+    index: &std::collections::HashMap<String, (usize, usize)>,
+    block: &Value,
+    decode_images: bool,
+) -> bool {
+    let id = block
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(&(msg_ix, tool_ix)) = index.get(id) else {
+        return false;
+    };
+    let Some(message) = messages.get_mut(msg_ix) else {
+        return false;
+    };
+    let parsed = tool_result_parts(block.get("content").unwrap_or(&Value::Null), decode_images);
+    let Some(tool) = message.tool_calls.get_mut(tool_ix) else {
+        return false;
+    };
+    tool.output = Some(clip(&parsed.text, MAX_TOOL_IO).0);
+    tool.is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    append_images_to_message_end(message, parsed.images);
+    true
 }
 
 /// 一份子代理转录读成 `SidechainInfo`:边车给是谁、干什么、哪次调用派的(没有边车的家这几项为空);

@@ -778,10 +778,7 @@ impl AgentAdapter for KimiAdapter {
         let mut r = default_file_ref(self.agent(), &wire)?;
         // 会话目录名即 native_id(与 session_index.jsonl 的 sessionId 同形,resume 直接可用)
         r.native_id = dir.file_name()?.to_string_lossy().to_string();
-        if let Ok(state) = fs::metadata(dir.join(STATE_FILE)) {
-            r.mtime_ms = r.mtime_ms.max(mtime_ms(&state));
-            r.size += state.len() as i64;
-        }
+        fold_stamp(&mut r, &dir.join(STATE_FILE));
         Some(r)
     }
 

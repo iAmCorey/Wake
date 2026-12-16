@@ -169,6 +169,8 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::DoubaoWork => None,
         // Alma 是桌面 app;包里的 alma 命令是给 agent 管定时任务用的,不能接着聊
         AgentId::Alma => None,
+        // 官方安装脚本装进 ~/.local/bin
+        AgentId::Droid => Some("droid"),
     }
 }
 
@@ -255,6 +257,9 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         // Alma 没有续会话的命令;macOS 上由 `alma://thread/<id>` 深链在 app 里打开(只列 Alma 这个
         // 目标,见 `opens_without_cli`)
         AgentId::Alma => None,
+        // Droid 的会话按工作目录分桶(`--resume --last` 只看当前目录),`--resume <id>`(别名 -r)
+        // 在原项目目录启动;kooky 的 Droid 模板也是这一句
+        AgentId::Droid => Some((vec!["--resume".into(), id.into()], true)),
         // Kiro / Gemini CLI 没有按会话 id 续会话的形制
         AgentId::Kiro | AgentId::Gemini => None,
     }
@@ -775,6 +780,7 @@ mod tests {
             (AgentId::Devin, vec!["--resume", id], true),
             (AgentId::Kilo, vec!["--session", id], true),
             (AgentId::MimoCode, vec!["--session", id], true),
+            (AgentId::Droid, vec!["--resume", id], true),
         ] {
             let meta = remote_meta(agent, id, "");
             let (args, cwd) = super::resume_args(&meta).unwrap();

@@ -138,6 +138,9 @@ pub fn agent_series_color(agent: wake_core::models::AgentId) -> u32 {
         // 品牌是黑白线条画,色板里已有两档灰(Grok Build、ZCode);在中等亮度里给离全部现有颜色最远
         // 的一档铁锈红(最近的 OpenClaw 红 ΔE00 20.7)
         Alma => 0xA04000,
+        // 品牌是黑白风车;色板在中等亮度里已经很挤,给离全部现有颜色最远的一档群青(最近的
+        // CodeBuddy 紫 ΔE00 15.5)
+        Droid => 0x2828BD,
     }
 }
 

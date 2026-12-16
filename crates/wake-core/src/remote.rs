@@ -280,6 +280,15 @@ pub const REMOTE_LAYOUTS: &[RemoteAgentLayout] = &[
         // 每个任务目录里的 checkpoints/ 是整份影子 git 仓库,量大且不读
         exclude: &["kilocode.kilo-code/tasks/*/checkpoints"],
     },
+    RemoteAgentLayout {
+        agent: AgentId::Droid,
+        // sessions 目录层:转录与每个会话的 `<id>.settings.json`(模型、token、归档)都在树里。
+        // 会话附件(`<id>/attachments`)与 settings 的 `.bak` 备份不读;登录态与自带 key 的模型
+        // 配置(~/.factory/settings.json)不在这棵树里
+        mount: ".factory/sessions",
+        sync_paths: &[".factory/sessions"],
+        exclude: &["sessions/*/attachments", "*.settings.json.bak"],
+    },
 ];
 
 /// 有意不做远程同步的家:不进 REMOTE_LAYOUTS,也就没有远程实例。覆盖测试要求每家在两张表里

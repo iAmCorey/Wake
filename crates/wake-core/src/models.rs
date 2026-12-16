@@ -33,13 +33,14 @@ pub enum AgentId {
     DoubaoWork,
     QwenWork,
     Alma,
+    Droid,
 }
 
 impl AgentId {
     /// 全部 agent,**枚举声明序**(= Ord = 用户钉的侧栏展示序;面板成组、
     /// 表单下拉共用同一顺序)。曾误抄 create_adapters 的构造序,下拉与侧栏
     /// 排序当场对不上——契约测试现在卡它与 Ord 一致
-    pub const ALL: [AgentId; 27] = [
+    pub const ALL: [AgentId; 28] = [
         AgentId::ClaudeCode,
         AgentId::Codex,
         AgentId::Grok,
@@ -67,6 +68,7 @@ impl AgentId {
         AgentId::DoubaoWork,
         AgentId::QwenWork,
         AgentId::Alma,
+        AgentId::Droid,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -98,6 +100,8 @@ impl AgentId {
             AgentId::DoubaoWork => "doubao-work",
             AgentId::QwenWork => "qwenwork",
             AgentId::Alma => "alma",
+            // 与 kooky 的 AgentTemplate.droid.id 同一个:kooky://resume 按它点名
+            AgentId::Droid => "droid",
         }
     }
 
@@ -130,6 +134,7 @@ impl AgentId {
             "doubao-work" => Some(AgentId::DoubaoWork),
             "qwenwork" => Some(AgentId::QwenWork),
             "alma" => Some(AgentId::Alma),
+            "droid" => Some(AgentId::Droid),
             _ => None,
         }
     }
@@ -166,6 +171,8 @@ impl AgentId {
             // QwenWorkCN 的写法(Doubao Work 先例)。中文名在 parse_agent 里当别名认
             AgentId::QwenWork => "Qwen Work",
             AgentId::Alma => "Alma",
+            // Factory 的 coding agent;产品名就叫 Droid(Codex、Devin 同样不带公司名)
+            AgentId::Droid => "Droid",
         }
     }
 
@@ -286,6 +293,15 @@ impl AgentId {
             AgentId::QwenWork => "brands/qwenwork.png",
             // 官方 app 图标(白色圆角方块上的黑线条少女),两模式通用,ZCode 同款
             AgentId::Alma => "brands/alma.png",
+            // Factory 官网 favicon 的风车标志(lobe-icons 没有),单色,同 Cursor / Devin 按模式取
+            // 白版或深墨版
+            AgentId::Droid => {
+                if dark {
+                    "brands/droid.png"
+                } else {
+                    "brands/droid-light.png"
+                }
+            }
         }
     }
 }

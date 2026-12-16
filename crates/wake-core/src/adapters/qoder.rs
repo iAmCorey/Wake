@@ -550,24 +550,7 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
                                 parsed_message.append(parsed);
                             }
                             Some("tool_result") => {
-                                let id = block
-                                    .get("tool_use_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if let Some(&(msg_ix, tool_ix)) = tool_index.get(id) {
-                                    let parsed = tool_result_parts(
-                                        block.get("content").unwrap_or(&Value::Null),
-                                        decode_images,
-                                    );
-                                    let message = &mut messages[msg_ix];
-                                    let tool = &mut message.tool_calls[tool_ix];
-                                    tool.output = Some(clip(&parsed.text, MAX_TOOL_IO).0);
-                                    tool.is_error = block
-                                        .get("is_error")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    append_images_to_message_end(message, parsed.images);
-                                }
+                                fill_tool_result(&mut messages, &tool_index, block, decode_images);
                             }
                             _ => {}
                         }

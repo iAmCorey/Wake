@@ -273,7 +273,8 @@ fn kooky_cli_path() -> Option<&'static Path> {
 /// 注意 Antigravity 不在里面:kooky 的 stores 表注释写明其 CLI 数据布局未经
 /// 核实、"Absent by design"。新增 agent 时按 kooky 那张表核对,别默认落进深链
 /// (2026-10 Kilo Code、MiMo Code 加入时核对过:kooky 都不认,走 kooky-cli;豆包工作没有命令行,
-/// 不给 Open In,也就用不到这里)
+/// 不给 Open In,也就用不到这里。2026-12 Droid 加入时核对过:kooky 的 stores 表有它,id 也是
+/// `droid`,走深链;表里另有 Reasonix,Wake 没有这一家)
 const KOOKY_ROSTER: &[AgentId] = &[
     AgentId::ClaudeCode,
     AgentId::Codex,
@@ -286,6 +287,7 @@ const KOOKY_ROSTER: &[AgentId] = &[
     AgentId::Omp,
     AgentId::Grok,
     AgentId::Kimi,
+    AgentId::Droid,
 ];
 
 /// 这条会话走不走 kooky://resume 深链:agent 在 kooky 的名单里、又不用设环境变量(深链带

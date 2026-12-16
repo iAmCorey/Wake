@@ -1,0 +1,3 @@
+{"type":"session_start","id":"d0000005-aaaa-bbbb-cccc-000000000005","title":"","owner":"tester","version":2,"cwd":"/Users/tester/Github/wakefx"}
+{"type":"message","id":"h1","timestamp":"2026-12-15T10:00:00.000Z","seq":0,"message":{"role":"user","visibility":"user_only","hookEventName":"SessionStart","hookStatus":"completed","content":[]}}
+{"type":"message","id":"context-x","timestamp":"2026-12-15T10:00:00.100Z","seq":1,"message":{"role":"user","visibility":"llm_only","content":[{"type":"text","text":"<system-reminder>Current date: 2026-12-15.</system-reminder>"}]}}

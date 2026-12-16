@@ -24,6 +24,7 @@ use wake_core::adapters::cursor::CursorAdapter;
 use wake_core::adapters::cursor_ide::CursorIdeAdapter;
 use wake_core::adapters::devin::DevinAdapter;
 use wake_core::adapters::doubao::DoubaoAdapter;
+use wake_core::adapters::droid::DroidAdapter;
 use wake_core::adapters::dsh::DshAdapter;
 use wake_core::adapters::gemini::GeminiAdapter;
 use wake_core::adapters::grok::GrokAdapter;
@@ -4234,6 +4235,11 @@ fn seq_contract_holds_for_all_agents() {
     let doubao = DoubaoAdapter::new();
     for r in doubao.list_session_files().unwrap() {
         checks.push((Box::new(DoubaoAdapter::new()), r));
+    }
+    // Droid:主会话(上下文、垫着的提醒、并起来的同一次调用)、子代理、旁问(复制来的那段折叠)、
+    // 老格式
+    for r in droid().list_session_files().unwrap() {
+        checks.push((droid(), r));
     }
     for (adapter, r) in &checks {
         assert_seq_contract(adapter.as_ref(), r);
@@ -9649,4 +9655,357 @@ fn codex_recognizes_alma_driven_sessions() {
     assert!(c.meta.spawned);
     assert!(c.units.iter().any(|u| u.text.contains("只有一个文件")));
     assert!(!c.units.iter().any(|u| u.text.contains("你好")));
+}
+
+// ---------------------------------------------------------------- Droid
+
+const DROID_MAIN: &str = "d0000001-aaaa-bbbb-cccc-000000000001";
+const DROID_WORKER: &str = "d0000002-aaaa-bbbb-cccc-000000000002";
+const DROID_BTW: &str = "d0000003-aaaa-bbbb-cccc-000000000003";
+const DROID_OLD: &str = "d0000006-aaaa-bbbb-cccc-000000000006";
+
+/// fixture 是 `.factory` 本身(sessions 在它下面)
+fn droid() -> Box<dyn AgentAdapter> {
+    DroidAdapter::new().with_custom_root(fixture("droid"))
+}
+
+/// 列出来的会话,按 native id
+fn droid_refs(adapter: &dyn AgentAdapter) -> std::collections::BTreeMap<String, SessionFileRef> {
+    adapter
+        .list_session_files()
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.native_id.clone(), r))
+        .collect()
+}
+
+/// Droid:只有首行、只有 hook 与上下文的会话不列;只给模型看的上下文、垫在提问前面的提醒、hook
+/// 记录、系统提示都收成隐藏内容;同一次模型调用拆成两行写的并成一条,工具结果回填,派活的那次调用
+/// 指向子代理;模型与 token 取 settings(`.bak` 不算);旁问开头复制来的那段折成一条,创建时间与
+/// 来源从分叉点之后算;老格式的会话头、`cli_exec` 来源与归档
+#[test]
+fn droid_parse_contract() {
+    setup();
+    let adapter = droid();
+    let refs = droid_refs(adapter.as_ref());
+    assert_eq!(
+        refs.keys().map(String::as_str).collect::<Vec<_>>(),
+        [DROID_MAIN, DROID_WORKER, DROID_BTW, DROID_OLD]
+    );
+
+    let t = adapter.parse_transcript(&refs[DROID_MAIN]).unwrap();
+    assert_eq!(t.meta.key, format!("droid:{DROID_MAIN}"));
+    assert_eq!(t.meta.title, "Fix the QR crash");
+    assert_eq!(t.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(t.meta.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(t.meta.tokens_used, Some(5500));
+    // 命令行里交互着用的(cli_tui)也标出来,与桌面端分得清
+    assert_eq!(t.meta.source.as_deref(), Some("CLI"));
+    assert!(!t.meta.spawned && !t.meta.archived);
+    assert_eq!(t.meta.created_at, ms("2026-12-15T09:00:00.000Z"));
+    assert_eq!(t.meta.updated_at, ms("2026-12-15T09:03:21.000Z"));
+    assert_eq!(t.meta.message_count, 5);
+    assert_eq!(t.unknown_line_count, 0);
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+            (Role::System, MessageKind::CompactSummary),
+            // 换模型服务商时的转写不是摘要
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+        ]
+    );
+    assert!(t.mainline[0].text.contains("Unified tool catalog"));
+    assert_eq!(
+        t.mainline[1].text,
+        "<system-reminder>The user opened src/Qr.tsx</system-reminder>"
+    );
+    assert_eq!(t.mainline[2].text, "Why does the QR scanner crash on iOS?");
+    let first = &t.mainline[3];
+    assert_eq!(first.text, "Let me look at the scanner.");
+    assert_eq!(
+        first.thinking.as_deref(),
+        Some("Check the scanner component first.")
+    );
+    assert_eq!(first.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(
+        first
+            .tool_calls
+            .iter()
+            .map(|c| (
+                c.name.as_str(),
+                c.output.as_deref(),
+                c.is_error,
+                c.child_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "Read",
+                Some("export function Qr() { useEffect(() => {}, []) }"),
+                false,
+                None
+            ),
+            ("Task", Some("src has 12 files"), false, Some(DROID_WORKER)),
+        ]
+    );
+    assert_eq!(
+        t.mainline[4].text,
+        "The effect's dependency array is stale."
+    );
+    assert_eq!(t.mainline[5].text, "Switched model to claude-opus-5-5.");
+    assert_eq!(
+        t.mainline[6].text,
+        "Found the stale dependency array in Qr.tsx."
+    );
+    assert!(t.mainline[7].text.starts_with("USER: Why does"));
+    let run = &t.mainline[9].tool_calls[0];
+    assert_eq!(
+        (run.name.as_str(), run.output.as_deref(), run.is_error),
+        ("Execute", Some("1 failing"), true)
+    );
+    assert_eq!(t.mainline[10].text, "Stop hook ran");
+    // 只给模型看的上下文不进搜索
+    let s = adapter.parse_session(&refs[DROID_MAIN]).unwrap();
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("Unified tool catalog")));
+    assert!(s.units.iter().any(|u| u.text.contains("QR scanner crash")));
+
+    // Task 派出去的子代理:标题是派活时起的名字,算 agent 自己开的;settings 里自带 key 的模型去掉前缀
+    let worker = adapter.parse_session(&refs[DROID_WORKER]).unwrap();
+    assert_eq!(worker.meta.title, "worker: Count the files");
+    assert!(worker.meta.spawned);
+    assert_eq!(worker.meta.model.as_deref(), Some("Gemini-2.5-Pro-0"));
+    assert_eq!(worker.meta.tokens_used, Some(50));
+    // 派活那句没记入口
+    assert_eq!(worker.meta.source, None);
+
+    // /btw 旁问:开头原样复制的到 forkedAtMessageId 为止折成一条,后面是自己的问答;创建时间从自己
+    // 那句算
+    let btw = adapter.parse_transcript(&refs[DROID_BTW]).unwrap();
+    assert_eq!(btw.meta.title, "What about Android?");
+    assert!(!btw.meta.spawned);
+    assert_eq!(btw.meta.created_at, ms("2026-12-15T09:05:00.000Z"));
+    assert_eq!(
+        roles_kinds(&btw.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert!(btw.mainline[0]
+        .text
+        .contains("inherited from the parent session"));
+    assert_eq!(btw.mainline[1].text, "What about Android?");
+
+    // 老版本:会话直接放在 sessions 根下、首行把字段包在 session 里;settings 记着归档
+    let old = adapter.parse_session(&refs[DROID_OLD]).unwrap();
+    assert_eq!(old.meta.title, "Old exec run");
+    assert_eq!(old.meta.project_path, "/Users/tester/Github/old");
+    assert_eq!(old.meta.source.as_deref(), Some("exec"));
+    assert!(old.meta.archived);
+    assert_eq!(old.meta.model.as_deref(), Some("factory-pro"));
+}
+
+/// 父子关系写在子会话的首行:子代理与旁问都挂在主会话下;子代理随父会话删,旁问是用户自己的对话
+#[test]
+fn droid_children_hang_under_their_session() {
+    setup();
+    let adapter = droid();
+    assert!(adapter.manages_parent_links() && adapter.parent_links_in_child());
+    assert_eq!(
+        sorted_links(adapter.as_ref()),
+        vec![
+            (
+                format!("droid:{DROID_WORKER}"),
+                format!("droid:{DROID_MAIN}")
+            ),
+            (format!("droid:{DROID_BTW}"), format!("droid:{DROID_MAIN}")),
+        ]
+    );
+    let refs = droid_refs(adapter.as_ref());
+    assert!(!adapter.child_outlives_parent(&refs[DROID_WORKER].file_path));
+    assert!(adapter.child_outlives_parent(&refs[DROID_BTW].file_path));
+}
+
+/// settings 单独变了(换模型、token、归档)换成同一会话的引用、戳并进去;`.bak` 不算。删除带上
+/// settings、它的备份与会话的附件目录(只认会话 id 形状的文件夹)。选家目录(FACTORY_HOME_OVERRIDE
+/// 那种)也认得出,恢复时用 FACTORY_SESSIONS_HOME 指到它
+#[test]
+fn droid_settings_and_attachments_belong_to_their_session() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let factory = dir.path().join(".factory");
+    common::copy_tree(&fixture("droid"), &factory);
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let sessions = factory.join("sessions");
+    assert_eq!(adapter.data_roots(), vec![sessions.clone()]);
+    assert_eq!(adapter.homes(), vec![factory.clone()]);
+    let project = sessions.join("-Users-tester-Github-wakefx");
+    let transcript = project.join(format!("{DROID_MAIN}.jsonl"));
+    let settings = project.join(format!("{DROID_MAIN}.settings.json"));
+    let backup = project.join(format!("{DROID_MAIN}.settings.json.bak"));
+
+    let listed = droid_refs(adapter.as_ref()).remove(DROID_MAIN).unwrap();
+    let stamp = |r: &SessionFileRef| (r.file_path.clone(), r.mtime_ms, r.size);
+    assert_eq!(
+        adapter.file_ref(&settings).map(|r| stamp(&r)),
+        Some(stamp(&listed))
+    );
+    assert!(adapter.file_ref(&backup).is_none());
+
+    fs::write(&settings, r#"{"model":"claude-sonnet-5-5"}"#).unwrap();
+    let changed = adapter.file_ref(&transcript).unwrap();
+    assert_ne!(stamp(&changed), stamp(&listed));
+    let meta = adapter.parse_session(&changed).unwrap().meta;
+    assert_eq!(meta.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(meta.tokens_used, None);
+
+    let attachments = sessions.join(DROID_MAIN);
+    fs::create_dir_all(attachments.join("attachments")).unwrap();
+    let mut paths = adapter.session_paths(&meta);
+    paths.sort();
+    let mut expected: Vec<String> = [transcript, settings, backup, attachments]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(paths, expected);
+
+    // 转录恰好与 sessions 根下的文件夹同名(这里是放旁问的 btw/):那个文件夹不是它的附件
+    let odd = sessions.join("btw.jsonl");
+    fs::copy(sessions.join(format!("{DROID_OLD}.jsonl")), &odd).unwrap();
+    let odd_meta = adapter
+        .parse_session(&droid_refs(adapter.as_ref()).remove("btw").unwrap())
+        .unwrap()
+        .meta;
+    assert_eq!(
+        adapter.session_paths(&odd_meta),
+        vec![odd.to_string_lossy().into_owned()]
+    );
+
+    // droid 在 `<它>/.factory/sessions` 找会话;选的文件夹不叫 .factory 的表达不了,照默认位置恢复
+    assert_eq!(
+        adapter.resume_env(),
+        vec![(
+            "FACTORY_SESSIONS_HOME",
+            dir.path().to_string_lossy().into_owned()
+        )]
+    );
+    assert!(droid().resume_env().is_empty());
+}
+
+/// fork 复制来的那段只在源会话还在时折:源会话没了,这份就是那段对话仅存的一份,照原样列出。源会话
+/// 在不在并进 fork 的引用;监听里源会话的转录出现或消失、settings 消失,都让对应的会话重比。还没
+/// 说话的 fork,更新时间与创建时间一起退回文件时间
+#[test]
+fn droid_fork_unfolds_when_its_source_is_gone() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    common::copy_tree(&fixture("droid"), dir.path());
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let sessions = dir.path().join("sessions");
+    let source = sessions
+        .join("-Users-tester-Github-wakefx")
+        .join(format!("{DROID_MAIN}.jsonl"));
+    let settings = source.with_extension("settings.json");
+    let fork = sessions.join("btw").join(format!("{DROID_BTW}.jsonl"));
+    let stamp = |r: &SessionFileRef| (r.mtime_ms, r.size);
+
+    assert_eq!(adapter.ref_dependents(&source), vec![fork.clone()]);
+    assert_eq!(adapter.ref_dependents(&settings), vec![source.clone()]);
+    assert!(adapter.ref_dependents(&fork).is_empty());
+    let folded = droid_refs(adapter.as_ref()).remove(DROID_BTW).unwrap();
+    assert_eq!(
+        adapter.file_ref(&fork).map(|r| stamp(&r)),
+        Some(stamp(&folded))
+    );
+    assert_eq!(adapter.parse_transcript(&folded).unwrap().mainline.len(), 3);
+
+    // 还没说话的 fork:复制来的那段折掉,自己没有消息
+    const QUIET: &str = "d0000007-aaaa-bbbb-cccc-000000000007";
+    let quiet = sessions.join("btw").join(format!("{QUIET}.jsonl"));
+    let head = serde_json::json!({"type": "session_start", "id": QUIET, "title": "Quiet fork",
+        "cwd": "/Users/tester/Github/wakefx", "parent": DROID_MAIN, "forkedAtMessageId": "u1"});
+    let copied = serde_json::json!({"type": "message", "id": "u1", "timestamp": "2026-12-15T09:00:01.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": "Why does the QR scanner crash on iOS?"}]}});
+    fs::write(&quiet, format!("{head}\n{copied}\n")).unwrap();
+    let quiet_ref = droid_refs(adapter.as_ref()).remove(QUIET).unwrap();
+    let meta = adapter.parse_session(&quiet_ref).unwrap().meta;
+    assert_eq!(
+        (meta.created_at, meta.updated_at),
+        (quiet_ref.mtime_ms, quiet_ref.mtime_ms)
+    );
+    fs::remove_file(&quiet).unwrap();
+
+    // 源会话没了:fork 的引用跟着变,复制来的那段照原样列出,创建时间从头算
+    fs::remove_file(&source).unwrap();
+    assert!(adapter.ref_dependents(&settings).is_empty(), "转录也不在了");
+    let unfolded = adapter.file_ref(&fork).unwrap();
+    assert_ne!(stamp(&unfolded), stamp(&folded));
+    let t = adapter.parse_transcript(&unfolded).unwrap();
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert_eq!(t.mainline[2].text, "Why does the QR scanner crash on iOS?");
+    assert_eq!(t.meta.created_at, ms("2026-12-15T09:00:00.000Z"));
+    assert_eq!(t.meta.message_count, 3);
+    assert_eq!(
+        droid_refs(adapter.as_ref())
+            .remove(DROID_BTW)
+            .map(|r| stamp(&r)),
+        Some(stamp(&unfolded))
+    );
+}
+
+/// 列不出的目录让这一家冻结,不是从列表里消失、父子关系也不解开;首行读不出的子会话,删父会话时按
+/// 留下算(拿不准是不是子代理就别跟着删)
+#[cfg(unix)]
+#[test]
+fn droid_unreadable_folders_freeze_instead_of_emptying() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    common::copy_tree(&fixture("droid"), dir.path());
+    let project = dir
+        .path()
+        .join("sessions")
+        .join("-Users-tester-Github-wakefx");
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    assert!(adapter.list_session_files().is_ok());
+
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+    let listed = adapter.list_session_files();
+    let links = adapter.parent_links();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(listed.is_err(), "列不出的会话让这一家冻结,不是从列表里消失");
+    assert!(links.is_none());
+
+    // 新进程还没读过首行
+    let fresh = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let worker = project.join(format!("{DROID_WORKER}.jsonl"));
+    let worker_path = worker.to_string_lossy().into_owned();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o000)).unwrap();
+    let unread = fresh.child_outlives_parent(&worker_path);
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(unread, "首行读不出来按留下算");
+    assert!(!fresh.child_outlives_parent(&worker_path));
 }

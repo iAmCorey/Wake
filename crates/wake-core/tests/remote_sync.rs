@@ -63,9 +63,18 @@ fn build_remote_home(home: &Path) {
         &kilo_tasks.join("migrated-task-0004/checkpoints/.git/HEAD"),
         "ref: refs/heads/main",
     );
+    // Droid 的会话由 stage_dir_fixtures 摆好;附件在 sessions 根下以会话 id 命名的目录里(不拉)
+    touch(
+        &home.join(DROID_ATTACHMENTS).join("shot.png"),
+        "not an image",
+    );
 }
 
 const KILO_TASKS: &str = ".vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks";
+const DROID_SESSION: &str =
+    ".factory/sessions/-Users-tester-Github-wakefx/d0000001-aaaa-bbbb-cccc-000000000001";
+const DROID_ATTACHMENTS: &str =
+    ".factory/sessions/d0000001-aaaa-bbbb-cccc-000000000001/attachments";
 
 /// 假远端上装着的 agent:同步的每一家,Copilot 故意缺席(见 build_remote_home)
 fn remote_agents() -> impl Iterator<Item = AgentId> {
@@ -226,6 +235,18 @@ fn remote_pipeline_end_to_end() {
     assert!(
         !cache.join(".local/share/kilo").exists(),
         "带凭证的 kilo.db 进了缓存"
+    );
+    // Droid:转录与 settings 到位;settings 的备份与会话附件被 exclude 挡在外面
+    let droid = cache.join(DROID_SESSION);
+    assert!(
+        droid.with_extension("jsonl").is_file(),
+        "Droid 会话没同步到缓存"
+    );
+    assert!(droid.with_extension("settings.json").is_file());
+    assert!(!droid.with_extension("settings.json.bak").exists());
+    assert!(
+        !cache.join(DROID_ATTACHMENTS).exists(),
+        "Droid 的附件进了缓存"
     );
     // Craft Agents:会话与回合锚点(认领要读)到位;源配置(可能带 client secret)、
     // 附件、引擎原料与原子写的中间文件被带层级的 exclude 挡在外面

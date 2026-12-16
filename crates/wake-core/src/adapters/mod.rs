@@ -9,6 +9,7 @@ pub mod cursor;
 pub mod cursor_ide;
 pub mod devin;
 pub mod doubao;
+pub mod droid;
 pub mod dsh;
 pub mod gemini;
 pub mod grok;
@@ -434,6 +435,7 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(qoder::QoderAdapter::qwenwork()),
         Box::new(qoder::QoderAdapter::qwenwork_legacy()),
         Box::new(alma::AlmaAdapter::new()),
+        Box::new(droid::DroidAdapter::new()),
     ]
 }
 
