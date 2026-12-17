@@ -11,7 +11,8 @@ interface Labels {
 
 interface Agent {
   name: string;
-  icon: string;
+  /** Brand mark URL */
+  src: string;
 }
 
 interface Hit {
@@ -103,7 +104,7 @@ export function startDemo(root: HTMLElement) {
 
   const age = (m: number) =>
     m < 60 ? `${m}${labels.units.m}` : m < 1440 ? `${Math.round(m / 60)}${labels.units.h}` : m < 10080 ? `${Math.round(m / 1440)}${labels.units.d}` : `${Math.round(m / 10080)}${labels.units.w}`;
-  const icon = (id: string, cls = '') => `<img src="/brands/${agents[id].icon}.webp" alt="" width="16" height="16" class="${cls}">`;
+  const icon = (id: string, cls = '') => `<img src="${agents[id].src}" alt="" width="16" height="16" class="${cls}">`;
 
   function renderResults() {
     const ts = terms(input.value);

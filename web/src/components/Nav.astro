@@ -39,7 +39,7 @@ const starLabel = stars === null ? null : stars >= 1000 ? `${(stars / 1000).toFi
     </nav>
     <div class="nav-actions">
       <LangSwitch lang={lang} alternate={alternate} />
-      <a class="btn btn-sun" href={`${home}#download`}>{t.nav.download}</a>
+      <a class="btn btn-primary" href={`${home}#download`}>{t.nav.download}</a>
       <a class="btn btn-ghost gh-star" href={REPO_URL} aria-label={starLabel ? `${t.nav.star} (${stars})` : t.nav.github}>
         <Icon name="github" class="gh-mark" />
         <span class="gh-word">{starLabel ? 'Star' : t.nav.github}</span>

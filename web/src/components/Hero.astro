@@ -10,32 +10,21 @@ const { lang } = Astro.props;
 const t = COPY[lang].hero;
 ---
 
-<section class="hero" data-hero>
-  <canvas class="hero-canvas" aria-hidden="true" data-dawn></canvas>
-  <div class="wrap">
+<section class="hero">
+  <div class="wrap hero-copy">
     <h1>{t.title.split('\n').map((line, i) => (i ? [<br />, line] : line))}</h1>
     <p class="lede">{t.lede}</p>
     <div class="hero-actions">
-      <a class="btn btn-sun" href="#download">
+      <a class="btn btn-primary" href="#download">
         <Icon name="download" />
         {t.cta}
       </a>
       <a class="btn btn-ghost" href={localePath(lang, '/docs/mcp')}>{t.docs}</a>
+      <p class="hero-meta">{t.free}<br />{t.platforms}</p>
     </div>
-    <ul class="hero-meta">
-      <li>{t.free}</li>
-      <li>{t.platforms}</li>
-    </ul>
   </div>
-  <div class="horizon" data-horizon></div>
-  <Demo lang={lang} />
+  <div class="hero-stage">
+    <div class="hero-sheets wrap" aria-hidden="true"><i class="s-claude"></i><i class="s-codex"></i></div>
+    <Demo lang={lang} />
+  </div>
 </section>
-
-<script>
-  import { startDawn } from '../scripts/dawn';
-
-  const hero = document.querySelector<HTMLElement>('[data-hero]');
-  const canvas = document.querySelector<HTMLCanvasElement>('[data-dawn]');
-  const marker = document.querySelector<HTMLElement>('[data-horizon]');
-  if (hero && canvas && marker) startDawn(canvas, hero, marker);
-</script>
