@@ -63,9 +63,9 @@ const current = items.find((i) => i.current)!;
     height: 36px;
     padding: 0 10px;
     border: 1px solid transparent;
-    border-radius: 999px;
+    border-radius: 9px;
     background: none;
-    color: var(--mist);
+    color: var(--muted);
     font: 500 14px var(--body);
     cursor: pointer;
     transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
@@ -73,8 +73,8 @@ const current = items.find((i) => i.current)!;
 
   .lang-btn:hover,
   .lang-btn[aria-expanded='true'] {
-    color: var(--foam);
-    background: rgb(163 179 203 / 0.08);
+    color: var(--fg);
+    background: rgb(255 255 255 / 0.06);
     border-color: var(--line);
   }
 
@@ -93,6 +93,13 @@ const current = items.find((i) => i.current)!;
     transform: rotate(180deg);
   }
 
+  /* Phones: the nav needs the room more than the menu needs its arrow */
+  @media (max-width: 480px) {
+    .lang-btn :global(.lang-chevron) {
+      display: none;
+    }
+  }
+
   .lang-menu {
     position: absolute;
     top: calc(100% + 8px);
@@ -102,7 +109,7 @@ const current = items.find((i) => i.current)!;
     padding: 6px;
     border: 1px solid var(--line-strong);
     border-radius: 12px;
-    background: var(--night-raised);
+    background: var(--bg-raised);
     box-shadow: 0 18px 48px -12px rgb(0 0 0 / 0.6);
   }
 
@@ -113,21 +120,21 @@ const current = items.find((i) => i.current)!;
     gap: 16px;
     padding: 8px 10px;
     border-radius: 8px;
-    color: var(--foam);
+    color: var(--fg);
     font-size: 15px;
     text-decoration: none;
   }
 
   .lang-menu a:hover,
   .lang-menu a:focus-visible {
-    background: rgb(163 179 203 / 0.1);
+    background: rgb(255 255 255 / 0.08);
     outline: none;
   }
 
   .lang-menu :global(.lang-check) {
     width: 16px;
     height: 16px;
-    color: var(--gold);
+    color: var(--accent);
   }
 
 </style>

@@ -4,8 +4,8 @@
   "description": "Search and resume every coding-agent conversation on your machine.",
   "start_url": "/",
   "display": "browser",
-  "background_color": "#0b1730",
-  "theme_color": "#0b1730",
+  "background_color": "#1a1a1e",
+  "theme_color": "#1a1a1e",
   "icons": [
     { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
