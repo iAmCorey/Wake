@@ -10,4 +10,5 @@ pub mod scanner;
 pub mod services;
 pub mod skills;
 pub mod text;
+pub mod tool_kind;
 pub mod watcher;

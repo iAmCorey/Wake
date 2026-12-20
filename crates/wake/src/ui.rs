@@ -131,10 +131,17 @@ pub const FONT_LABEL: Zpx = Zpx(11.);
 
 // ---- 对话区附档(详情逐消息渲染,经用户逐轮校准,与六档并存)----
 
-/// 用户气泡正文(比 FONT_BODY 收半档,气泡内更紧凑)
-pub const FONT_MSG_USER: Zpx = Zpx(13.5);
-/// 助手平铺正文
-pub const FONT_MSG_BODY: Zpx = Zpx(13.);
+/// 会话列表行的标题(medium)。原先借 FONT_MSG_BODY,正文改 14 之后单列,列表仍是 13
+pub const FONT_ROW_TITLE: Zpx = Zpx(13.);
+/// 用户气泡正文(用户 2026-12-17 要求:与助手正文同为 14,正文与过程行一眼分得清)
+pub const FONT_MSG_USER: Zpx = Zpx(14.);
+/// 助手平铺正文(用户 2026-12-17 要求,13 → 14)
+pub const FONT_MSG_BODY: Zpx = Zpx(14.);
+/// 正文行高(用户气泡与助手正文同一个;用户 2026-12-17 要求,原 1.85 / 1.9)
+pub const MSG_LINE_HEIGHT: f32 = 1.7;
+/// 过程行(工具段、思考、隐藏的系统内容收起的那一行)与展开清单的字号,单行;颜色用
+/// `accents.process`,不复用 muted_foreground
+pub const FONT_PROCESS: Zpx = Zpx(12.5);
 /// thinking 摘要行(斜体)
 pub const FONT_MSG_THINKING: Zpx = Zpx(11.5);
 
@@ -241,6 +248,27 @@ pub fn search_key_hint() -> &'static str {
     HINT.get_or_init(|| key_hint(SEARCH_KEYSTROKE))
 }
 
+/// 快捷键拆成一颗颗键帽的文案("⌘" "K";别的平台 "Ctrl" "K"),同样从绑定串派生:macOS 上
+/// 打头的修饰键符号各占一颗,其余是按键本身;别处按 `+` 分
+pub fn key_caps(keystroke: &str) -> Vec<String> {
+    let hint = key_hint(keystroke);
+    if cfg!(target_os = "macos") {
+        let modifiers = ['⌃', '⌥', '⇧', '⌘'];
+        let mut caps: Vec<String> = Vec::new();
+        let mut rest = hint.as_str();
+        while let Some(ch) = rest.chars().next().filter(|ch| modifiers.contains(ch)) {
+            caps.push(ch.to_string());
+            rest = &rest[ch.len_utf8()..];
+        }
+        if !rest.is_empty() {
+            caps.push(rest.to_string());
+        }
+        caps
+    } else {
+        hint.split('+').map(str::to_string).collect()
+    }
+}
+
 // ---------------- 间距与结构 ----------------
 // 间距刻度:4px 网格。新代码一律引用常量或显式 zpx();
 // 注意 gpui 的 rem 间距类有幽灵值(rem=14px 下 p_2p5=8.75px、p_3=10.5px,
@@ -259,9 +287,6 @@ pub const SPACE_XXL: Zpx = Zpx(24.);
 /// 不在 4px 网格上是有意的——品牌 PNG 没有留白,8px 显得空、4px 又贴;lucide 线条图标
 /// 自带约 1.5px 留白,6px 几何间距视觉上约 7.5px。卡片级的 24px 头像不在此列
 pub const ICON_TEXT_GAP: Zpx = Zpx(6.);
-
-/// 侧栏容器水平内边距(行的 hover/选中胶囊左右各留这么多)。
-pub const SIDEBAR_EDGE: Zpx = Zpx(10.);
 
 // ---- 侧栏中轴:LEAD_AXIS = 26.75 ----
 // traffic light 实测左缘 20、直径 13.5,中心即 26.75。侧栏每一行的行首元素
@@ -294,11 +319,6 @@ pub fn lead_slot(width: impl Into<Pixels>, child: impl IntoElement) -> Div {
         .justify_center()
         .child(child)
 }
-/// 行左内边距 = 26.75(轴) − 9(槽位半宽) − 10(SIDEBAR_EDGE,容器那一半)
-pub const LEAD_INSET: Zpx = axis_inset(LEAD_BOX, SIDEBAR_EDGE);
-/// 分组项(agent/项目)相对轴的右缩进,表达从属。
-/// 压轴的只有主导航行与组头;分组项一律偏这么多。
-pub const SUB_INDENT: Zpx = Zpx(12.);
 // 组头(Agents / Projects)没有自己的内边距常量:NAV_ICON 的 chevron 按自己的框居中压轴
 //(见 workbench.rs group_header);靠首字母字形宽度反推的 GROUP_HEAD_INSET 已删(2026-09-22)。
 /// 侧栏标题(主窗的 "Wake" / "Memory",设置窗的 "Settings"):Heading semibold,首字的字形中心
@@ -324,26 +344,6 @@ pub fn sidebar_title(title: &'static str, window: &Window) -> Div {
 }
 /// 侧栏主导航行高(固定区:All Sessions/Starred;搜索框同高)
 pub const ROW_HEIGHT: Zpx = Zpx(32.);
-/// 侧栏子级行高(分组展开项:agent/项目)——比主导航低一级,
-/// 配 FONT_CAPTION 形成侧栏纵向层级(macOS 原生侧栏惯例)
-pub const ROW_HEIGHT_SUB: Zpx = Zpx(26.);
-
-/// 侧栏搜索入口与局部搜索输入共用的外壳；文字输入本身不再叠加组件默认边框。
-pub fn search_field_frame(cx: &App) -> Div {
-    let theme = cx.theme();
-    h_flex()
-        .h(ROW_HEIGHT)
-        .px(SIDEBAR_EDGE)
-        .gap(SPACE_SM)
-        .rounded(theme.radius)
-        .bg(theme.secondary)
-        .text_size(FONT_CAPTION)
-        .text_color(theme.muted_foreground)
-        .hover(|s| {
-            s.bg(theme.secondary_hover)
-                .text_colored(theme.foreground, FONT_CAPTION)
-        })
-}
 
 // ---------------- 圆角 ----------------
 // 四档见 DESIGN.md:面板 12 = `theme.radius_lg`,列表与侧栏选择 8 = `theme.radius`
@@ -399,9 +399,6 @@ pub trait TextColored: Styled + Sized {
 }
 
 impl<T: Styled + Sized> TextColored for T {}
-
-/// Wake 主窗口的透明标题栏高度。28px 详情操作条上下各保留 8px。
-pub const WINDOW_TITLEBAR_HEIGHT: Zpx = Zpx(44.);
 
 // ---- 弹窗「点面板外关闭」补丁 ----
 //
@@ -486,9 +483,21 @@ fn rails_factor_at(rails: f32, viewport_width: f32, min_window: f32, factor: f32
         .max(1.)
 }
 
-/// 窗口根节点内容之后的三层 overlay:dialog、notification、点面板外关闭的 sentinel,
-/// 顺序即契约(sentinel 必须在 dialog 层之后,才能盖在它的 occlude 层上面)
+/// 窗口根节点内容之后的几层 overlay:遮罩、dialog、notification、点面板外关闭的 sentinel,
+/// 顺序即契约(遮罩在 dialog 之下;sentinel 必须在 dialog 层之后,才能盖在它的 occlude 层上面)。
+///
+/// 遮罩:gpui-component fd3bc2b 的 Dialog 自己的 backdrop 挂在零高度的包装 div 里(与上面
+/// 点遮罩关不掉同一个病),压根画不出来,所以弹窗开着时这里补一层整窗的 `theme.overlay`
+/// (用户 2026-12-17 要 ⌘K 打开时有遮罩;所有弹窗一起有)。不挂监听器,不挡鼠标,点面板外
+/// 关闭仍归 sentinel。升级到含 df1d07b2 的 gpui-component 后与那个补丁一起删
 pub fn overlay_layers(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+    let mask = window.has_active_dialog(cx).then(|| {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .into_any_element()
+    });
     let dialogs = Root::render_dialog_layer(window, cx).map(IntoElement::into_any_element);
     let notifications =
         Root::render_notification_layer(window, cx).map(IntoElement::into_any_element);
@@ -510,7 +519,7 @@ pub fn overlay_layers(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
                 })
                 .into_any_element()
         });
-    [dialogs, notifications, sentinel]
+    [mask, dialogs, notifications, sentinel]
         .into_iter()
         .flatten()
         .collect()
@@ -640,3 +649,32 @@ mod tests {
         assert_eq!(rails_factor_at(180., 720., 720., 1.5), 1.);
     }
 }
+
+/// 单行截断的唯一写法:`truncate()` 之外,为全角标点被 gpui 少算的宽度在右边留空
+/// (见 `format::cjk_punct_slack_em`)。`text` 是这一格显示的文字,`font_size` 是它的字号,
+/// `max_width` 是这一格最宽能有多宽(给上限:多了只会让省略号略早,少了省略号会被裁)。
+/// 会覆盖这一格原有的右内边距。
+pub trait TruncateCjk: gpui::Styled + Sized {
+    fn truncate_cjk(self, text: &str, font_size: Zpx, max_width: Zpx) -> Self {
+        let em = crate::format::cjk_punct_slack_em(text, max_width.0 / font_size.0);
+        self.pr(font_size * em).truncate()
+    }
+
+    /// 单行截断地放一段文字:`truncate_cjk` 加上把它作为子节点
+    fn truncated_text(
+        self,
+        text: impl Into<gpui::SharedString>,
+        font_size: Zpx,
+        max_width: Zpx,
+    ) -> Self
+    where
+        Self: gpui::ParentElement,
+    {
+        let text = text.into();
+        self.truncate_cjk(&text, font_size, max_width).child(text)
+    }
+}
+
+/// 宽度随窗口走的单行(阅读头标题、整页、设置窗)给 `truncate_cjk` 的上限
+pub const WIDE_LINE_MAX: Zpx = Zpx(1400.);
+impl<E: gpui::Styled> TruncateCjk for E {}

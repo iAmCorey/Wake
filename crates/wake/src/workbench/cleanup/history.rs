@@ -158,6 +158,8 @@ fn history_date(stamp: i64) -> String {
 }
 
 impl Workbench {
+    /// 清理记录与一次清理结果的页头:与 Insights 同一种一行页头(`header::page_header`),最前面一颗
+    /// "‹ Back"(回清理列表或清理记录),标题 14 semibold,隔 10 跟 12 muted 的副标题
     fn cleanup_history_header(
         &self,
         title: &'static str,
@@ -167,42 +169,34 @@ impl Workbench {
         let parent = if self.cleanup.history_open && self.cleanup.result.is_some() {
             t("Cleanup history")
         } else {
-            t("Clean Up Sessions")
+            t("Clean up")
         };
-        h_flex()
-            .h(LIBRARY_IDENTITY_HEIGHT)
-            .flex_shrink_0()
-            .px(SPACE_XXL)
-            .gap(SPACE_MD)
-            .items_start()
-            .child(
-                div().pt(zpx(24.)).child(
-                    Button::new("cleanup-history-back")
-                        .ghost()
-                        .map(action_button)
-                        .with_size(gpui_component::Size::Medium)
-                        .w(zpx(32.))
-                        .px_0()
-                        .icon(icon("icons/chevron-left.svg").with_size(zpx(16.)))
-                        .tooltip(parent)
-                        .disabled(self.cleanup.busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.navigate_cleanup_back(window, cx);
-                        })),
-                ),
-            )
-            .child(div().flex_1().min_w_0().child(library_header(
-                "cleanup-history-header",
-                title,
-                subtitle,
-                px(0.),
-                None,
-                cx,
-            )))
-            .into_any_element()
+        let back = Button::new("cleanup-history-back")
+            .ghost()
+            .h(zpx(28.))
+            .px(SPACE_SM)
+            .text_size(FONT_CAPTION)
+            .rounded(RADIUS_BUTTON)
+            .icon(icon("icons/chevron-left.svg").with_size(zpx(15.)))
+            .label(t("Back"))
+            .tooltip(parent)
+            .disabled(self.cleanup.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.navigate_cleanup_back(window, cx);
+            }))
+            .into_any_element();
+        super::header::page_header(
+            "cleanup-history-header",
+            Some(back),
+            title,
+            Some(subtitle.into()),
+            None,
+            cx.theme(),
+        )
+        .into_any_element()
     }
 
-    pub(super) fn render_cleanup_history_page(
+    pub(in crate::workbench) fn render_cleanup_history_page(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
@@ -233,9 +227,11 @@ impl Workbench {
 
     fn render_cleanup_history(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count = self.cleanup.history.len();
-        let available_height =
-            (window.viewport_size().height - LIBRARY_IDENTITY_HEIGHT - SPACE_SM - SPACE_XXL)
-                .max(HISTORY_ROW_HEIGHT.get());
+        let available_height = (window.viewport_size().height
+            - super::shell::BAND_HEIGHT.get() * 2.
+            - SPACE_SM
+            - SPACE_XXL)
+            .max(HISTORY_ROW_HEIGHT.get());
         let panel_height = (HISTORY_ROW_HEIGHT * count as f32 + zpx(2.)).min(available_height);
         v_flex()
             .flex_1()
@@ -376,10 +372,9 @@ impl Workbench {
                     .child(
                         div()
                             .id(("cleanup-history-title", ix))
-                            .truncate()
                             .text_size(FONT_BODY)
                             .font_medium()
-                            .child(title.clone())
+                            .truncated_text(title.clone(), FONT_BODY, crate::ui::WIDE_LINE_MAX)
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(title.clone())
                                     .build(window, cx)
@@ -387,14 +382,17 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .truncate()
                             .text_size(FONT_CAPTION)
                             .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                history_date(batch.stamp),
-                                session_tally(batch_sessions(batch) as i64)
-                            )),
+                            .truncated_text(
+                                format!(
+                                    "{} · {}",
+                                    history_date(batch.stamp),
+                                    session_tally(batch_sessions(batch) as i64)
+                                ),
+                                FONT_CAPTION,
+                                crate::ui::WIDE_LINE_MAX,
+                            ),
                     ),
             )
             .child(
@@ -660,14 +658,17 @@ impl Workbench {
                             .child(cleanup_title(candidate, ("history-session-title", ix), cx))
                             .child(
                                 div()
-                                    .truncate()
                                     .text_size(FONT_CAPTION)
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} · {}",
-                                        candidate.root.project_name,
-                                        bytes(candidate.bytes)
-                                    ))
+                                    .truncated_text(
+                                        format!(
+                                            "{} · {}",
+                                            candidate.root.project_name,
+                                            bytes(candidate.bytes)
+                                        ),
+                                        FONT_CAPTION,
+                                        crate::ui::WIDE_LINE_MAX,
+                                    )
                                     .when(candidate.sessions.len() > 1, |row| {
                                         row.child(format!(
                                             " · {}",
@@ -791,10 +792,13 @@ impl Workbench {
                                         )
                                         .child(
                                             div()
-                                                .truncate()
                                                 .text_size(FONT_LABEL)
                                                 .text_color(theme.muted_foreground)
-                                                .child(parent),
+                                                .truncated_text(
+                                                    parent,
+                                                    FONT_LABEL,
+                                                    crate::ui::WIDE_LINE_MAX,
+                                                ),
                                         )
                                 }),
                         ),

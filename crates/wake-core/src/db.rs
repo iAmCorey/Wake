@@ -2975,6 +2975,37 @@ impl Store {
         }
         drop(stmt);
 
+        // Last 7 days 窗(按创建日的本地日,`week_window_start(today)` 到 today)里的会话:近 7 天
+        // 的 token 与按项目的那张表都按它取,两边别各写一份
+        const CREATED_IN_WEEK: &str = "s.archived = 0 AND s.created_at > 0
+             AND s.key IN canonical_sessions
+             AND date(s.created_at/1000,'unixepoch','localtime') BETWEEN ?1 AND ?2";
+        let window_start = crate::models::week_window_start(today)
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        // 近 7 天的 token:子会话不排除(token 是模型实际花掉的,同概览的 Tokens)
+        data.tokens_7d = conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(s.tokens_used),0) FROM sessions s WHERE {CREATED_IN_WEEK}"
+            ),
+            params![window_start, today_str],
+            |r| r.get(0),
+        )?;
+
+        // 按项目:这周的(只算用户自己开的,同上面的 daily_sessions——各项之和 = Last 7 days 的
+        // Sessions)与全部的(同概览的 Sessions),各按最近活动倒序
+        data.projects_week = project_activity(
+            &conn,
+            &format!("{CREATED_IN_WEEK} AND {OWN_SESSION}"),
+            params![window_start, today_str],
+        )?;
+        data.projects_recent = project_activity(
+            &conn,
+            &format!("s.archived = 0 AND {OWN_SESSION} AND s.key IN canonical_sessions"),
+            params![],
+        )?;
+
         (data.current_streak, data.longest_streak) = compute_streaks(&data.daily, today);
         Ok(data)
     }
@@ -4057,6 +4088,56 @@ fn like_filter(cols: &[&str], terms: &[&str]) -> (String, Vec<Box<dyn rusqlite::
         .map(|pat| Box::new(pat) as Box<dyn rusqlite::ToSql>)
         .collect();
     (sql, args)
+}
+
+/// 按项目汇总会话(`insights` 的两份项目表):一条 (项目, agent) 分组的查询,在 Rust 里并成每个项目
+/// 一项——数量、最近活动、各 agent 几条(多到少,平局按名字)。`wheres` 是对 `sessions s` 的谓词
+fn project_activity(
+    conn: &rusqlite::Connection,
+    wheres: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<crate::models::ProjectActivity>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.project_path, MAX(s.project_name), s.agent_id, COUNT(*), MAX(s.updated_at)
+         FROM sessions s WHERE {wheres}
+         GROUP BY s.project_path, s.agent_id"
+    ))?;
+    let rows = stmt.query_map(args, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+        ))
+    })?;
+    let mut by_path: HashMap<String, crate::models::ProjectActivity> = HashMap::new();
+    for row in rows {
+        let (path, name, agent, n, last) = row?;
+        let entry = by_path
+            .entry(path.clone())
+            .or_insert_with(|| crate::models::ProjectActivity {
+                path,
+                ..Default::default()
+            });
+        if entry.name.is_empty() {
+            entry.name = name;
+        }
+        entry.sessions += n;
+        entry.last_active = entry.last_active.max(last);
+        entry.agents.push((agent, n));
+    }
+    let mut out: Vec<_> = by_path.into_values().collect();
+    for p in &mut out {
+        p.agents
+            .sort_by(|(a_name, a), (b_name, b)| b.cmp(a).then_with(|| a_name.cmp(b_name)));
+    }
+    out.sort_by(|a, b| {
+        b.last_active
+            .cmp(&a.last_active)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(out)
 }
 
 /// (current, longest) 连续活跃天数。`daily` 须按日期升序(insights 的

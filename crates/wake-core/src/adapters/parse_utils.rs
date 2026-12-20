@@ -1499,9 +1499,37 @@ pub fn clean_prompt_line(raw: &str) -> String {
     clean_user_text(raw, true)
 }
 
+/// 用户那句话的全文(GUI 阅读区 "My prompts" 视图):与 `clean_prompt_line` 同一套清洗,但保留
+/// 换行、不截断;连续空行收成一行。空串 = 不是人说的话
+pub fn clean_prompt_text(raw: &str) -> String {
+    let body = clean_user_body(raw, true, true);
+    let mut out = String::with_capacity(body.len());
+    let mut blank = 0;
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out.trim().to_string()
+}
+
 /// 两者共用的清洗;`whole_command` 定 slash 命令写成 `/name args`,还是只留参数(没有参数退
 /// 命令名)
 fn clean_user_text(raw: &str, whole_command: bool) -> String {
+    crate::text::one_line(&clean_user_body(raw, whole_command, false), MAX_TITLE)
+}
+
+/// 清洗本体:剥注入标签与命令外壳,保留原来的换行(压不压一行由调用方定)。`full` 是 My prompts
+/// 的全文:最后那遍去残余短标签只认长得像标签的(`looks_like_tag`),`Vec<u8>`、`a < b && c > d`
+/// 这类代码与比较式留着(Codex review 2026-12-20);标题与交接一行仍宽松地剥,不动已索引的标题
+fn clean_user_body(raw: &str, whole_command: bool, full: bool) -> String {
     let raw = codex_ide_request(raw).unwrap_or(raw);
     let raw = skill_panel_request(raw);
     let mut s = strip_tag_block(&raw, "system-reminder");
@@ -1542,6 +1570,10 @@ fn clean_user_text(raw: &str, whole_command: bool) -> String {
             if !closed {
                 out.push('<');
                 out.push_str(&tag);
+            } else if full && !looks_like_tag(&tag, out.chars().next_back()) {
+                out.push('<');
+                out.push_str(&tag);
+                out.push('>');
             } else {
                 out.push(' ');
             }
@@ -1549,7 +1581,26 @@ fn clean_user_text(raw: &str, whole_command: bool) -> String {
             out.push(c);
         }
     }
-    crate::text::one_line(&out.replace(IMAGE_PLACEHOLDER, " "), MAX_TITLE)
+    out.replace(IMAGE_PLACEHOLDER, " ")
+}
+
+/// `<…>` 里的 `inner` 像不像一个标签(全文清洗用):`name`、`/name`、`name/`、`name k="v"`,名字
+/// 字母开头、只含字母数字与 `-_:.`。紧贴在标识符后面的是泛型(`Vec<u8>`、`Option<T>`),名字后面
+/// 跟着不带 `=` 的东西是比较式或正文(`< b && c >`),都不算
+fn looks_like_tag(inner: &str, prev: Option<char>) -> bool {
+    let closing = inner.starts_with('/') || inner.ends_with('/');
+    // 闭合与自闭合标签常紧跟在正文后面(`a.rs</ide_opened_file>`),只有开标签按泛型排除
+    if !closing && prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let body = inner.strip_prefix('/').unwrap_or(inner);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    let name_len = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+        .unwrap_or(body.len());
+    let (name, rest) = body.split_at(name_len);
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (rest.is_empty() || (rest.starts_with(char::is_whitespace) && rest.contains('=')))
 }
 
 /// Codex IDE 扩展把编辑器上下文(活动文件、打开的标签页、选中的代码)包在提问外面,
@@ -2324,6 +2375,33 @@ mod tests {
         assert_eq!(unwrap_file_preamble(ide), None);
         assert_eq!(clean_title_candidate(ide), "修一下登录按钮");
         assert_eq!(clean_prompt_line(ide), "修一下登录按钮");
+    }
+
+    /// My prompts 的全文只剥像标签的东西:泛型、比较式原样留着;注入标签照剥
+    #[test]
+    fn prompt_text_keeps_generics_and_comparisons() {
+        assert_eq!(
+            clean_prompt_text("解释 Vec<u8> 的行为"),
+            "解释 Vec<u8> 的行为"
+        );
+        assert_eq!(
+            clean_prompt_text("if a < b && c > d {\n    x<y>z\n}"),
+            "if a < b && c > d {\n    x<y>z\n}"
+        );
+        assert_eq!(
+            clean_prompt_text("HashMap<String, i64> 怎么排序"),
+            "HashMap<String, i64> 怎么排序"
+        );
+        assert_eq!(
+            clean_prompt_text(
+                "<system-reminder>注入</system-reminder>看看 <ide_opened_file>a.rs</ide_opened_file>\n<br/>好"
+            ),
+            "看看  a.rs\n 好"
+        );
+        assert_eq!(
+            clean_prompt_text("<foo bar=\"1\">保留正文</foo>"),
+            "保留正文"
+        );
         let ordinary = "为什么 <image src=\"avatar.png\"></image> 没有显示？";
         assert_eq!(strip_image_tags(ordinary), ordinary);
         assert_eq!(clean_title_candidate("[image] 看看这里"), "看看这里");

@@ -54,6 +54,12 @@ pub enum TerminalApp {
 }
 
 impl TerminalApp {
+    /// 某一家 agent 自己的桌面 app(Claude Desktop、Codex Desktop、Alma),不是终端。Open In
+    /// 按会话来源选默认目标时用:桌面端开的会话默认回桌面 app,命令行开的默认不进桌面 app
+    pub fn is_agent_app(&self) -> bool {
+        app_agent(*self).is_some()
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             TerminalApp::Terminal => "Terminal",

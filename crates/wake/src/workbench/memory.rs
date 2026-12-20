@@ -30,7 +30,7 @@ struct LoadedMemory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MemoryNav {
     All,
-    /// All Memory 下的 User memory 行(会话侧栏 Starred 的同位):只列用户记忆
+    /// 筛选面板 Projects 页的 User memory 行:只列用户记忆
     User,
     Agent(AgentId),
     /// 空串是没归属的一组(侧栏的 Unknown project 行)
@@ -49,7 +49,7 @@ pub(super) struct MemoryState {
     selected: Option<String>,
     /// 选中后后台读,读到前是 None(转圈)
     loaded: Option<LoadedMemory>,
-    /// 侧栏导航的计数(All Memory / User memory / Agents / Projects),与 docs 同一次
+    /// 筛选面板的计数(User memory / Agents / Projects),与 docs 同一次
     /// 查询刷新
     counts: MemoryCounts,
     nav: MemoryNav,
@@ -108,15 +108,20 @@ impl Workbench {
         self.memory.scope_changed = true;
     }
 
-    /// ⌘K 打开一条记忆命中:落到 Memory 页的 All Memory(哪一份都列得出来),重载落定后选中它、
+    /// ⌘K 打开一条记忆命中:落到 Memory 页、清掉筛选(哪一份都列得出来),重载落定后选中它、
     /// 把它那一行滚到顶上(会话命中也是钉顶)
-    pub(super) fn reveal_memory(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(super) fn reveal_memory(
+        &mut self,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.memory.reveal = Some(key);
         if self.page == Page::Memory {
             self.set_memory_scope(MemoryNav::All, cx);
         } else {
             // 切页清筛选、重载(`show_page` → refresh → reload_memories)
-            self.show_page(Page::Memory, cx);
+            self.show_page(Page::Memory, window, cx);
         }
     }
 
@@ -364,25 +369,40 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 会话页同一形制(用户 2026-09-21:整页宽的页头压着两栏"看着很奇怪"):左列 =
-    /// 列内页头 + 记忆流,右侧 = 阅读面(详情页同款头部 + popover 正文)
-    pub(super) fn render_memory(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let count = self.memory.docs.len();
-        let subtitle: SharedString = crate::tp!("{} memory file", "{} memory files", count).into();
-        let column: AnyElement = if self.memory.docs.is_empty() {
+    /// 记忆页的列表列:筛选栏 + 记忆流(与会话页同一形制,右侧是阅读面)
+    pub(super) fn render_memory_column(&self, cx: &Context<Self>) -> AnyElement {
+        let body: AnyElement = if self.memory.docs.is_empty() {
             div().flex_1().into_any_element()
         } else {
             self.render_memory_list(cx)
         };
-        // 列表非空时选中项恒有(reload 落到第一份),阅读面跟着它;空库给空态卡
+        v_flex()
+            // 宽度由外层面板给(窄栏 + 列表 = 左列宽,面板左边那条线占 1px)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_memory_filters(cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 记忆页的阅读面:选中的那份;列表非空时选中项恒有(reload 落到第一份),空库给空态卡
+    pub(super) fn render_memory_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let selected = self
             .memory
             .selected
             .as_ref()
-            .and_then(|k| self.memory.docs.iter().find(|d| &d.key == k));
-        let pane: AnyElement = match selected {
-            Some(doc) => self.render_memory_reader(doc, cx),
+            .and_then(|k| self.memory.docs.iter().find(|d| &d.key == k))
+            .cloned();
+        match selected {
+            Some(doc) => {
+                let loaded = self
+                    .memory
+                    .loaded
+                    .as_ref()
+                    .map(|l| (l.body.clone(), l.source_path.clone()));
+                self.render_memory_reader(&doc, loaded, cx)
+            }
             None => reader_placeholder(
                 self.memory.loading,
                 "icons/file-text.svg",
@@ -390,51 +410,140 @@ impl Workbench {
                 t("Agents write these as they work: Claude Code's auto-memory, Codex's memories, ZCode's project memory. They show up here once they exist."),
                 cx,
             ),
-        };
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                v_flex()
-                    .w(self.columns().1)
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(theme.colors.list)
-                    .child(library_header(
-                        "memory-header",
-                        self.memory_context_title(),
-                        subtitle,
-                        SPACE_LG,
-                        Some(self.refresh_button(
-                            self.scan.scanning || self.memory.syncing,
-                            Self::refresh_memories,
-                            cx,
-                        )),
-                        cx,
-                    ))
-                    .child(column),
-            )
-            .child(pane)
-            .into_any_element()
+        }
     }
 
-    /// 左列页头的标题 = 当前侧栏筛选(与会话页 context_title 同规矩)
-    fn memory_context_title(&self) -> String {
-        match &self.memory.nav {
-            MemoryNav::All => t("All Memory").to_string(),
-            MemoryNav::User => t("User memory").to_string(),
-            MemoryNav::Agent(agent) => agent.display_name().to_string(),
-            MemoryNav::Project(path) if path.is_empty() => t("Unknown project").to_string(),
-            MemoryNav::Project(path) => self
-                .memory
-                .counts
-                .projects
-                .iter()
-                .find(|p| &p.path == path)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| t("Projects").to_string()),
+    /// 记忆页列表上方的筛选栏:Memory + 当前列表里的记忆文件数,右端只有筛选钮。记忆的筛选
+    /// 仍是单选互斥(选了 agent 就顶掉项目),所以标签最多一颗
+    fn render_memory_filters(&self, cx: &Context<Self>) -> AnyElement {
+        self.render_filter_bar(
+            filter_bar::BarPage::Memory,
+            t("Memory"),
+            i64::try_from(self.memory.docs.len()).unwrap_or(i64::MAX),
+            Vec::new(),
+            cx,
+        )
+    }
+
+    /// 记忆页的标签:User memory(user 图标)、项目(文件夹)或 agent(品牌图);叉回到全部
+    pub(super) fn memory_filter_tags(&self, cx: &App) -> Vec<filter_bar::FilterTag> {
+        use filter_bar::{FilterKind, FilterTag, TAG_BRAND, TAG_ICON};
+        let clear: Rc<dyn Fn(&mut Self, &mut Context<Self>)> =
+            Rc::new(|this, cx| this.set_memory_scope(MemoryNav::All, cx));
+        let tag = match &self.memory.nav {
+            MemoryNav::All => return Vec::new(),
+            MemoryNav::User => FilterTag {
+                kind: FilterKind::Project,
+                lead: filter_bar::muted_icon("icons/user.svg", TAG_ICON.get(), cx),
+                label: t("User memory").into(),
+                shrinks: false,
+                on_remove: clear,
+            },
+            MemoryNav::Project(path) => FilterTag {
+                kind: FilterKind::Project,
+                lead: filter_bar::folder_icon(TAG_ICON.get(), cx),
+                label: self.memory_project_label(path).into(),
+                shrinks: true,
+                on_remove: clear,
+            },
+            MemoryNav::Agent(agent) => FilterTag {
+                kind: FilterKind::Agent,
+                lead: brand_img(*agent, TAG_BRAND, cx.theme().mode.is_dark()).into_any_element(),
+                label: agent.display_name().into(),
+                shrinks: false,
+                on_remove: clear,
+            },
+        };
+        vec![tag]
+    }
+
+    /// 面板的选项。Projects 页:User memory 一行、分隔线、各项目(含 Unknown project,顺序与
+    /// 数量同改版前的项目菜单);Agents 页:各家按显示名字母序。没有 All memory 一行——点已选中
+    /// 的行或标签上的叉回到全部
+    pub(super) fn memory_filter_options(
+        &self,
+        kind: filter_bar::FilterKind,
+        cx: &App,
+    ) -> Vec<Vec<filter_bar::FilterOption>> {
+        use filter_bar::{FilterKind, FilterOption, ROW_ICON};
+        let counts = &self.memory.counts;
+        let current = &self.memory.nav;
+        let dark = cx.theme().mode.is_dark();
+        let option = |lead: AnyElement, label: SharedString, count: i64, nav: MemoryNav| {
+            let active = *current == nav;
+            FilterOption {
+                lead,
+                label,
+                tip: match &nav {
+                    MemoryNav::Project(path) if !path.is_empty() => Some(path.clone().into()),
+                    _ => None,
+                },
+                count: Some(count),
+                active,
+                on_pick: Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                    let next = if active { MemoryNav::All } else { nav.clone() };
+                    this.set_memory_scope(next, cx)
+                }),
+            }
+        };
+        match kind {
+            FilterKind::Project => {
+                let user = option(
+                    filter_bar::muted_icon("icons/user.svg", ROW_ICON.get(), cx),
+                    t("User memory").into(),
+                    counts.user,
+                    MemoryNav::User,
+                );
+                let projects = counts
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        let label = if p.path.is_empty() {
+                            t("Unknown project").into()
+                        } else {
+                            p.name.clone().into()
+                        };
+                        option(
+                            filter_bar::folder_icon(ROW_ICON.get(), cx),
+                            label,
+                            p.count,
+                            MemoryNav::Project(p.path.clone()),
+                        )
+                    })
+                    .collect();
+                vec![vec![user], projects]
+            }
+            FilterKind::Agent => {
+                // 与会话页同一个排法:显示名字母序
+                let agents = filter_bar::agent_order(&counts.agents)
+                    .into_iter()
+                    .map(|(agent, count)| {
+                        option(
+                            brand_img(agent, ROW_ICON, dark).into_any_element(),
+                            agent.display_name().into(),
+                            count,
+                            MemoryNav::Agent(agent),
+                        )
+                    })
+                    .collect();
+                vec![agents]
+            }
         }
+    }
+
+    /// 项目筛选在标签上的名字:没归属的一组叫 Unknown project;项目已不在计数里(刚被清掉)
+    /// 取路径最后一段
+    fn memory_project_label(&self, path: &str) -> String {
+        if path.is_empty() {
+            return t("Unknown project").to_string();
+        }
+        self.memory
+            .counts
+            .projects
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| shell::project_name_of(path))
     }
 
     /// 记忆流:gpui::list 虚拟化(行高不等:分组头与两行的文档行)
@@ -442,8 +551,8 @@ impl Workbench {
         library_list(&self.memory.list, Self::render_memory_row, cx)
     }
 
-    /// 一行:分组头(会话流的时间分割线同款),或两行的文档行(会话行同款:Body 14
-    /// medium 标题一行;Label 11 的品牌图 + 归属徽章 + 右对齐时间)
+    /// 一行:分组头(会话流的时间分割线同款),或两行的文档行(会话行同一套行件:13 medium
+    /// 标题一行;11 muted 的品牌图 + 纯文字归属 + 右对齐时间)
     fn render_memory_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(row) = self.memory.rows.get(ix).copied() else {
@@ -460,7 +569,21 @@ impl Workbench {
                     .get(first)
                     .map(|d| memory_section_label(d, Local::now().date_naive(), pin_user))
                     .unwrap_or_default();
-                section_header_row(label, &theme).into_any_element()
+                // 条数 = 到下一个组头之前的文档行
+                let count = self
+                    .memory
+                    .rows
+                    .iter()
+                    .skip(ix + 1)
+                    .take_while(|r| matches!(r, MemoryRow::Doc(_)))
+                    .count();
+                let top = if ix == 0 {
+                    SECTION_FIRST_TOP
+                } else {
+                    SECTION_TOP
+                };
+                section_header_row(("memory-section", ix), label, count, top, &theme)
+                    .into_any_element()
             }
             MemoryRow::Doc(di) => {
                 let Some(d) = self.memory.docs.get(di) else {
@@ -468,28 +591,30 @@ impl Workbench {
                 };
                 let selected = self.memory.selected.as_deref() == Some(d.key.as_str());
                 let key = d.key.clone();
-                // 不缩进、不画竖线(树的子行形制试过,用户 2026-09-21 定没必要)
-                let meta = h_flex()
-                    .gap(ICON_TEXT_GAP)
-                    .text_size(FONT_LABEL)
-                    .text_color(theme.muted_foreground)
-                    .child(brand_img(d.agent, zpx(15.), theme.mode.is_dark()))
-                    // 项目徽章与会话行同款(muted 胶囊;用户级 / 没归属的也用组头同一套
-                    // 文案),用户 2026-09-21 定:组头说明了也要挂,和会话列表看起来一致
-                    .child(badge(
-                        memory_group_label(d),
-                        theme.muted,
-                        theme.muted_foreground,
-                    ))
-                    .children(memory_badges(d, &theme))
+                // 不缩进、不画竖线(树的子行形制试过,用户 2026-09-21 定没必要)。元信息行与会话行
+                // 同一套(用户 2026-12-19):品牌图 + 纯文字的项目名(用户级 / 没归属的也用组头同一套
+                // 文案),session memory、@host 也是纯文字,都不套底
+                let pin_user = self.memory_pins_user();
+                // 置顶的 User memory 组不说日期,那里的行照旧写 Yesterday;其余按时间分组
+                let in_yesterday_group = !(pin_user && d.scope == MemoryScope::User);
+                let meta = row_meta(&theme)
+                    .child(brand_img(d.agent, ROW_BRAND, theme.mode.is_dark()))
+                    .child(row_meta_text(memory_group_label(d)))
+                    .children(memory_tags(d))
                     .child(div().flex_1())
-                    .child(library_row_time(("memory-time", ix), d.updated_at));
+                    .child(row_time(
+                        ("memory-time", ix),
+                        d.updated_at,
+                        list_time(d.updated_at, in_yesterday_group),
+                    ));
                 library_row(
                     ("memory-row", ix),
                     selected,
                     cx.listener(move |this, _, _window, cx| this.select_memory(key.clone(), cx)),
                     [
-                        library_row_title(("memory-title", ix), &d.title, &theme),
+                        row_title(("memory-title", ix), &d.title, shell::LIST_WIDTH, &theme)
+                            .w_full()
+                            .into_any_element(),
                         meta.into_any_element(),
                     ],
                     &theme,
@@ -498,19 +623,22 @@ impl Workbench {
         }
     }
 
-    /// 阅读面,详情页同款头部(`detail_header_frame`):上下文行是品牌图 + agent + 归属
-    /// 徽章,右端 Reveal / Copy path;元信息是文件路径与更新时间;正文 popover 底、
-    /// 720 阅读宽居中,与消息正文同一套 Markdown 渲染
-    fn render_memory_reader(&self, doc: &MemoryDoc, cx: &mut Context<Self>) -> AnyElement {
+    /// 阅读面,详情页同款头部(`detail_header_frame`):品牌图 + 文件标题 + "更多"(拷贝路径、在
+    /// Finder 中显示),右端信息区开关;agent、项目、文件与更新时间进右边栏;正文与消息正文同一套
+    /// Markdown 渲染
+    fn render_memory_reader(
+        &self,
+        doc: &MemoryDoc,
+        loaded: Option<(SharedString, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let dark = theme.mode.is_dark();
         // SQLite 型的虚拟路径落到库文件本体,Reveal 与 Copy 才有东西可指;解析在
         // select_memory 的后台任务里做好,读到之前按 scope 剥虚拟后缀顶一下(不 stat)
-        let source_path = self
-            .memory
-            .loaded
+        let source_path = loaded
             .as_ref()
-            .map(|l| l.source_path.clone())
+            .map(|(_, source)| source.clone())
             .unwrap_or_else(|| memory_display_path(doc));
         // 相对链接按记忆文件所在目录解析(MEMORY.md 链接的是同目录的主题文件),
         // 不是项目根;SQLite 型没有目录,退项目路径
@@ -522,127 +650,67 @@ impl Workbench {
         } else {
             doc.project_path.clone()
         };
-        let mut lead: Vec<AnyElement> = vec![
+        let (more, file_rows) = file_reader_parts(&source_path, doc.updated_at);
+        // 归属、项目、远程主机、文件与更新时间进右边栏(2026-12-17)
+        let mut details = vec![side::SideRow::lead(
             brand_img(doc.agent, zpx(15.), dark).into_any_element(),
-            div()
-                .flex_shrink_0()
-                .child(doc.agent.display_name())
-                .into_any_element(),
-            project_badge(
-                "memory-project",
-                &doc.project_path,
-                memory_group_label(doc),
-                &theme,
-            ),
-        ];
-        lead.extend(memory_badges(doc, &theme));
-        let (actions, meta_rows) = file_reader_parts(&source_path, doc.updated_at);
+            doc.agent.display_name(),
+        )
+        .sub(if doc.scope == MemoryScope::Thread {
+            t("session memory")
+        } else {
+            ""
+        })];
+        let scope = side::SideRow::icon("icons/folder.svg", memory_group_label(doc));
+        details.push(if doc.project_path.is_empty() {
+            scope
+        } else {
+            scope
+                .sub(tilde_path(&doc.project_path))
+                .tooltip(show_in_fm())
+                .copy(doc.project_path.clone())
+                .action(side::SideAction::Reveal {
+                    path: doc.project_path.clone(),
+                    select: false,
+                })
+        });
+        if !doc.host.is_empty() {
+            details.push(
+                side::SideRow::icon("icons/server.svg", format!("@{}", doc.host))
+                    .sub(t("Remote host")),
+            );
+        }
+        details.extend(file_rows);
+        // 头部与会话同形:标题后紧跟"更多"(拷贝路径、在 Finder 中显示),右端信息区开关
         let header = detail_header_frame(
             "memory-detail-header",
-            lead,
-            actions,
+            brand_img(doc.agent, zpx(16.), dark).into_any_element(),
             doc.title.clone().into(),
-            meta_rows,
+            Some(more),
+            vec![self.side_toggle_button(cx)],
+            self.header_width(),
             &theme,
         );
-        let content: AnyElement = match &self.memory.loaded {
-            Some(loaded) => markdown_body(
+        let content: AnyElement = match loaded {
+            Some((body, _)) => markdown_body(
                 format!("memory-{}", doc.key).into(),
-                loaded.body.clone(),
+                body,
                 &doc.host,
                 &link_base,
                 FONT_MSG_BODY,
-                gpui::rems(0.5),
+                spacing::paragraph_gap(),
                 dark,
                 cx,
             )
             .into_any_element(),
             None => reader_loading(),
         };
-        reader_pane("memory-reader", header, content, &theme)
-    }
-
-    /// Memory 页的侧栏导航,替换会话导航(All Sessions / Starred、Agents / Projects):
-    /// All Memory / User memory 两行,再接 Agents / Projects 两组(`sidebar_groups`,与会话
-    /// 侧栏同一套组件、同一个单选模型)按记忆文件计数
-    pub(super) fn render_memory_nav(&self, cx: &Context<Self>) -> AnyElement {
-        let counts = &self.memory.counts;
-        let nav = &self.memory.nav;
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .px(SIDEBAR_EDGE)
-                    .pb(SPACE_XS)
-                    .gap(SPACE_XS)
-                    // 不放模式标题:当前页由底部工具条点亮的那颗说明(曾加过一行
-                    // brain + "Memory",用户 2026-09-21 定没必要)
-                    .child(sidebar_row(
-                        "memory-all",
-                        RowLead::Icon(icon("icons/file-text.svg")),
-                        t("All Memory"),
-                        Some(counts.total),
-                        *nav == MemoryNav::All,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, _window, cx| {
-                            this.set_memory_scope(MemoryNav::All, cx);
-                        }),
-                        cx,
-                    ))
-                    // 会话侧栏 Starred 的同位(用户 2026-09-22 定):只列用户记忆,项目行
-                    // 里不再混它;再点一次回到全部,计数为零不挂徽章
-                    .child(sidebar_row(
-                        "memory-user",
-                        RowLead::Icon(icon("icons/user.svg")),
-                        t("User memory"),
-                        (counts.user > 0).then_some(counts.user),
-                        *nav == MemoryNav::User,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, _window, cx| {
-                            let next = if this.memory.nav == MemoryNav::User {
-                                MemoryNav::All
-                            } else {
-                                MemoryNav::User
-                            };
-                            this.set_memory_scope(next, cx);
-                        }),
-                        cx,
-                    )),
-            )
-            .child(self.sidebar_groups(
-                "memory-sidebar-scroll",
-                None,
-                counts.agents.iter().map(|(agent, count)| {
-                    (
-                        *agent,
-                        *count,
-                        matches!(nav, MemoryNav::Agent(sel) if sel == agent),
-                    )
-                }),
-                counts.projects.iter().map(|p| {
-                    let label: SharedString = if p.path.is_empty() {
-                        t("Unknown project").into()
-                    } else {
-                        p.name.clone().into()
-                    };
-                    (
-                        p.path.clone(),
-                        label,
-                        p.count,
-                        matches!(nav, MemoryNav::Project(sel) if *sel == p.path),
-                    )
-                }),
-                |this, next, cx| {
-                    this.set_memory_scope(next.map_or(MemoryNav::All, MemoryNav::Agent), cx)
-                },
-                |this, next, cx| {
-                    this.set_memory_scope(next.map_or(MemoryNav::All, MemoryNav::Project), cx)
-                },
-                cx,
-            ))
-            .into_any_element()
+        self.reader_frame(
+            header,
+            reader_body("memory-reader", content, &theme),
+            vec![side::SideSection::new(t("Details"), details)],
+            cx,
+        )
     }
 }
 
@@ -696,18 +764,15 @@ pub(super) fn memory_group_label(d: &MemoryDoc) -> SharedString {
     }
 }
 
-/// 文档行与阅读面头部共用的两枚徽章(有则画):Codex 逐会话记忆的 "session memory",
-/// 远程记忆的 @host。指令文件不另挂徽章——文件名(CLAUDE.md、AGENTS.md)已说明身份,
-/// 用户 2026-09-21 定不分
-fn memory_badges(d: &MemoryDoc, theme: &gpui_component::Theme) -> Vec<AnyElement> {
+/// 记忆行元信息里的附加信息(纯文字):线程记忆(Codex 的逐会话摘要)写 session memory,远程
+/// 的写 @host。指令文件不另标——文件名(CLAUDE.md、AGENTS.md)已说明身份,用户 2026-09-21 定不分
+fn memory_tags(d: &MemoryDoc) -> Vec<Div> {
     let mut out = Vec::with_capacity(2);
     if d.scope == MemoryScope::Thread {
-        out.push(
-            badge(t("session memory"), theme.muted, theme.muted_foreground).into_any_element(),
-        );
+        out.push(row_meta_tag(t("session memory")));
     }
     if !d.host.is_empty() {
-        out.push(host_badge(&d.host, theme).into_any_element());
+        out.push(row_meta_tag(format!("@{}", d.host)));
     }
     out
 }

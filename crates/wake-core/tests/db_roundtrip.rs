@@ -2769,3 +2769,101 @@ fn claims_hide_the_copy_until_released() {
         .unwrap());
     assert!(store.get_session(&copy.key).unwrap().is_some());
 }
+
+/// 近 7 天 token:按创建日归进 Last 7 days 窗,子会话照算,归档与窗外的不算
+#[test]
+fn insights_tokens_in_last_seven_days() {
+    let (_tmp, store) = temp_store();
+    let today = chrono::Local::now().date_naive();
+    let days_ago = |n: u64| {
+        (today - chrono::Days::new(n))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let write = |key: &str, created: i64, tokens: i64, f: &dyn Fn(&mut SessionMeta)| {
+        let mut m = meta(key, key);
+        m.created_at = created;
+        m.updated_at = created;
+        m.tokens_used = Some(tokens);
+        f(&mut m);
+        store
+            .write_session(&m, m.updated_at, &[unit(0, Role::User, "ask")])
+            .unwrap();
+    };
+    write("claude-code:a", days_ago(2), 300, &|_| {});
+    write("claude-code:b", days_ago(1), 200, &|m| m.spawned = true);
+    write("claude-code:c", days_ago(10), 1000, &|_| {});
+    write("claude-code:d", days_ago(0), 50, &|m| m.archived = true);
+    let d = store.insights(today).unwrap();
+    assert_eq!(d.tokens_7d, 500, "窗内两条(含子会话),窗外与归档的不算");
+    assert_eq!(d.tokens, 1500);
+}
+
+/// 按项目的两张表:这周的各项会话数之和 = Last 7 days 的 Sessions(同窗、同去重、只算用户自己开的),
+/// 没归属的一组也算一项;全部的按最近活动排。agent 按条数多到少
+#[test]
+fn insights_projects_this_week_add_up_to_the_week_sessions() {
+    let (_tmp, store) = temp_store();
+    let today = chrono::Local::now().date_naive();
+    let days_ago = |n: u64, hour: u32| {
+        (today - chrono::Days::new(n))
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let write = |key: &str, path: &str, created: i64, f: &dyn Fn(&mut SessionMeta)| {
+        let mut m = meta(key, key);
+        m.agent = AgentId::from_str(key.split(':').next().unwrap()).unwrap();
+        m.project_path = path.into();
+        m.project_name = path.rsplit('/').next().unwrap_or_default().into();
+        m.created_at = created;
+        m.updated_at = created + 60_000;
+        f(&mut m);
+        store
+            .write_session(&m, m.updated_at, &[unit(0, Role::User, "ask")])
+            .unwrap();
+    };
+    write("claude-code:a1", "/src/app", days_ago(1, 10), &|_| {});
+    write("claude-code:a2", "/src/app", days_ago(2, 10), &|_| {});
+    write("codex:a3", "/src/app", days_ago(3, 10), &|_| {});
+    write("codex:b1", "/src/lib", days_ago(0, 9), &|_| {});
+    write("gemini:u1", "", days_ago(4, 9), &|_| {});
+    // 不算的:子会话、归档的、窗外的
+    write("claude-code:sub", "/src/app", days_ago(1, 11), &|m| {
+        m.spawned = true
+    });
+    write("codex:gone", "/src/lib", days_ago(1, 11), &|m| {
+        m.archived = true
+    });
+    write("claude-code:old", "/src/old", days_ago(20, 9), &|_| {});
+
+    let d = store.insights(today).unwrap();
+    let week = d.last_week_pair().0.sessions;
+    assert_eq!(week, 5);
+    assert_eq!(
+        d.projects_week.iter().map(|p| p.sessions).sum::<i64>(),
+        week
+    );
+    let rows: Vec<(&str, i64)> = d
+        .projects_week
+        .iter()
+        .map(|p| (p.path.as_str(), p.sessions))
+        .collect();
+    // 最近活动倒序:lib 今天、app 昨天、没归属的四天前
+    assert_eq!(rows, [("/src/lib", 1), ("/src/app", 3), ("", 1)]);
+    let app = &d.projects_week[1];
+    assert_eq!(
+        app.agents,
+        [("claude-code".to_string(), 2), ("codex".to_string(), 1)]
+    );
+    // 全部的:窗外的 old 也在,最旧排最后
+    let recent: Vec<&str> = d.projects_recent.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(recent, ["/src/lib", "/src/app", "", "/src/old"]);
+}

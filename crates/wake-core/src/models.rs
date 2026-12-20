@@ -600,6 +600,17 @@ pub struct InsightsData {
     pub prompts: i64,
     /// SUM(tokens_used);多数 adapter 无 token 数据,0 = 不展示
     pub tokens: i64,
+    /// Last 7 days 窗(`week_window_start(as_of)` 到 as_of,按会话创建日归窗,与 `daily_sessions`
+    /// 同一张去重表)里会话的 token 合计;子会话照算(同 `tokens`)。`tokens_used` 是会话终身累计,
+    /// 七天前开、这周还在跑的会话不计入——会话页空白处的"近 7 天 token"用(2026-12-19)
+    pub tokens_7d: i64,
+    /// Last 7 days 窗里有会话的项目(会话口径同 `daily_sessions`:用户自己开的、按创建日归窗、
+    /// 同一张去重表;各项会话数之和 = Last 7 days 的 Sessions),按最近活动倒序。会话页空白处
+    /// "Projects this week" 用(2026-12-20)
+    pub projects_week: Vec<ProjectActivity>,
+    /// 全部会话按项目(口径同概览的 Sessions),按最近活动倒序——这周一条会话都没有时,空白处退到
+    /// "Recent projects" 用它
+    pub projects_recent: Vec<ProjectActivity>,
     pub project_count: i64,
     /// 最早会话 created_at(ms);0 = 库内无有效时间
     pub first_ts: i64,
@@ -634,6 +645,18 @@ pub struct InsightsData {
     /// 窗与 Last 7 days 同(as_of 收尾的 7 天),按每次调用所在消息的时刻归窗,
     /// 缺时间戳的退回会话 updated_at
     pub wake_lookups_7d: Vec<LookupTally>,
+}
+
+/// 一个项目在某个范围里的会话:数量、最近活动、有哪几家 agent(各几条,多到少)。路径为空 = 没归属
+/// 的一组(Unknown project)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectActivity {
+    pub path: String,
+    pub name: String,
+    pub sessions: i64,
+    /// 这些会话里最晚的 updated_at(ms)
+    pub last_active: i64,
+    pub agents: Vec<(String, i64)>,
 }
 
 /// 时间窗内的度量(Last 7 days 与其前 7 天各一份)

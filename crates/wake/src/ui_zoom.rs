@@ -30,7 +30,7 @@ const ZOOM_OUT_KEY: &str = "secondary--";
 const ACTUAL_SIZE_KEY: &str = "secondary-0";
 
 /// 两扇窗 traffic light 在 100% 档的顶距。开窗时与换档后挪位共用这一个数
-pub const MAIN_LIGHTS_TOP: f32 = 15.;
+pub const MAIN_LIGHTS_TOP: f32 = 19.;
 pub const SETTINGS_LIGHTS_TOP: f32 = 11.;
 /// macOS traffic light 红灯的直径一半与按钮框高的一半(实测 13.5 / 14)
 const LIGHT_HALF_W: f32 = 6.75;
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn traffic_lights_stay_where_they_were_at_100_percent() {
         assert_eq!(factor(), 1.);
-        assert_eq!(traffic_lights(MAIN_LIGHTS_TOP), point(px(20.), px(15.)));
+        assert_eq!(traffic_lights(MAIN_LIGHTS_TOP), point(px(20.), px(19.)));
         assert_eq!(traffic_lights(SETTINGS_LIGHTS_TOP), point(px(20.), px(11.)));
     }
 

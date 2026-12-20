@@ -45,6 +45,12 @@ impl TerminalApp {
         TerminalApp::WezTerm,
     ];
 
+    /// 某一家 agent 自己的桌面 app(Claude Desktop、Codex Desktop、Alma),不是终端。Open In
+    /// 按会话来源选默认目标时用:桌面端开的会话默认回桌面 app,命令行开的默认不进桌面 app
+    pub fn is_agent_app(&self) -> bool {
+        false
+    }
+
     /// 命名对齐 wt 自己的 profile 名("PowerShell" = 7+,"Windows PowerShell"
     /// = 内置 5.1),用户在 wt 里见到的就是这两个词
     pub fn display_name(&self) -> &'static str {

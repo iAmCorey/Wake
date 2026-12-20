@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 - Update: New app icon: a stack of conversations from different agents
+- Update: Redesigned main window: a narrow icon rail on the left, search at the top, and a one-line session header with a details panel on the right
+- New: One filter button on Sessions, Memory and Skills picks a project or an agent, and shows what's selected as a removable tag
+- New: "My prompts" in a session shows only what you typed
+- New: Tool calls show what each one did: the files it changed, the command it ran, and whether it failed
+- New: With no session open, Wake shows this week's sessions, tokens and day streak, and the projects you worked on
+- Update: Open In defaults to where the session was started: the desktop app for desktop sessions, your terminal for the rest
+- Update: Insights and Clean up follow the new layout
 
 ## [0.10.5] — 2026-12-16
 

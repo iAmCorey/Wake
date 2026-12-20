@@ -722,7 +722,18 @@ fn units_from_messages(messages: &[TranscriptMessage]) -> Vec<IndexUnit> {
 /// (`Store::last_exchange`):用户那句话按标题同款清洗、slash 命令写回 `/name args`,清洗后为空
 /// 的(只剩命令输出之类)不算。两边的写法一起改,下面的测试卡着
 pub(crate) fn unit_prompt(text: &str) -> Option<String> {
+    prompt_line(text)
+}
+
+/// 一条用户消息压成一行的样子(清洗规则同 `unit_prompt`:剥注入标签、slash 命令写回
+/// `/name args`、80 字符封顶);清洗后为空给 None。GUI 详情头的提问目录用
+pub fn prompt_line(text: &str) -> Option<String> {
     Some(parse_utils::clean_prompt_line(text)).filter(|p| !p.is_empty())
+}
+
+/// 同一套清洗下的全文(保留换行、不截断);清洗后为空给 None。GUI 阅读区的 "My prompts" 用
+pub fn prompt_text(text: &str) -> Option<String> {
+    Some(parse_utils::clean_prompt_text(text)).filter(|p| !p.is_empty())
 }
 
 /// 见 `unit_prompt`。单元 = 消息正文 + 换行 + 工具行,所以首行为空就是只有工具调用的消息,
