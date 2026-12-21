@@ -135,7 +135,8 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::Copilot => Some("copilot"),
         AgentId::Cursor => Some("cursor-agent"),
         AgentId::Opencode => Some("opencode"),
-        AgentId::Kiro => Some("kiro"),
+        // Kiro CLI 装出来的命令是 kiro-cli;`kiro` 是 Kiro IDE 的启动器,不能接着聊
+        AgentId::Kiro => Some("kiro-cli"),
         AgentId::Gemini => Some("gemini"),
         AgentId::Pi => Some("pi"),
         AgentId::Omp => Some("omp"),
@@ -260,8 +261,11 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         // Droid 的会话按工作目录分桶(`--resume --last` 只看当前目录),`--resume <id>`(别名 -r)
         // 在原项目目录启动;kooky 的 Droid 模板也是这一句
         AgentId::Droid => Some((vec!["--resume".into(), id.into()], true)),
-        // Kiro / Gemini CLI 没有按会话 id 续会话的形制
-        AgentId::Kiro | AgentId::Gemini => None,
+        // Kiro CLI(3.x)`chat --resume-id <id>` 按会话选引擎:v1 / v2 的会话(`sessions/cli`)
+        // 走 v2,其余走 v3。v3 会话按工作区分桶,在原项目目录启动
+        AgentId::Kiro => Some((vec!["chat".into(), "--resume-id".into(), id.into()], true)),
+        // Gemini CLI 没有按会话 id 续会话的形制
+        AgentId::Gemini => None,
     }
 }
 
@@ -781,6 +785,7 @@ mod tests {
             (AgentId::Kilo, vec!["--session", id], true),
             (AgentId::MimoCode, vec!["--session", id], true),
             (AgentId::Droid, vec!["--resume", id], true),
+            (AgentId::Kiro, vec!["chat", "--resume-id", id], true),
         ] {
             let meta = remote_meta(agent, id, "");
             let (args, cwd) = super::resume_args(&meta).unwrap();

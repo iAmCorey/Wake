@@ -18,6 +18,7 @@ pub mod hermes;
 pub mod kilo;
 pub mod kimi;
 pub mod kiro;
+pub mod kiro_v3;
 pub mod mimo;
 pub mod openclaw;
 pub mod opencode;
@@ -401,7 +402,9 @@ pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
 /// 同一 composer 都有记录时(IDE 会话在 JSONL 侧是只含 turn_ended 的空壳),
 /// 由 scanner 的同家同 ID 去重按 `dedup_rank` 裁决。Kilo Code 同理:新版的
 /// kilo.db 在前,旧版扩展的任务目录在后(自定义 location 与远程挂载按
-/// `claims_custom_root` 挑实例)
+/// `claims_custom_root` 挑实例)。Kiro 也是两个:v2 引擎的 `sessions/cli` 在前
+/// (远程挂载与认不出形态的自定义 location 交它),v3 引擎的会话目录在后,
+/// 两边都有的迁移会话按 `dedup_rank` 让 v3 胜出
 pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
     vec![
         Box::new(claude::ClaudeAdapter::new()),
@@ -412,6 +415,7 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(cursor_ide::CursorIdeAdapter::new()),
         Box::new(opencode::OpencodeAdapter::new()),
         Box::new(kiro::KiroAdapter::new()),
+        Box::new(kiro_v3::KiroV3Adapter::new()),
         Box::new(gemini::GeminiAdapter::new()),
         Box::new(pi::PiAdapter::new()),
         Box::new(pi::PiAdapter::omp()),

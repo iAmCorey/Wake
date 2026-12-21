@@ -7,9 +7,10 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-/// Kiro CLI:`~/.kiro/sessions/cli/<uuid>.{jsonl,json,history}` 三件套。
+/// Kiro CLI 的 v2 引擎:`~/.kiro/sessions/cli/<uuid>.{jsonl,json,history}` 三件套。
 /// .json 边车含 cwd/title/时间;.jsonl 行 {kind:Prompt|AssistantMessage,
-/// data:{content:[{kind:text,data}],meta:{timestamp:unix秒}}};.history 忽略。
+/// data:{content:[{kind:text,data}],meta:{timestamp:unix秒}}};.history 忽略
+/// (v3 会话的 `sess_*.history` 也落在这里,同样忽略)。v3 引擎的会话目录见 kiro_v3.rs
 pub struct KiroAdapter {
     root: PathBuf,
     /// 指令文件(项目根下的)与自定义来源按指纹缓存,每轮扫描只 stat
@@ -160,6 +161,12 @@ impl AgentAdapter for KiroAdapter {
 
     fn list_session_files(&self) -> Result<Vec<SessionFileRef>> {
         Ok(list_jsonl_refs(&self.root, AgentId::Kiro, str::to_string))
+    }
+
+    /// 迁到 v3 的会话在这里还留着原件、id 相同(v3 的会话目录名就是这个 uuid):v3 那份是
+    /// 现用的,恒胜
+    fn dedup_rank(&self, _path: &str) -> u8 {
+        1
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {

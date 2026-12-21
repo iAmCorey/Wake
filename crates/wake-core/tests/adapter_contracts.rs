@@ -33,6 +33,7 @@ use wake_core::adapters::hermes::HermesAdapter;
 use wake_core::adapters::kilo::{legacy_task_key, migrated_session_id, KiloLegacyAdapter};
 use wake_core::adapters::kimi::KimiAdapter;
 use wake_core::adapters::kiro::KiroAdapter;
+use wake_core::adapters::kiro_v3::KiroV3Adapter;
 use wake_core::adapters::mimo::MimoAdapter;
 use wake_core::adapters::openclaw::OpenclawAdapter;
 use wake_core::adapters::opencode::OpencodeAdapter;
@@ -156,9 +157,10 @@ fn fs_ref(agent: AgentId, path: &Path, native_id: &str) -> SessionFileRef {
 /// 默认 roster 的实例数。**不等于 `AgentId::ALL.len()`**:Cursor 一家有两个
 /// 数据源(CLI 的 agent-transcripts 与 IDE 的 state.vscdb),Kilo Code 也是两个
 /// (新版的 kilo.db 与旧版扩展的任务目录),千问办公也是两个(现用的 `~/.qwenworkcn`
-/// 与前身 QoderWork 的 `~/.qoderworkcn`),各占一个实例。新增 agent 或给某家
-/// 再加数据源时,这个数跟着加一——契约要卡的是"漏了实例就爆",而不是"每家恰好一个"
-const DEFAULT_INSTANCES: usize = AgentId::ALL.len() + 3;
+/// 与前身 QoderWork 的 `~/.qoderworkcn`),Kiro 也是两个(v2 引擎的 `sessions/cli` 与 v3 引擎的
+/// 会话目录),各占一个实例。新增 agent 或给某家再加数据源时,这个数跟着加一——契约要卡的是
+/// "漏了实例就爆",而不是"每家恰好一个"
+const DEFAULT_INSTANCES: usize = AgentId::ALL.len() + 4;
 
 /// SQLite 型 agent 的虚拟路径引用(`<db>#<id>`,与 sqlite_ro::virtual_path 同构)
 fn db_ref(agent: AgentId, db: &Path, id: &str) -> SessionFileRef {
@@ -2447,6 +2449,191 @@ fn kiro_parse_contract() {
     );
 }
 
+const KIRO_V3_SESSION: &str = "sess_55555555-aaaa-bbbb-cccc-000000000005";
+const KIRO_V3_SUB: &str = "66666666-aaaa-bbbb-cccc-000000000006";
+/// 派子代理时给的理由(子会话的标题)与派活那句话(子会话开头的提问)
+const KIRO_V3_WHY: &str = "找出 useEffect 的清理点";
+const KIRO_V3_TASK: &str = "列出 src 里所有没有清理函数的 useEffect";
+
+fn kiro_v3() -> Box<dyn AgentAdapter> {
+    KiroV3Adapter::new().with_custom_root(fixture("kiro-v3"))
+}
+
+fn kiro_v3_session_dir() -> PathBuf {
+    let mut dir = fixture("kiro-v3");
+    dir.extend(["sessions", "0123456789abcdef", KIRO_V3_SESSION]);
+    dir
+}
+
+/// Kiro v3:一目录一会话,session.json 给标题、项目与模型;一次模型回复(思考、正文、工具调用)
+/// 并成一条助手消息,工具结果按 toolCallId 回填;派出去的子代理画成一次调用、指向它的子会话
+#[test]
+fn kiro_v3_parse_contract() {
+    setup();
+    let adapter = kiro_v3();
+    let refs = adapter.list_session_files().expect("kiro v3 list");
+    let ids: Vec<&str> = refs.iter().map(|r| r.native_id.as_str()).collect();
+    assert_eq!(ids, [KIRO_V3_SESSION, KIRO_V3_SUB]);
+    // 选 `.kiro`、sessions 本身、单个工作区目录,列出来的是同一批
+    let workspace = kiro_v3_session_dir().parent().unwrap().to_path_buf();
+    for root in [fixture("kiro-v3").join("sessions"), workspace] {
+        let again: Vec<String> = KiroV3Adapter::new()
+            .with_custom_root(root)
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.native_id)
+            .collect();
+        assert_eq!(again, ids);
+    }
+    let (main, sub) = (&refs[0], &refs[1]);
+    // 只改了 session.json(改标题)换成同会话的转录,戳与列表里的一样
+    let side = adapter
+        .file_ref(&kiro_v3_session_dir().join("session.json"))
+        .expect("session.json maps to the transcript");
+    assert_eq!(side.file_path, main.file_path);
+    assert_eq!((side.mtime_ms, side.size), (main.mtime_ms, main.size));
+    assert!(adapter
+        .file_ref(&kiro_v3_session_dir().join("tool-outputs").join("x.txt"))
+        .is_none());
+
+    let s = adapter.parse_session(main).expect("parse_session");
+    assert_eq!(s.meta.key, format!("kiro:{KIRO_V3_SESSION}"));
+    assert_eq!(s.meta.title, "Kiro v3 QR session");
+    assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(s.meta.project_name, "wakefx");
+    assert_eq!(s.meta.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(s.meta.created_at, ms("2026-12-01T08:00:00Z"));
+    assert_eq!(s.meta.updated_at, ms("2026-12-01T08:30:00Z")); // 边车晚于消息时间
+    assert_eq!(s.meta.message_count, 5);
+    assert_eq!(s.unknown_line_count, 1); // mystery_event
+    assert!(!s.meta.spawned);
+
+    let t = adapter.parse_transcript(main).expect("transcript");
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::User, MessageKind::CompactSummary),
+            (Role::User, MessageKind::Text),
+        ]
+    );
+    let m = &t.mainline;
+    assert_eq!(m[1].text, "用 Kiro 重构二维码扫描,注意 useEffect() 清理");
+    assert_eq!(m[1].timestamp, Some(ms("2026-12-01T08:00:04Z")));
+    // 占位的思考("...")不留;正文与它发起的两次调用是一条,失败的调用标错
+    assert_eq!(m[2].text, "先看看扫描组件。");
+    assert!(m[2].thinking.is_none());
+    let calls: Vec<(&str, Option<&str>, bool)> = m[2]
+        .tool_calls
+        .iter()
+        .map(|c| (c.name.as_str(), c.output.as_deref(), c.is_error))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("read_file", Some("export function Qr() {}"), false),
+            ("execute_bash", Some("Tests failed: 1"), true),
+        ]
+    );
+    // 拿到结果后的思考是下一次回复;派子代理是一次调用,指向子会话
+    assert_eq!(
+        m[3].thinking.as_deref(),
+        Some("测试失败了,需要先找出没有清理的 useEffect。")
+    );
+    assert_eq!(m[3].tool_calls.len(), 1);
+    let call = &m[3].tool_calls[0];
+    assert_eq!(call.id, "call_s1");
+    assert_eq!(call.name, "invoke_sub_agent");
+    assert_eq!(call.output.as_deref(), Some("src/qr.tsx:12 缺少清理"));
+    assert!(!call.is_error);
+    assert_eq!(call.child_id.as_deref(), Some(KIRO_V3_SUB));
+    assert_eq!(m[4].text, "已修复 useEffect 的清理。");
+    assert!(m[5].text.starts_with("## Overview"));
+    assert_eq!(m[6].text, "顺便加个测试");
+
+    assert_eq!(t.sidechains.len(), 1);
+    let chain = &t.sidechains[0];
+    assert_eq!(chain.id, KIRO_V3_SUB);
+    assert_eq!(chain.agent_type.as_deref(), Some("context-gatherer"));
+    assert_eq!(chain.description.as_deref(), Some(KIRO_V3_WHY));
+    assert_eq!(chain.tool_use_id.as_deref(), Some("call_s1"));
+    assert_eq!(chain.session_id.as_deref(), Some(KIRO_V3_SUB));
+    let loaded = adapter
+        .load_sidechain(main, KIRO_V3_SUB)
+        .expect("load sidechain");
+    assert_eq!(loaded.len(), 3);
+    // 侧链 id 拼进路径前要过关,走不出会话目录
+    assert!(adapter
+        .load_sidechain(main, &format!("../{KIRO_V3_SESSION}"))
+        .unwrap()
+        .is_empty());
+
+    // 子代理:开头补上派活那句话,标题取派它的理由,项目与模型跟父会话
+    let c = adapter.parse_transcript(sub).expect("sub-agent");
+    assert!(c.meta.spawned);
+    assert_eq!(c.meta.key, format!("kiro:{KIRO_V3_SUB}"));
+    assert_eq!(c.meta.title, KIRO_V3_WHY);
+    assert_eq!(c.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(c.meta.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(c.meta.created_at, ms("2026-12-01T08:10:00Z"));
+    assert_eq!(c.meta.updated_at, ms("2026-12-01T08:10:04Z"));
+    assert_eq!(
+        roles_kinds(&c.mainline),
+        vec![
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert_eq!(c.mainline[0].text, KIRO_V3_TASK);
+    assert_eq!(c.mainline[1].tool_calls[0].name, "grep_search");
+    assert_eq!(
+        c.mainline[1].tool_calls[0].output.as_deref(),
+        Some("src/qr.tsx:12: useEffect(() => {")
+    );
+    assert_eq!(c.mainline[2].text, "src/qr.tsx:12 缺少清理");
+    assert!(c.sidechains.is_empty());
+
+    // 子代理挂在父会话下、不能单独恢复;删父会话是整个目录,删子代理只是它的转录
+    let parent = adapter
+        .parent_in_path()
+        .expect("sub-agents hang under their session");
+    assert_eq!(
+        parent(Path::new(&sub.file_path)).as_deref(),
+        Some(KIRO_V3_SESSION)
+    );
+    assert_eq!(parent(Path::new(&main.file_path)), None);
+    assert!(resumable(&adapter, &s.meta));
+    assert!(!resumable(&adapter, &c.meta));
+    assert_eq!(
+        adapter.session_paths(&s.meta),
+        vec![kiro_v3_session_dir().to_string_lossy().to_string()]
+    );
+    assert_eq!(adapter.session_paths(&c.meta), vec![sub.file_path.clone()]);
+}
+
+/// 自定义 location 与远程挂载点按形状交给对的那一代:只有 v3 会话目录的归 v3;v2 的形态
+/// (`cli` 目录、两代都有的 `.kiro`)照旧归 v2。两边都留着的迁移会话让 v3 那份胜出
+#[test]
+fn kiro_custom_roots_and_copies_pick_the_engine() {
+    setup();
+    let v3 = KiroV3Adapter::new();
+    assert!(v3.claims_custom_root(&fixture("kiro-v3")));
+    assert!(v3.claims_custom_root(&fixture("kiro-v3").join("sessions")));
+    assert!(!v3.claims_custom_root(&fixture("kiro")));
+    assert!(!v3.claims_custom_root(&fixture("kiro").join("sessions").join("cli")));
+    // 远程挂载点在同步落盘前就要定形:不存在也按 `cli` 判给 v2
+    let empty = tempfile::tempdir().unwrap();
+    assert!(!v3.claims_custom_root(&empty.path().join(".kiro").join("sessions").join("cli")));
+    assert!(!v3.claims_custom_root(empty.path()));
+    assert!(KiroAdapter::new().dedup_rank("") > v3.dedup_rank(""));
+}
+
 #[test]
 fn gemini_parse_contract() {
     setup();
@@ -4283,6 +4470,10 @@ fn seq_contract_holds_for_all_agents() {
     // 老格式
     for r in droid().list_session_files().unwrap() {
         checks.push((droid(), r));
+    }
+    // Kiro v3:主会话(并起来的回复、子代理调用、摘要)与子代理(补上派活那句话)
+    for r in kiro_v3().list_session_files().unwrap() {
+        checks.push((kiro_v3(), r));
     }
     for (adapter, r) in &checks {
         assert_seq_contract(adapter.as_ref(), r);
