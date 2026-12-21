@@ -1,107 +1,64 @@
 ---
-// The year in review (DESIGN.md "年度总结"): three posters and a card, drawn by the app
-// itself from demo data (scripts/demo-home.py). Two arrangements, for the owner to pick:
-//   'switch': the app's own dialog, one picture on a stage and the four styles to pick from
-//   'mosaic': all four at once, the Ring poster large beside the card and the other two
+// The year in review (DESIGN.md "年度总结"): pictures the app itself drew from demo data
+// (scripts/demo-home.py plus a year of made-up sessions), in the visitor's language.
+// Two arrangements, for the owner to pick:
+//   'b1': the Ring poster beside the card
+//   'b2': the same, plus a glimpse of the Wake and Stream posters, cropped to the picture
+//         alone so the numbers aren't repeated
 import { COPY, type Lang } from '../lib/copy';
 
-const LAYOUT = 'switch' as 'switch' | 'mosaic';
+const LAYOUT = 'b1' as 'b1' | 'b2';
 
 interface Props {
   lang: Lang;
 }
-const t = COPY[Astro.props.lang].year;
-const looks = [
-  { key: 'ring', name: t.styles[0], src: '/year/ring.webp', w: 800, h: 1000 },
-  { key: 'wake', name: t.styles[1], src: '/year/wake.webp', w: 800, h: 1000 },
-  { key: 'stream', name: t.styles[2], src: '/year/stream.webp', w: 800, h: 1000 },
-  { key: 'card', name: t.styles[3], src: '/year/card.webp', w: 1400, h: 788 },
-];
+const { lang } = Astro.props;
+const t = COPY[lang].year;
+const zh = lang === 'zh' ? '-zh' : '';
+const [ring, wake, stream, card] = t.styles;
 ---
 
 <section class="section" id="year">
-  <div class:list={['wrap', 'yr', `yr--${LAYOUT}`]}>
-    <div class="yr-copy">
-      <div class="section-head">
-        <h2>{t.title}</h2>
-        <p>{t.lede}</p>
-      </div>
-      <ul class:list={['yr-points', LAYOUT === 'mosaic' && 'yr-points-row']}>
-        {
-          t.points.map((p) => (
-            <li>
-              <h3>{p.name}</h3>
-              <p>{p.body}</p>
-            </li>
-          ))
-        }
-      </ul>
+  <div class="wrap">
+    <div class:list={['section-head', 'yr-head', `yr--${LAYOUT}`]}>
+      <h2>{t.title}</h2>
+      <p>{LAYOUT === 'b2' ? t.ledeStyles : t.lede}</p>
     </div>
 
-    {
-      LAYOUT === 'switch' ? (
-        <div class="yr-dialog" data-yr>
-          <div class="yr-stage">
-            {looks.map((l, i) => (
-              <img
-                class:list={['yr-shot', `is-${l.key}`, i === 0 && 'is-on']}
-                src={l.src}
-                width={l.w}
-                height={l.h}
-                alt={`${t.alt} (${l.name})`}
-                loading="lazy"
-                decoding="async"
-                data-look={l.key}
-              />
-            ))}
-          </div>
-          <div class="yr-picker" role="tablist" aria-label={t.pick}>
-            {looks.map((l, i) => (
-              <button type="button" role="tab" aria-selected={i === 0 ? 'true' : 'false'} data-pick={l.key} class:list={[`is-${l.key}`]}>
-                <img src={l.src} alt="" width={l.w} height={l.h} loading="lazy" decoding="async" />
-                <span>{l.name}</span>
-              </button>
-            ))}
-            <span class="yr-actions" aria-hidden="true">
-              <span class="yr-btn">{t.copy}</span>
-              <span class="yr-btn is-primary">{t.save}</span>
-            </span>
-          </div>
-        </div>
-      ) : (
-        <div class="yr-mosaic">
-          <figure class="is-ring">
-            <img src={looks[0].src} width={looks[0].w} height={looks[0].h} alt={`${t.alt} (${looks[0].name})`} loading="lazy" decoding="async" />
-            <figcaption>{looks[0].name}</figcaption>
-          </figure>
-          <div class="yr-mosaic-side">
-            <figure class="is-card">
-              <img src={looks[3].src} width={looks[3].w} height={looks[3].h} alt={`${t.alt} (${looks[3].name})`} loading="lazy" decoding="async" />
-              <figcaption>{looks[3].name}</figcaption>
-            </figure>
-            {looks.slice(1, 3).map((l) => (
+    <div class:list={['yr', `yr--${LAYOUT}`]}>
+      <figure class="yr-ring">
+        <img src={`/year/ring${zh}.webp`} width="800" height="1000" alt={`${t.alt} (${ring})`} loading="lazy" decoding="async" />
+      </figure>
+      <div class="yr-side">
+        <figure class="yr-card">
+          <img src={`/year/card${zh}.webp`} width="1400" height="788" alt={`${t.alt} (${card})`} loading="lazy" decoding="async" />
+        </figure>
+        {
+          LAYOUT === 'b2' && (
+            <div class="yr-glimpse">
+              <span>{t.moreStyles}</span>
               <figure>
-                <img src={l.src} width={l.w} height={l.h} alt={`${t.alt} (${l.name})`} loading="lazy" decoding="async" />
-                <figcaption>{l.name}</figcaption>
+                <img src="/year/wake-strip.webp" width="800" height="320" alt={`${t.alt} (${wake})`} loading="lazy" decoding="async" />
+                <figcaption>{wake}</figcaption>
               </figure>
-            ))}
-          </div>
-        </div>
-      )
-    }
+              <figure>
+                <img src="/year/stream-strip.webp" width="800" height="320" alt={`${t.alt} (${stream})`} loading="lazy" decoding="async" />
+                <figcaption>{stream}</figcaption>
+              </figure>
+            </div>
+          )
+        }
+        <ul class="yr-points">
+          {
+            t.points.map((p) => (
+              <li>
+                <h3>{p.name}</h3>
+                <p>{p.body}</p>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </div>
   </div>
 </section>
-
-<script>
-  // The style picker, as in the app's dialog: one picture at a time
-  document.querySelectorAll<HTMLElement>('[data-yr]').forEach((root) => {
-    const picks = root.querySelectorAll<HTMLButtonElement>('[data-pick]');
-    picks.forEach((btn) =>
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.pick;
-        picks.forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
-        root.querySelectorAll<HTMLElement>('[data-look]').forEach((img) => img.classList.toggle('is-on', img.dataset.look === key));
-      }),
-    );
-  });
-</script>

@@ -113,16 +113,15 @@ const en = {
   },
   year: {
     title: 'Your 2026 with AI',
-    lede: 'Every December and January, Wake draws your year with coding agents as three posters and a card: how many tokens, how many days, and which agents you leaned on.',
+    lede: 'Wake draws your year with coding agents as a poster and a card: the tokens you used, the days you showed up, and the agents you leaned on.',
+    ledeStyles: 'Wake draws your year with coding agents as a card and a poster in three styles: the tokens you used, the days you showed up, and the agents you leaned on.',
     points: [
       { name: 'Every December and January', body: 'It shows up on the home screen and in Insights while one year turns into the next.' },
       { name: 'Counted on your machine', body: 'The numbers come from the history already on your computer. Nothing is uploaded.' },
       { name: 'Ready to share', body: 'Pick a poster or the card, then copy it or save it as an image.' },
     ],
     styles: ['Ring', 'Wake', 'Stream', 'Card'],
-    pick: 'Style',
-    copy: 'Copy image',
-    save: 'Save…',
+    moreStyles: 'Two more poster styles',
     alt: 'A year in review made from demo data',
   },
   more: {
@@ -303,16 +302,15 @@ const zh: Copy = {
   },
   year: {
     title: '你和 AI 的 2026',
-    lede: '每年 12 月和 1 月，Wake 会把你这一年和 coding agent 一起干的活画成三张海报和一张卡片：用了多少 token、用了多少天、最常用哪几家。',
+    lede: 'Wake 把你这一年和 coding agent 一起干的活画成一张海报和一张卡片：用了多少 token、用了多少天、最常用哪几家。',
+    ledeStyles: 'Wake 把你这一年和 coding agent 一起干的活画成一张卡片，外加三种样式的海报：用了多少 token、用了多少天、最常用哪几家。',
     points: [
       { name: '每年 12 月和 1 月出现', body: '年末年初，首页和统计页会多出一个入口。' },
       { name: '只在你电脑上算', body: '数字来自你电脑上本来就有的记录，不会上传。' },
       { name: '拿去分享', body: '选一张海报或卡片，拷贝或存成图片就能发出去。' },
     ],
     styles: ['年轮', '航迹', '河流', '卡片'],
-    pick: '样式',
-    copy: '拷贝图片',
-    save: '存储…',
+    moreStyles: '另外两种海报样式',
     alt: '用演示数据画的年度总结',
   },
   more: {

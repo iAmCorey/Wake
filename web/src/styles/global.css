@@ -1610,167 +1610,44 @@ pre {
   color: var(--muted);
 }
 
-/* ---------- Year in review: the posters the app draws, from demo data ---------- */
+/* ---------- Year in review: pictures the app draws, from demo data ---------- */
 
-.yr-points {
-  margin: 40px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.yr-points li {
-  padding: 18px 0 20px;
-  border-top: 1px solid var(--line);
-}
-
-.yr-points h3 {
-  margin: 0 0 6px;
-  font: 600 19px/1.3 var(--display);
-  letter-spacing: -0.01em;
-}
-
-.yr-points p {
-  margin: 0;
-  color: var(--muted);
-  font-size: 16px;
-}
-
-/* 'switch': words on the left, the app's dialog on the right */
-.yr--switch {
+/* The title over the poster, the lede over the card: one row, the same columns as below */
+.yr-head {
   display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-  gap: clamp(32px, 6vw, 88px);
-  align-items: center;
-}
-
-.yr-dialog {
-  padding: 16px;
-  border-radius: 14px;
-  background: var(--app-bg);
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.07) inset, 0 30px 80px -24px rgb(0 0 0 / 0.7);
-}
-
-/* The stage keeps the dialog's 720×476; a poster fits its height, the card its width */
-.yr-stage {
-  position: relative;
-  aspect-ratio: 720 / 476;
-  border-radius: 8px;
-  background: #1e1e22;
-}
-
-.yr-shot {
-  position: absolute;
-  inset: 6% 0;
-  margin: auto;
-  height: 88%;
-  width: auto;
+  grid-template-columns: minmax(0, 38fr) minmax(0, 62fr);
+  gap: 24px;
   max-width: none;
-  border-radius: 6px;
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 6px 24px rgb(0 0 0 / 0.3);
-  opacity: 0;
-  transition: opacity 0.3s ease;
+  align-items: end;
 }
 
-.yr-shot.is-card {
-  inset: 0 4.5%;
-  width: 91%;
-  height: auto;
+.yr-head p {
+  margin: 0;
+  max-width: 36em;
 }
 
-.yr-shot.is-on {
-  opacity: 1;
+.yr-head.yr--b2 {
+  grid-template-columns: minmax(0, 41fr) minmax(0, 59fr);
 }
 
-.yr-picker {
-  display: flex;
-  gap: 12px;
-  margin-top: 14px;
-}
-
-.yr-picker button {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--app-fg-muted);
-  font: 500 11px var(--body);
-  cursor: pointer;
-}
-
-.yr-picker img {
-  height: 60px;
-  width: 48px;
-  object-fit: cover;
-  border-radius: 5px;
-  box-shadow: 0 0 0 1px var(--app-border);
-  transition: box-shadow 0.15s ease;
-}
-
-.yr-picker .is-card img {
-  width: 107px;
-}
-
-/* The dialog's two actions, drawn for the picture's sake */
-.yr-actions {
-  display: flex;
-  gap: 12px;
-  margin: 0 0 20px auto;
-  align-self: flex-end;
-}
-
-.yr-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 28px;
-  padding: 0 12px;
-  border-radius: 6px;
-  border: 1px solid var(--app-border);
-  font-size: 13px;
-  color: var(--app-fg);
-  white-space: nowrap;
-}
-
-.yr-btn.is-primary {
-  border-color: transparent;
-  background: var(--app-primary);
-  color: #fff;
-}
-
-.yr-picker button[aria-selected='true'] {
-  color: var(--app-fg);
-}
-
-.yr-picker button[aria-selected='true'] img {
-  box-shadow: 0 0 0 2px var(--app-bg), 0 0 0 4px var(--app-fg);
-}
-
-/* 'mosaic': words above, all four pictures below */
-.yr-mosaic {
+/* The Ring poster on the left, the card on the right with the three points under it */
+.yr {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 20px;
-  margin-top: 56px;
+  grid-template-columns: minmax(0, 38fr) minmax(0, 62fr);
+  gap: 24px;
+  margin-top: 40px;
   align-items: start;
 }
 
-.yr-mosaic-side {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20px;
+.yr--b2 {
+  grid-template-columns: minmax(0, 41fr) minmax(0, 59fr);
 }
 
-.yr-mosaic-side .is-card {
-  grid-column: 1 / -1;
-}
-
-.yr-mosaic figure {
+.yr figure {
   margin: 0;
 }
 
-.yr-mosaic img {
+.yr img {
   display: block;
   width: 100%;
   height: auto;
@@ -1778,46 +1655,91 @@ pre {
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 24px 60px -24px rgb(0 0 0 / 0.8);
 }
 
-.yr-mosaic figcaption {
-  margin-top: 10px;
+.yr figcaption {
+  margin-top: 8px;
   font-size: 13px;
   color: var(--dim);
 }
 
-.yr-points-row {
+.yr-side {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
+/* B2: the other two poster styles, just the picture, small, with their names beside them */
+.yr-glimpse {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.yr-glimpse figure {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.yr .yr-glimpse img {
+  width: 120px;
+  border-radius: 6px;
+}
+
+.yr .yr-glimpse figcaption {
+  margin: 0;
+  color: var(--muted);
+}
+
+.yr-points {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 48px;
+  gap: 0 24px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.yr-points li {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.yr-points h3 {
+  margin: 0 0 6px;
+  font: 600 16px/1.3 var(--display);
+  letter-spacing: -0.01em;
+}
+
+.yr-points p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14.5px;
+  line-height: 1.5;
 }
 
 @media (max-width: 900px) {
-  .yr--switch {
+  .yr,
+  .yr--b2,
+  .yr-head,
+  .yr-head.yr--b2 {
     grid-template-columns: minmax(0, 1fr);
   }
-  .yr-mosaic {
-    grid-template-columns: minmax(0, 1fr);
+  .yr-head p {
+    margin-top: 4px;
   }
-  .yr-points-row {
-    grid-template-columns: minmax(0, 1fr);
+  .yr-ring {
+    max-width: 440px;
   }
 }
 
-@media (max-width: 520px) {
-  .yr-dialog {
-    padding: 10px;
-  }
-  .yr-picker {
-    gap: 8px;
-  }
-  .yr-picker img {
-    height: 48px;
-    width: 38px;
-  }
-  .yr-picker .is-card img {
-    width: 85px;
-  }
-  .yr-actions {
-    display: none;
+@media (max-width: 600px) {
+  .yr-points {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
 }
 
