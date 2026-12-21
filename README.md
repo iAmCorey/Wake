@@ -19,15 +19,16 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 ## Features
 
 - **Pick up where any agent left off** — every new Claude Code or Codex session starts knowing where your agents left off in the project, and can read any earlier session. [Install the plugin](#claude-code-and-codex-plugins)
-- **One place for every session** — grouped by agent and project, sub-agents under their parent, updated live as your agents write
+- **One place for every session** — one list, filtered by project or agent, sub-agents under their parent, updated live as your agents write
 - **Full-text search** (⌘K / Ctrl+K) — every title and transcript, CJK and code (`useEffect(`) included; jumps straight to the match. Memory files and skills have their own tabs; press Tab to switch
-- **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting
+- **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting; session details in a side panel
 - **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Kooky…) or in Claude / Codex Desktop, in the right project folder
 - **Manage** — star, pin, export to Markdown, hand a session to another agent, delete to the Trash
 - **Clean up** — find the sessions eating your disk and clear them out in one go
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
 - **Skills** — every skill your agents have installed, which agents share each one, and which copies have drifted apart
 - **Insights** — activity heatmap, streaks, weekly trends, and your top agents, projects and models
+- **Year in review** — every December and January, your year with AI as three posters and a card to copy or save; worked out on your machine
 - **Remote hosts** — mirror the sessions on your other machines over SSH
 - **MCP and CLI** — `wake-mcp` and `wake-cli` let any agent search your history and read transcripts
 - **Links** — `wake://session/…` opens that session in Wake from a terminal, your notes or a chat; the MCP and CLI print them

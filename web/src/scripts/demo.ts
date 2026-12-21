@@ -2,11 +2,15 @@
 // Left alone it types a search, picks a hit and opens the session at the matching
 // message, like ⌘K in the app. Any touch hands it over to the visitor.
 import type { DemoSession } from '../lib/demo-data';
+import { icon, TOOL_ICON } from '../lib/demo-icons';
+
+/** The page works out the times and group names; see Demo.astro. */
+type Session = DemoSession & { when: string; hitWhen: string; started: string };
 
 interface Labels {
-  messages: string;
   none: string;
-  units: { m: string; h: string; d: string; w: string };
+  start: string;
+  tools: Record<string, string>;
 }
 
 interface Agent {
@@ -16,7 +20,7 @@ interface Agent {
 }
 
 interface Hit {
-  session: DemoSession;
+  session: Session;
   /** Index of the message that matched, or -1 when only the title did. */
   message: number;
   snippet: string;
@@ -48,15 +52,20 @@ function highlight(text: string, ts: string[]): string {
   return out + esc(text.slice(at));
 }
 
+// The palette's snippet marks a hit the way the app does, between 「 and 」.
+function bracket(text: string, ts: string[]): string {
+  return highlight(text, ts).replace(/<mark>/g, '「').replace(/<\/mark>/g, '」');
+}
+
 function snippet(text: string, ts: string[]): string {
   const lower = text.toLowerCase();
   const first = Math.min(...ts.map((t) => lower.indexOf(t)).filter((i) => i >= 0));
   const from = Math.max(0, first - 28);
   const to = Math.min(text.length, first + 90);
-  return (from > 0 ? '…' : '') + highlight(text.slice(from, to), ts) + (to < text.length ? '…' : '');
+  return (from > 0 ? '…' : '') + bracket(text.slice(from, to), ts) + (to < text.length ? '…' : '');
 }
 
-function search(sessions: DemoSession[], q: string): Hit[] {
+function search(sessions: Session[], q: string): Hit[] {
   const ts = terms(q);
   if (!ts.length) return [];
   const hits: Hit[] = [];
@@ -67,17 +76,18 @@ function search(sessions: DemoSession[], q: string): Hit[] {
     hits.push({
       session: s,
       message,
-      snippet: message >= 0 ? snippet(s.messages[message].text, ts) : highlight(s.title, ts),
+      snippet: message >= 0 ? snippet(s.messages[message].text, ts) : bracket(s.title, ts),
     });
   }
-  return hits.sort((a, b) => a.session.age - b.session.age).slice(0, 5);
+  return hits.sort((a, b) => a.session.age - b.session.age).slice(0, 6);
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+
 export function startDemo(root: HTMLElement) {
   const data = JSON.parse(root.querySelector('script[type="application/json"]')!.textContent!) as {
-    sessions: DemoSession[];
+    sessions: Session[];
     agents: Record<string, Agent>;
     queries: string[];
     labels: Labels;
@@ -88,10 +98,12 @@ export function startDemo(root: HTMLElement) {
   const results = root.querySelector<HTMLElement>('[data-results]')!;
   const layer = root.querySelector<HTMLElement>('[data-layer]')!;
   const list = root.querySelector<HTMLElement>('[data-list]')!;
-  const detail = {
-    ctx: root.querySelector<HTMLElement>('[data-ctx]')!,
+  const count = root.querySelector<HTMLElement>('[data-count]')!;
+  const zeros = root.querySelectorAll<HTMLElement>('[data-count-zero]');
+  const reader = {
+    icon: root.querySelector<HTMLImageElement>('[data-head-icon]')!,
     title: root.querySelector<HTMLElement>('[data-title]')!,
-    meta: root.querySelector<HTMLElement>('[data-meta]')!,
+    segment: root.querySelector<HTMLElement>('[data-segment]')!,
     body: root.querySelector<HTMLElement>('[data-body]')!,
     msgs: root.querySelector<HTMLElement>('[data-msgs]')!,
   };
@@ -102,12 +114,12 @@ export function startDemo(root: HTMLElement) {
   let auto = !reduced;
   let inView = false;
 
-  const age = (m: number) =>
-    m < 60 ? `${m}${labels.units.m}` : m < 1440 ? `${Math.round(m / 60)}${labels.units.h}` : m < 10080 ? `${Math.round(m / 1440)}${labels.units.d}` : `${Math.round(m / 10080)}${labels.units.w}`;
-  const icon = (id: string, cls = '') => `<img src="${agents[id].src}" alt="" width="16" height="16" class="${cls}">`;
+  const mark = (id: string) => `<img src="${agents[id].src}" alt="" width="14" height="14">`;
 
   function renderResults() {
     const ts = terms(input.value);
+    count.textContent = ts.length ? String(hits.length) : '';
+    zeros.forEach((z) => (z.textContent = ts.length ? '0' : ''));
     if (!ts.length) {
       results.innerHTML = '';
       return;
@@ -119,7 +131,7 @@ export function startDemo(root: HTMLElement) {
     results.innerHTML = hits
       .map(
         (h, i) => `<button type="button" class="hit${i === current ? ' is-current' : ''}" role="option" aria-selected="${i === current}" data-i="${i}">
-          <span class="hit-top">${icon(h.session.agent)}<span class="t">${highlight(h.session.title, ts)}</span><span class="where">${esc(h.session.project)}, ${age(h.session.age)}</span></span>
+          <span class="hit-top">${mark(h.session.agent)}<span class="t">${esc(h.session.title)}</span><span class="where">${esc(h.session.project)} · ${esc(h.session.hitWhen)}</span></span>
           <span class="hit-snip">${h.snippet}</span>
         </button>`,
       )
@@ -141,28 +153,31 @@ export function startDemo(root: HTMLElement) {
     win.classList.remove('is-searching');
   }
 
-  function openSession(id: string, ts: string[] = [], hitIndex = -1) {
+  function message(m: DemoSession['messages'][number], hit: boolean) {
+    if (m.role === 'tool') {
+      const [verb, ...rest] = m.text.split(' ');
+      return `<div class="msg msg-tool">${icon(TOOL_ICON[verb] ?? 'terminal')}<span class="verb">${esc(labels.tools[verb] ?? verb)}</span><span class="arg">${esc(rest.join(' '))}</span>${icon('chevron-right', 'go')}</div>`;
+    }
+    return `<div class="msg msg-${m.role}${hit ? ' is-hit' : ''}">${esc(m.text)}</div>`;
+  }
+
+  function openSession(id: string, hitIndex = -1) {
     const s = sessions.find((x) => x.id === id);
     if (!s) return;
-    const a = agents[s.agent];
-    detail.ctx.innerHTML = `${icon(s.agent)}<span>${esc(a.name)}</span><span class="proj">${esc(s.project)}</span>${s.branch ? `<span>⑂ ${esc(s.branch)}</span>` : ''}`;
-    detail.title.textContent = s.title;
-    detail.meta.innerHTML = `${s.model ? `<span class="model-badge">${esc(s.model)}</span>` : ''}<span>${s.messages.length} ${esc(labels.messages)}</span><span>${age(s.age)}</span>`;
-    detail.msgs.innerHTML = s.messages
-      .map((m, i) => {
-        const hit = i === hitIndex;
-        const body = hit ? highlight(m.text, ts) : esc(m.text);
-        return `<div class="msg msg-${m.role}${hit ? ' is-hit' : ''}">${body}</div>`;
-      })
-      .join('');
-    detail.msgs.style.transform = '';
+    reader.icon.src = agents[s.agent].src;
+    reader.title.textContent = s.title;
+    reader.segment.classList.toggle('is-hidden', s.messages.filter((m) => m.role === 'user').length < 2);
+    reader.msgs.innerHTML =
+      `<div class="msg-start"><span>${esc(labels.start)} · ${esc(s.started)}</span></div>` +
+      s.messages.map((m, i) => message(m, i === hitIndex)).join('');
+    reader.msgs.style.transform = '';
     list.querySelectorAll('.list-row').forEach((row) => row.classList.toggle('is-current', (row as HTMLElement).dataset.id === id));
-    const hitEl = detail.msgs.querySelector<HTMLElement>('.is-hit');
+    const hitEl = reader.msgs.querySelector<HTMLElement>('.is-hit');
     if (hitEl) {
       requestAnimationFrame(() => {
-        const room = detail.body.clientHeight;
+        const room = reader.body.clientHeight;
         const bottom = hitEl.offsetTop + hitEl.offsetHeight;
-        if (bottom > room - 24) detail.msgs.style.transform = `translateY(${-(hitEl.offsetTop - room * 0.25)}px)`;
+        if (bottom > room - 24) reader.msgs.style.transform = `translateY(${-(hitEl.offsetTop - room * 0.25)}px)`;
       });
     }
   }
@@ -171,7 +186,7 @@ export function startDemo(root: HTMLElement) {
     const h = hits[i];
     if (!h) return;
     closePalette();
-    openSession(h.session.id, terms(input.value), h.message);
+    openSession(h.session.id, h.message);
   }
 
   function takeOver() {

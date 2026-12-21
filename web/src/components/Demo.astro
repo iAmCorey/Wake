@@ -1,8 +1,12 @@
 ---
-import Icon from './Icon.astro';
+// The hero's Wake window, drawn in HTML after the app's main window (DESIGN.md "窗口与布局",
+// "外壳", "会话流", "详情头部"): the top band with the search box, the narrow page rail, the
+// session list and the reader. The ⌘K palette is the app's: Sessions / Memory / Skills
+// tabs, of which the demo searches the first.
 import { COPY, type Lang } from '../lib/copy';
 import { AGENT_BY_ID, brandSrc } from '../lib/agents';
 import { SESSIONS, DEMO_QUERIES } from '../lib/demo-data';
+import { icon, TOOL_ICON } from '../lib/demo-icons';
 
 interface Props {
   lang: Lang;
@@ -12,114 +16,173 @@ const { lang } = Astro.props;
 const mark = (id: string) => brandSrc(AGENT_BY_ID[id], true);
 const t = COPY[lang].demo;
 
-const units = lang === 'zh' ? { m: ' 分钟', h: ' 小时', d: ' 天', w: ' 周' } : { m: 'm', h: 'h', d: 'd', w: 'w' };
-const age = (m: number) =>
-  m < 60 ? `${m}${units.m}` : m < 1440 ? `${Math.round(m / 60)}${units.h}` : m < 10080 ? `${Math.round(m / 1440)}${units.d}` : `${Math.round(m / 10080)}${units.w}`;
+// Times are told the way the list tells them, against a made-up "now": today at 5:40 PM.
+// The site is rebuilt every day, so the dates under the older rows stay recent.
+const MIN = 60_000;
+const DAY = 1440 * MIN;
+const today = new Date();
+const dayStart = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+const now = dayStart + (17 * 60 + 40) * MIN;
+const weekStart = dayStart - ((new Date(dayStart).getUTCDay() + 6) % 7) * DAY;
+const fmt = (opts: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(t.locale, { timeZone: 'UTC', ...opts });
+const clock = (ms: number) =>
+  lang === 'zh' ? fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(ms) : fmt({ hour: 'numeric', minute: '2-digit' }).format(ms);
+const parts = (ms: number) => {
+  const d = new Date(ms);
+  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate() };
+};
+const monthDay = (ms: number) => {
+  const p = parts(ms);
+  const thisYear = p.y === parts(now).y;
+  if (lang === 'zh') return `${thisYear ? '' : `${p.y}年`}${p.m}月${p.d}日`;
+  return fmt(thisYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' }).format(ms);
+};
+const monthName = (ms: number) => {
+  const p = parts(ms);
+  const thisYear = p.y === parts(now).y;
+  if (lang === 'zh') return `${thisYear ? '' : `${p.y}年`}${p.m}月`;
+  return fmt(thisYear ? { month: 'long' } : { month: 'long', year: 'numeric' }).format(ms);
+};
 
-const sessions = [...SESSIONS].sort((a, b) => a.age - b.age);
-const count = (key: 'agent' | 'project') =>
-  Object.entries(
-    sessions.reduce<Record<string, number>>((acc, s) => ((acc[s[key]] = (acc[s[key]] ?? 0) + 1), acc), {}),
-  ).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-const agentCounts = count('agent').slice(0, 8);
-const projectCounts = count('project');
+const sessions = [...SESSIONS]
+  .sort((a, b) => a.age - b.age)
+  .map((s) => {
+    const at = now - s.age * MIN;
+    const days = Math.round((dayStart - Date.UTC(parts(at).y, parts(at).m - 1, parts(at).d)) / DAY);
+    const recent = s.age < 1 ? t.justNow : s.age < 60 ? t.minAgo.replace('{}', String(s.age)) : null;
+    const group = days === 0 ? t.today : days === 1 ? t.yesterday : at >= weekStart ? t.thisWeek : monthName(at);
+    // The row under "Yesterday" says only the time; the palette says "Yesterday".
+    const when = recent ?? (days <= 1 ? clock(at) : monthDay(at));
+    const hitWhen = recent ?? (days === 0 ? clock(at) : days === 1 ? t.yesterday : monthDay(at));
+    const started = `${days === 0 ? t.today : days === 1 ? t.yesterday : monthDay(at)} ${clock(at - 4 * MIN)}`;
+    return { ...s, group, when, hitWhen, started };
+  });
+const groups = sessions.reduce<{ name: string; rows: typeof sessions }[]>((acc, s) => {
+  const last = acc[acc.length - 1];
+  if (last?.name === s.group) last.rows.push(s);
+  else acc.push({ name: s.group, rows: [s] });
+  return acc;
+}, []);
 
 const used = Object.fromEntries(
   [...new Set(sessions.map((s) => s.agent))].map((id) => [id, { name: AGENT_BY_ID[id].name, src: mark(id) }]),
 );
 const first = sessions[0];
+const prompts = (s: (typeof sessions)[number]) => s.messages.filter((m) => m.role === 'user').length;
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+// One message as the reader draws it; the script uses the same markup.
+const tool = (text: string) => {
+  const [verb, ...rest] = text.split(' ');
+  return `${icon(TOOL_ICON[verb] ?? 'terminal')}<span class="verb">${esc(t.tools[verb] ?? verb)}</span><span class="arg">${esc(rest.join(' '))}</span>${icon('chevron-right', 'go')}`;
+};
+const firstBody = first.messages
+  .map((m) => (m.role === 'tool' ? `<div class="msg msg-tool">${tool(m.text)}</div>` : `<div class="msg msg-${m.role}">${esc(m.text)}</div>`))
+  .join('');
+
 const payload = JSON.stringify({
   sessions,
   agents: used,
   queries: DEMO_QUERIES,
-  labels: { messages: t.messages, none: t.none, units },
+  labels: { none: t.none, start: t.start, tools: t.tools },
 }).replace(/</g, '\\u003c');
-const shortcut = '⌘K';
+const rail = ['messages-square', 'brain', 'puzzle', 'chart-column'] as const;
+const railBottom = ['brush-cleaning', 'refresh-cw', 'settings'] as const;
 ---
 
 <div class="demo wrap" data-demo>
   <div class="window" role="group" aria-label="Wake">
-    <aside class="win-sidebar">
+    <div class="win-band">
       <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-      <div class="win-title">Wake</div>
+      <span class="band-btn" aria-hidden="true" set:html={icon('panel-left')} />
       <button type="button" class="win-search" data-open>
-        <Icon name="search" />
-        {t.sidebarSearch}
-        <kbd>{shortcut}</kbd>
+        <Fragment set:html={icon('search')} />
+        <span>{t.search}</span>
+        <kbd>⌘K</kbd>
       </button>
-      <div class="side-row is-current">
-        <span>{t.allSessions}</span><span class="count">{sessions.length}</span>
-      </div>
-      <div class="side-group">{t.agents}</div>
-      {
-        agentCounts.map(([id, n]) => (
-          <div class="side-row">
-            <img src={mark(id)} alt="" width="16" height="16" />
-            <span>{AGENT_BY_ID[id].name}</span>
-            <span class="count">{n}</span>
-          </div>
-        ))
-      }
-      <div class="side-group">{t.projects}</div>
-      {
-        projectCounts.map(([p, n]) => (
-          <div class="side-row">
-            <span>{p}</span>
-            <span class="count">{n}</span>
-          </div>
-        ))
-      }
-    </aside>
+    </div>
 
-    <section class="win-list" aria-label={t.allSessions}>
-      <div class="list-head"><strong>{t.allSessions}</strong><span>{t.sort}</span></div>
+    <nav class="win-rail" aria-hidden="true">
+      {rail.map((name, i) => <span class:list={['rail-btn', i === 0 && 'is-current']} set:html={icon(name)} />)}
+      <span class="rail-gap"></span>
+      {railBottom.map((name) => <span class="rail-btn" set:html={icon(name)} />)}
+    </nav>
+
+    <section class="win-list" aria-label={t.sessions}>
+      <div class="filter-bar">
+        <strong>{t.sessions}</strong>
+        <span class="n">{sessions.length}</span>
+        <span class="filter-btns" aria-hidden="true">
+          <Fragment set:html={icon('list-filter')} />
+          <Fragment set:html={icon('star')} />
+          <Fragment set:html={icon('arrow-up-down')} />
+        </span>
+      </div>
       <div class="list-rows" data-list>
         {
-          sessions.map((s) => (
-            <button type="button" class:list={['list-row', s.id === first.id && 'is-current']} data-id={s.id}>
-              <span class="t">{s.title}</span>
-              <span class="row-meta">
-                <img src={mark(s.agent)} alt="" width="14" height="14" />
-                <span class="proj">{s.project}</span>
-                <span class="age">{age(s.age)}</span>
-              </span>
-            </button>
+          groups.map((g, gi) => (
+            <>
+              <div class:list={['list-group', gi === 0 && 'is-first']}>
+                <span>{g.name}</span>
+              </div>
+              {g.rows.map((s) => (
+                <button type="button" class:list={['list-row', s.id === first.id && 'is-current']} data-id={s.id}>
+                  <span class="t">{s.title}</span>
+                  <span class="row-meta">
+                    <img src={mark(s.agent)} alt="" width="14" height="14" />
+                    <span class="proj">{s.project}</span>
+                    <span class="age">{s.when}</span>
+                  </span>
+                </button>
+              ))}
+            </>
           ))
         }
       </div>
     </section>
 
-    <section class="win-detail" aria-live="polite">
-      <div class="detail-head">
-        <div class="detail-ctx" data-ctx>
-          <img src={mark(first.agent)} alt="" width="15" height="15" />
-          <span>{AGENT_BY_ID[first.agent].name}</span>
-          <span class="proj">{first.project}</span>
-          {first.branch && <span>⑂ {first.branch}</span>}
-        </div>
-        <div class="detail-title" data-title>{first.title}</div>
-        <div class="detail-meta" data-meta>
-          {first.model && <span class="model-badge">{first.model}</span>}
-          <span>{first.messages.length} {t.messages}</span>
-          <span>{age(first.age)}</span>
-        </div>
+    <section class="win-reader" aria-live="polite">
+      <div class="reader-head">
+        <img data-head-icon src={mark(first.agent)} alt="" width="16" height="16" />
+        <span class="title" data-title>{first.title}</span>
+        <span class="head-more" aria-hidden="true" set:html={icon('ellipsis')} />
+        <span class="head-right" aria-hidden="true">
+          <span class:list={['segment', prompts(first) < 2 && 'is-hidden']} data-segment>
+            <i class="is-on" set:html={icon('message-square')} /><i set:html={icon('user')} />
+          </span>
+          <span class="head-btn" set:html={icon('star')} />
+          <span class="head-btn" set:html={icon('list')} />
+          <span class="resume" title={t.resumeIn}>
+            <span class="term-icon"><span>&gt;_</span></span>
+            <span class="resume-sep"></span>
+            <Fragment set:html={icon('chevron-down')} />
+          </span>
+        </span>
       </div>
-      <div class="detail-body" data-body>
+      <div class="reader-body" data-body>
         <div class="msgs" data-msgs>
-          {first.messages.map((m) => <div class={`msg msg-${m.role}`}>{m.text}</div>)}
+          <div class="msg-start" data-start><span>{t.start} · {first.started}</span></div>
+          <Fragment set:html={firstBody} />
         </div>
       </div>
     </section>
 
     <div class="palette-layer" data-layer>
       <div class="palette" role="dialog" aria-label={t.placeholder}>
-        <label class="palette-input">
-          <Icon name="search" />
-          <input data-input type="search" placeholder={t.placeholder} aria-label={t.placeholder} autocomplete="off" spellcheck="false" />
-        </label>
+        <div class="palette-head">
+          <label class="palette-input">
+            <Fragment set:html={icon('search')} />
+            <input data-input type="search" placeholder={t.placeholder} aria-label={t.placeholder} autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="palette-tabs" aria-hidden="true">
+            <span class="is-current">{t.sessions}<b data-count></b></span>
+            <span>{t.memory}<b data-count-zero></b></span>
+            <span>{t.skills}<b data-count-zero></b></span>
+          </div>
+        </div>
         <div class="palette-results" data-results role="listbox"></div>
         <div class="palette-foot">
           <span>{t.scope}</span>
+          <span>⇥ {t.nextTab}</span>
           <span>↑↓ {t.navigate}</span>
           <span>↩ {t.open}</span>
           <span>esc {t.close}</span>
