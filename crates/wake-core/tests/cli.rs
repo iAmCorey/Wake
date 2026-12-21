@@ -485,6 +485,37 @@ fn the_skill_stays_in_sync_with_the_cli() {
     assert!(md.contains("read-only"), "SKILL.md 要声明只读");
 }
 
+/// `wrapped` 把这一年画成一张图,存进当前目录:是 PNG、尺寸对,目录里没留半截文件,
+/// 索引一个字节不动(它只读)
+#[test]
+fn wrapped_draws_the_year_into_this_folder() {
+    let out = tempfile::tempdir().unwrap();
+    let before = std::fs::read(&env().db).unwrap();
+    let db = env().db.to_str().expect("tmp path is utf-8");
+    let (text, err, code) = cli_raw_with(&["--db", db, "wrapped"], |cmd| {
+        cmd.current_dir(out.path());
+    });
+    assert_eq!(code, Some(0), "{err}");
+    let year = wake_core::wrapped::default_year(chrono::Local::now().date_naive());
+    assert!(
+        text.starts_with(&format!("Saved your {year} to ")),
+        "{text}"
+    );
+    let png = std::fs::read(out.path().join(format!("wake-{year}.png"))).expect("image written");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!(
+        (dim(16), dim(20)),
+        (
+            wake_core::wrapped::CARD_WIDTH,
+            wake_core::wrapped::CARD_HEIGHT
+        ),
+        "IHDR 里的宽高"
+    );
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&env().db).unwrap(), before);
+}
+
 /// 一旦有人把 open_or_rebuild 摸进来,或者把 `index` 那道口子放宽到已存在的
 /// 库上,这条就红
 #[test]

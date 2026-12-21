@@ -1459,6 +1459,76 @@ fn guarded_write_respects_winner() {
     );
 }
 
+/// 年度总结的原始行:归档的也算(Insights 不算),子代理派出的会话不算提问,Claude Code 的 id
+/// 不分年份全给;只读打开的库(`wake-cli wrapped`)同样读得出——几条查询包在一个读事务里
+#[test]
+fn year_activity_counts_archived_sessions_in_one_snapshot() {
+    use chrono::TimeZone;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("test.db");
+    let store = Store::open(&path).expect("open store");
+    let ms = |m: u32, d: u32| {
+        chrono::Local
+            .with_ymd_and_hms(2026, m, d, 9, 30, 0)
+            .single()
+            .expect("unambiguous local time")
+            .timestamp_millis()
+    };
+    let user = |seq: i64, t: i64| IndexUnit {
+        seq,
+        sidechain_id: None,
+        role: Role::User,
+        timestamp: Some(t),
+        text: format!("msg {seq}"),
+    };
+    let mut kept = meta("claude-code:kept", "kept");
+    kept.created_at = ms(3, 1);
+    kept.tokens_used = Some(40);
+    store
+        .write_session(
+            &kept,
+            kept.updated_at,
+            &[user(0, ms(3, 1)), user(1, ms(3, 2))],
+        )
+        .unwrap();
+    let mut archived = meta("codex:old", "archived");
+    archived.agent = AgentId::Codex;
+    archived.file_path = "/tmp/fixtures/old.jsonl".into();
+    archived.archived = true;
+    archived.created_at = ms(4, 1);
+    store
+        .write_session(&archived, archived.updated_at, &[user(0, ms(4, 1))])
+        .unwrap();
+    let mut spawned = meta("claude-code:sub", "subagent");
+    spawned.file_path = "/tmp/fixtures/sub.jsonl".into();
+    spawned.spawned = true;
+    spawned.created_at = ms(3, 1);
+    store
+        .write_session(&spawned, spawned.updated_at, &[user(0, ms(3, 1))])
+        .unwrap();
+    let mut last_year = meta("claude-code:2025", "last year");
+    last_year.file_path = "/tmp/fixtures/2025.jsonl".into();
+    store
+        .write_session(&last_year, last_year.updated_at, &[])
+        .unwrap();
+
+    let (from, to) = (ms(1, 1) - 34_200_000, ms(12, 31));
+    for store in [&store, &Store::open_read_only(&path).unwrap()] {
+        let y = store.year_activity(from, to).unwrap();
+        assert_eq!(y.prompts.len(), 3, "kept 两条 + 归档的一条;子代理的不算");
+        assert_eq!(
+            y.sessions.len(),
+            3,
+            "窗内开的三个会话,子代理的也在(会话数在分桶时排除)"
+        );
+        assert_eq!(
+            y.claude_ids,
+            ["kept", "sub", "2025"].map(String::from).into(),
+            "Claude Code 的 id 不分年份"
+        );
+    }
+}
+
 /// Insights 统计口径:archived=0、prompts 只数主线 user、daily/hourly 按
 /// 本地时区分桶(SQL 'localtime' 与 chrono Local 必须同界)、streak 允许
 /// 今天尚无活动时从昨天起算。日期全固定,不依赖真实时钟。

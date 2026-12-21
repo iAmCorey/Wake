@@ -19,64 +19,6 @@ macro_rules! icons {
     };
 }
 
-/// Agent 品牌图标(彩色 PNG,640×640 带 alpha)。经 `img()` 渲染,
-/// 不走 Icon——品牌色必须原样保留,不能被 text_color 着色。
-/// 文件名即 `AgentId::as_str()`,见 `AgentId::brand_icon()`。
-macro_rules! brands {
-    ($($name:literal),* $(,)?) => {
-        fn lookup_brand(path: &str) -> Option<&'static [u8]> {
-            match path {
-                $(concat!("brands/", $name, ".png") =>
-                    Some(include_bytes!(concat!("../assets/brands/", $name, ".png"))),)*
-                _ => None,
-            }
-        }
-    };
-}
-
-brands!(
-    "claude-code",
-    "codex",
-    "qoder",
-    "qoder-light",
-    "copilot",
-    "copilot-light",
-    "cursor",
-    "cursor-light",
-    "opencode",
-    "opencode-light",
-    "kiro",
-    "gemini",
-    "pi",
-    "pi-light",
-    "omp",
-    "grok",
-    "grok-light",
-    "kimi",
-    "kimi-light",
-    "antigravity",
-    "deepseek",
-    "hermes",
-    "hermes-light",
-    "openclaw",
-    "codebuddy",
-    "workbuddy",
-    "zcode",
-    "craft-agents",
-    "devin",
-    "devin-light",
-    "kilo",
-    "kilo-light",
-    "grok-bot",
-    "mimo-code",
-    "mimo-code-light",
-    "doubao-work",
-    "qwenwork",
-    "alma",
-    "droid",
-    "droid-light",
-);
-
 fn lookup_product(path: &str) -> Option<&'static [u8]> {
     match path {
         "brands/wake.svg" => Some(include_bytes!("../assets/icon.svg")),
@@ -163,7 +105,8 @@ icons!(
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(lookup(path)
-            .or_else(|| lookup_brand(path))
+            // agent 品牌图在 wake-core(年度总结的图也画它们),见 `wake_core::brands`
+            .or_else(|| wake_core::brands::png(path))
             .or_else(|| lookup_product(path))
             .map(Cow::Borrowed))
     }

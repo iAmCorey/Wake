@@ -219,21 +219,9 @@ pub fn month_year(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-/// 千分位分组(Insights 大数字用):1234567 → "1,234,567"
+/// 千分位分组(Insights 大数字用):1234567 → "1,234,567"。规则在 wake-core(年度总结的图也用)
 pub fn thousands(n: i64) -> String {
-    let digits = n.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
+    wake_core::text::thousands(n)
 }
 
 pub fn fmt_tokens(n: Option<i64>) -> String {

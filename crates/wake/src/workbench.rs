@@ -35,6 +35,7 @@ pub(crate) use side::TOGGLE_SIDE_KEYSTROKE;
 mod skills;
 mod spacing;
 mod tools;
+mod year_review;
 use header::detail_header_frame;
 use shell::RailItem;
 use std::cell::Cell;
@@ -2789,6 +2790,8 @@ pub struct Workbench {
     /// 空白页那份数据是按哪一天取的:跨过午夜要重取(滚动 7 天、streak 都跟着日期走)
     home_day: Option<chrono::NaiveDate>,
     home_task: Option<Task<()>>,
+    /// 年度总结:12 月与 1 月里后台算好的数据与首页卡片的缩略图(`year_review.rs`)
+    year_review: Option<year_review::YearReviewState>,
 
     scan_events: Arc<dyn ScanEvents>,
     watcher: Option<SessionWatcher>,
@@ -3279,6 +3282,7 @@ impl Workbench {
             home_stale: false,
             home_day: None,
             home_task: None,
+            year_review: None,
             scan_events,
             watcher,
             terminal_icons: HashMap::new(),
@@ -5223,6 +5227,8 @@ impl Workbench {
                 // 扫描期间排队的记忆同步也在这里补
                 if !self.scan.scanning {
                     self.reload_page(cx);
+                    // 刷新、远程同步收工、增删数据源都以一轮扫描收尾:年度数据跟着重算
+                    self.year_review_stale();
                     self.drain_pending_memory_sync(cx);
                     // 等着这轮扫描收尾的 wake:// 链接:再找一次(`open_link`)
                     if let Some(scanned) = self.link_after_scan.take() {
@@ -5234,6 +5240,7 @@ impl Workbench {
             }
             BgEvent::Changed => {
                 self.refresh(cx);
+                self.year_review_stale();
                 None
             }
             BgEvent::RescanNeeded => {
@@ -7091,19 +7098,7 @@ impl Workbench {
                 .justify_center()
                 .child(Spinner::new())
                 .into_any_element(),
-            _ => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(empty_state_card(
-                    "icons/chart-column.svg",
-                    zpx(58.),
-                    zpx(24.),
-                    t("No activity yet"),
-                    t("Refresh sessions to see your activity here."),
-                    cx,
-                ))
-                .into_any_element(),
+            _ => self.render_insights_empty(cx),
         };
 
         v_flex()
@@ -7122,6 +7117,37 @@ impl Workbench {
                 theme,
             ))
             .child(body)
+            .into_any_element()
+    }
+
+    /// Insights 的 "No activity yet" 空态。列表里没有活动时,12 月与 1 月年度总结的横幅照样在
+    /// 顶上(同有活动时的位置):年度数据连归档的会话、从输入历史补回的提问一起算,只有这些的人也有
+    fn render_insights_empty(&self, cx: &Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .children(self.year_review_banner(cx).map(|banner| {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px(SPACE_XXL)
+                    .pt(zpx(26.))
+                    .child(v_flex().w_full().max_w(READER_MAX_WIDTH).child(banner))
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(empty_state_card(
+                        "icons/chart-column.svg",
+                        zpx(58.),
+                        zpx(24.),
+                        t("No activity yet"),
+                        t("Refresh sessions to see your activity here."),
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -7177,6 +7203,8 @@ impl Workbench {
                         .pt(zpx(26.))
                         .pb(zpx(40.))
                         .gap(INSIGHTS_SECTION_GAP)
+                        // 12 月与 1 月:年度总结的横幅(首页卡片点掉后也在)
+                        .children(self.year_review_banner(cx))
                         .child(overview)
                         .child(render_week_section(d, cx))
                         .child(
@@ -8421,7 +8449,7 @@ fn trend_layers(series: &[TrendSeries], cx: &App) -> Rc<Vec<TrendLayer>> {
         .map(|s| {
             // agent 用品牌色;库里冒出未知 agent_id(降级防御)退备选色
             let hex = AgentId::from_str(&s.name)
-                .map(crate::theme::agent_series_color)
+                .map(|a| a.series_color())
                 .unwrap_or(crate::theme::SERIES_FALLBACK);
             TrendLayer {
                 name: agent_label(&s.name),
@@ -10198,6 +10226,7 @@ impl Render for Workbench {
         self.viewport_width = window.viewport_size().width;
         self.refresh_session_group_date(cx);
         self.sync_home(cx);
+        self.sync_year_review(cx);
         self.restore_pending_list_selection(window, cx);
         let theme = cx.theme();
         div()

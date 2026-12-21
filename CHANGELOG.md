@@ -10,6 +10,7 @@
 - New: With no session open, Wake shows this week's sessions, tokens and day streak, and the projects you worked on
 - Update: Open In defaults to where the session was started: the desktop app for desktop sessions, your terminal for the rest
 - Update: Insights and Clean up follow the new layout
+- New: In December and January, Wake turns your year with coding agents into an image to share: your tokens, sessions, active days, longest streak, top model and each agent. Pick one of three posters drawn from your days (Ring, Wake and Stream) or a card with a heatmap of the year. Open it from the card on the empty Sessions page or from Insights, then copy or save it. It's made on your computer and nothing is uploaded; `wake-cli wrapped` saves the card from the terminal
 
 ## [0.10.5] — 2026-12-16
 

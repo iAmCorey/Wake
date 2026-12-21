@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 用法: python3 scripts/normalize-brands.py <原图目录> <输出目录>
-# 新加一家 agent 的品牌图:原图放进一个目录,在 T 里写它的占比,跑一遍,把输出拷进 crates/wake/assets/brands/。
+# 新加一家 agent 的品牌图:原图放进一个目录,在 T 里写它的占比,跑一遍,把输出拷进 crates/wake-core/assets/brands/。
 # 规则见 DESIGN.md「品牌 PNG」那条。依赖 Pillow 与 numpy
 # 品牌 PNG 归一:按可见图案的最长边缩到目标占比,640×640 居中透明底;白底的先从四角抠掉连通的白色
 import sys, os, glob
@@ -91,7 +91,7 @@ def bbox(img):
 for f in sorted(glob.glob(os.path.join(SRC, '*.png'))):
     n = os.path.basename(f)[:-4]; k = n.replace('-light', '')
     if k in HAND_MADE:
-        print(f'{n:20s} skipped (hand-made, keep crates/wake/assets/brands/{n}.png)')
+        print(f'{n:20s} skipped (hand-made, keep crates/wake-core/assets/brands/{n}.png)')
         continue
     img = Image.open(f).convert('RGBA')
     removed = 0

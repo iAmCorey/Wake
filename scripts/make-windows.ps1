@@ -30,6 +30,9 @@ Copy-Item (Join-Path $targetDir "release/Wake.exe") (Join-Path $stage "Wake.exe"
 Copy-Item (Join-Path $targetDir "release/wake-mcp.exe") (Join-Path $stage "wake-mcp.exe")
 # 会话查询 CLI,同样并排
 Copy-Item (Join-Path $targetDir "release/wake-cli.exe") (Join-Path $stage "wake-cli.exe")
+# 年度总结的图用的字(WakeCard,由 Mona Sans 切出,编进了二进制)按 SIL OFL 1.1 分发,
+# 许可证要跟着发行包走
+Copy-Item "crates/wake-core/assets/fonts/OFL.txt" (Join-Path $stage "OFL.txt")
 
 New-Item -ItemType Directory -Path dist -Force | Out-Null
 $zip = "dist/wake-$version-windows-$arch.zip"

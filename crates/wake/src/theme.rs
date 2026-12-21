@@ -71,9 +71,6 @@ fn c(hex: u32) -> Hsla {
     .into()
 }
 
-/// Claude 品牌橙:model badge、趋势图 Claude 层、模型色板第二档共用
-const CLAUDE_ORANGE: u32 = 0xD97757;
-
 /// 阅读区底色(浅 #FFFFFF / 深 #28282D)上的悬停灰——筛选面板的行、会话页空白处"本周的项目"
 /// 的行:浅色用窄栏那档灰(`sidebar`),深色比阅读区底亮一档 #313137(深色的窄栏灰 #17171A 比
 /// 阅读区还深、像凹进去一块,用户 2026-12-19)
@@ -93,62 +90,6 @@ pub const STAR_YELLOW: u32 = 0xFFCC00;
 /// 字色对列表底的对比度浅色 6.1:1、深色 6.6:1
 pub fn plugin_badge_color(dark: bool) -> Hsla {
     c(if dark { 0xB794F6 } else { 0x7C3AED })
-}
-
-/// Insights 趋势图的 agent 序列色:有彩色品牌的家取品牌色(从内嵌 PNG 取主色,
-/// 与侧栏图标同调),单色字形的家(Copilot/Cursor/OpenCode/Pi/Grok/Kimi)
-/// 给固定备选色——同一家在任何机器上颜色都不变,相邻常见组合(Claude/Codex/
-/// Cursor/Copilot)互不撞色。两模式共用(用户 2026-09-03:单色阶梯分不清)
-pub fn agent_series_color(agent: wake_core::models::AgentId) -> u32 {
-    use wake_core::models::AgentId::*;
-    match agent {
-        ClaudeCode => CLAUDE_ORANGE,
-        Codex => 0x7A8DFF,
-        Grok => 0x8A7F73,
-        Dsh => 0x4D6BFE,
-        Cursor => 0x2DB6C8,
-        Opencode => 0xC98A2E,
-        Pi => 0x3AAE8C,
-        Omp => 0xB05CE6,
-        Kiro => 0x9148FF,
-        Kimi => 0xE4739E,
-        Gemini => 0x3B8BD9,
-        Copilot => 0x6E9C3F,
-        Antigravity => 0x648AB5,
-        Qoder => 0x2BB454,
-        Hermes => 0xE0B040,
-        Openclaw => 0xE04A4A,
-        Codebuddy => 0x6C4DFF,
-        Workbuddy => 0x0EC8A9,
-        // 品牌是黑白的,趋势图里给一档中性石板灰
-        Zcode => 0x8B95A5,
-        // app 图标像素 "C" 的紫(取自内嵌 PNG),比 Kiro 的电光紫灰、暗
-        CraftAgents => 0x9570BE,
-        // 标志是单色的,给一档天蓝(Devin Desktop 的主色系),蓝色家族里离 Gemini、
-        // Cursor 都最远的一档
-        Devin => 0x3BB3F1,
-        // 品牌柠檬黄 #F7F569 在白底上几乎看不见(对比 1.15),压深一档;离 Hermes 的
-        // 金色 ΔE00 11.9(色板里最近的一对只有 5.4)
-        Kilo => 0xC8C035,
-        // 品牌是黑白的,色板里已有两档灰(Grok Build、ZCode),再加一档分不出来;给离全部现有
-        // 颜色最远的一档深莓红(最近的 Kimi 粉 ΔE00 19.9)
-        GrokBot => 0xAC396D,
-        // 标志是单色字标,MiMo Code 的横幅把 "MIMO" 涂成橙色:取小米标准橙,离 Claude 橙 ΔE00
-        // 11.7(Kilo 那档离 Hermes 11.9),比横幅原色(离 Claude 8.7)分得开
-        MimoCode => 0xFF6900,
-        // 标志的蓝、青、紫三色在色板里都有近邻(CodeBuddy 8.6、WorkBuddy 6.2、Oh My Pi 5.4);
-        // 取标志的青色压深一档,离最近的 Cursor ΔE00 20.0
-        DoubaoWork => 0x367B7D,
-        // app 图标的品牌绿 #00CB5E 离 Qoder 绿只有 ΔE00 6.1,压深一档:最近的 Qoder、Copilot
-        // 都是 14.1
-        QwenWork => 0x0B8A4C,
-        // 品牌是黑白线条画,色板里已有两档灰(Grok Build、ZCode);在中等亮度里给离全部现有颜色最远
-        // 的一档铁锈红(最近的 OpenClaw 红 ΔE00 20.7)
-        Alma => 0xA04000,
-        // 品牌是黑白风车;色板在中等亮度里已经很挤,给离全部现有颜色最远的一档群青(最近的
-        // CodeBuddy 紫 ΔE00 15.5)
-        Droid => 0x2828BD,
-    }
 }
 
 /// gpui-component Theme 里没有对应槽位的几种颜色(2026-12-17 改版)。只在 theme.rs 定值,
@@ -180,6 +121,12 @@ pub struct Accents {
     pub on_ink: Hsla,
     /// 没勾上的勾选框边线
     pub check_border: Hsla,
+    /// 会话页空白处年度总结那张卡片的底(浅色同示意稿 #FAFAFB,深色比阅读区底亮一档);悬停换
+    /// `reader_hover`
+    pub card: Hsla,
+    /// 年度总结弹窗的预览区底(浅色同示意稿 #ECECF0;深色示意稿没画,取比弹窗底暗一档,同浅色
+    /// "比弹窗底暗"的关系)
+    pub stage: Hsla,
     /// 过程行(工具段、思考、隐藏内容)的灰:专给这几行的 token,不复用 muted_foreground、不叠
     /// 透明度。浅 #74747D 对白底 4.63:1,深 #93939D 对 #28282D 阅读底 4.82:1,都刚过 4.5
     pub process: Hsla,
@@ -223,6 +170,8 @@ fn build_accents(dark: bool) -> Accents {
             ink: c(0xEDEDF0),
             on_ink: c(0x1F1F23),
             check_border: c(0x5A5A63),
+            card: c(0x2D2D32),
+            stage: c(0x1E1E22),
             diff_add: c(0x5CC98A),
             diff_del: c(0xF08A84),
             diff_add_bg: c(0x1F3A2B),
@@ -246,6 +195,8 @@ fn build_accents(dark: bool) -> Accents {
             ink: c(0x26262B),
             on_ink: c(0xFFFFFF),
             check_border: c(0xC9C9D0),
+            card: c(0xFAFAFB),
+            stage: c(0xECECF0),
             diff_add: c(0x1A8447),
             diff_del: c(0xC93C37),
             diff_add_bg: c(0xE9F7EF),

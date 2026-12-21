@@ -71,6 +71,9 @@ for bin in "${BINS[@]}"; do
   cp "$BUILD/$bin" "$APP/Contents/MacOS/$bin"
 done
 cp dist/wake.icns "$APP/Contents/Resources/wake.icns"
+# 年度总结的图用的字(WakeCard,由 Mona Sans 切出,编进了二进制)按 SIL OFL 1.1 分发,
+# 许可证要跟着发行包走
+cp crates/wake-core/assets/fonts/OFL.txt "$APP/Contents/Resources/OFL.txt"
 # 版本号从 workspace Cargo.toml 单一来源读取,勿在此硬编码
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$APP/Contents/Info.plist" <<PLIST

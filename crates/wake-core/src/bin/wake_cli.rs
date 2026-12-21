@@ -8,6 +8,7 @@
 //!   wake-cli index                    库不存在时建一次(见 scanner::build_index)
 //!   wake-cli refresh                  库已在、Wake 没开时增量刷一轮(见 scanner::refresh_index)
 //!   wake-cli context                  当前目录所在项目最近的会话,给 SessionStart 钩子
+//!   wake-cli wrapped                  这一年的总结画成一张图,存进当前目录(见 wrapped.rs)
 //!   wake-cli --version | --help
 //!
 //! 输出就是 MCP 工具那份文本、一字不改(tests/cli.rs 逐字节卡),所以 docs 与
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
         Action::Index => write(index(&db_path(&inv.db))),
         Action::Refresh => write(refresh(&db_path(&inv.db))),
         Action::Context => context(&inv.db),
+        Action::Wrapped => wrapped(&inv.db),
         Action::Tool { tool, args } => run(&inv.db, tool, &args),
     }
 }
@@ -119,6 +121,74 @@ fn context(db: &Option<PathBuf>) -> ExitCode {
         None => ExitCode::SUCCESS,
         Some(result) => write(cli::report(result)),
     }
+}
+
+/// 这一年的总结画成一张图,存进当前目录的 `wake-<年>.png`(同名的覆盖——就是上次画的那张);
+/// 1 月画去年。补 Claude Code 的输入历史要知道它的 home,所以建 roster(同 `run`)。
+/// 不收旗标:深底的卡片、英文(wake-core 不做 i18n);界面语言与三张海报在 app 里
+fn wrapped(db: &Option<PathBuf>) -> ExitCode {
+    use wake_core::text::{plural, thousands};
+    use wake_core::wrapped::{self, English, CARD_WIDTH};
+    let (store, adapters) = match mcp::open_index(&db_path(db)) {
+        Ok(x) => x,
+        Err(e) => return write(refuse(e)),
+    };
+    let today = chrono::Local::now().date_naive();
+    let year = wrapped::default_year(today);
+    let drawn = wrapped::year_review(&store, &adapters, year, today).and_then(|review| {
+        let png = wrapped::render_card(&review, &English, CARD_WIDTH)?;
+        let path = std::env::current_dir()?.join(format!("wake-{year}.png"));
+        save_beside(&path, &png)?;
+        Ok((review, path))
+    });
+    match drawn {
+        Ok((review, path)) => {
+            let (sessions, days) = (review.sessions, review.active_days());
+            write(ok(format!(
+                "Saved your {year} to {} ({} session{} across {} day{}).",
+                path.display(),
+                thousands(sessions),
+                plural(sessions),
+                thousands(days),
+                plural(days),
+            )))
+        }
+        Err(e) => write(cli::report(Err(e.into()))),
+    }
+}
+
+/// 先写进旁边一个新建的临时文件再改名成 `path`:画到一半被打断不留半张图。临时文件独占创建
+/// (`create_new`,同 Warp 的启动配置):同名的文件或链接已经在了就换个名字,不会截断它、也不会
+/// 顺着链接写到别处;写或改名失败就删掉它,不留下一张完整的图在临时名下
+fn save_beside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let pid = std::process::id();
+    for n in 0..100u32 {
+        let partial = path.with_extension(format!("png.{pid}-{n}.partial"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&partial, path)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        return written;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free temporary name next to {}", path.display()),
+    ))
 }
 
 /// 建一次索引,然后说一句人话。建不建、凭什么敢建全在 `scanner::build_index`,
@@ -245,5 +315,40 @@ fn write(r: Report) -> ExitCode {
             let _ = writeln!(io::stderr(), "wake-cli: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_never_writes_through_whatever_is_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wake-2026.png");
+        // 第一个临时名上已经有个文件:不截断它,换下一个名字
+        let taken = path.with_extension(format!("png.{}-0.partial", std::process::id()));
+        std::fs::write(&taken, b"someone else's").unwrap();
+        save_beside(&path, b"picture").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
+        // 同名的旧图照常覆盖
+        save_beside(&path, b"newer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_picture_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // 目标是个非空目录,改名必定失败
+        let path = dir.path().join("wake-2026.png");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        assert!(save_beside(&path, b"picture").is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("wake-2026.png")]);
     }
 }

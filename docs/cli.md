@@ -38,6 +38,7 @@ wake-cli setup
 wake-cli context
 wake-cli index
 wake-cli refresh
+wake-cli wrapped
 wake-cli --help | --version
 ```
 
@@ -268,6 +269,28 @@ Two things to know:
   scheduled job too — an index kept by two processes with different roots would flip-flop.
 - Ten minutes is a sensible interval: a refresh with nothing new takes well under a second,
   and every reply already says how fresh the index is.
+
+### `wrapped`
+
+Draws your year with coding agents as an image to share:
+
+```bash
+wake-cli wrapped
+```
+
+It saves `wake-2026.png` in the current folder, replacing one of the same name, and prints
+where. The image shows the tokens you used, your sessions, active days and longest streak,
+your top model, each agent's tokens and a heatmap of the whole year. In January it covers
+the year that just ended.
+
+The numbers come from Wake's index and Claude Code's prompt history
+(`~/.claude/history.jsonl`), which keeps what you typed after Claude Code clears old
+transcripts, so those prompts and sessions still count. Their tokens are gone, so the token
+figure is a floor. The command only reads, and nothing is uploaded.
+
+This image is the card, dark and in English. In December and January the app draws it in its
+own language, along with three posters to choose from: open it from the card on the empty
+Sessions page or from the banner at the top of **Insights**.
 
 ## Teaching an agent to use it
 

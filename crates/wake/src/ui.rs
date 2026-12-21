@@ -427,6 +427,14 @@ fn dialog_width(design: f32, window: &Window) -> Pixels {
     zpx(design).min(window.viewport_size().width - SPACE_XXL * 2.)
 }
 
+/// `open_closable_dialog` 开的弹窗里内容能占多宽:弹窗宽减去两边的 `SPACE_LG`
+pub(crate) fn dialog_content_width(design: f32, window: &Window) -> Pixels {
+    dialog_width(design, window) - SPACE_LG * 2.
+}
+
+/// gpui-component 把弹窗的顶放在视口高度的这么多处(`Dialog::margin_top` 没给时)
+pub(crate) const DIALOG_TOP: f32 = 0.1;
+
 /// 打开可点面板外关闭的普通弹窗(确认类用 `open_alert`);Wake 里不要再裸调
 /// `window.open_dialog` / `open_alert_dialog`。`width` 是设计稿宽度:两个入口都按上面的
 /// 规则定宽、把组件写死的 16px 内边距换成随缩放的同值,build 里不必再写 `.w()`

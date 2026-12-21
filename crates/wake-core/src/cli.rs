@@ -119,6 +119,11 @@ const PLAIN: &[PlainSpec] = &[
         action: Action::Context,
         summary: "where your agents left off in this folder's project — for a session-start hook; prints nothing when there are none",
     },
+    PlainSpec {
+        name: "wrapped",
+        action: Action::Wrapped,
+        summary: "draw your year with coding agents as an image to share, saved as wake-YEAR.png in this folder",
+    },
 ];
 
 const F_PROJECT: FlagSpec = FlagSpec::new(
@@ -274,6 +279,8 @@ pub enum Action {
     /// 当前目录所在项目最近的会话,给 SessionStart 钩子(`tools::session_start_context`);
     /// 没有就一个字都不写
     Context,
+    /// 这一年的总结画成一张图,存进当前目录(`wrapped::year_review` + `render_card`)
+    Wrapped,
     /// 一次工具调用。`args` **恒为 JSON object**——mcp/mod.rs 那道
     /// `arguments` 形状检查在这条路上不可达,别再补一遍
     Tool {
@@ -1262,6 +1269,7 @@ mod tests {
         assert_eq!(p(&["index"]).unwrap().action, Action::Index);
         assert_eq!(p(&["refresh"]).unwrap().action, Action::Refresh);
         assert_eq!(p(&["context"]).unwrap().action, Action::Context);
+        assert_eq!(p(&["wrapped"]).unwrap().action, Action::Wrapped);
         assert!(USAGE.lines().count() < 15, "USAGE 不该长回参考手册");
         assert!(!USAGE.ends_with('\n'));
     }

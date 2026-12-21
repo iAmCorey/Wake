@@ -176,7 +176,7 @@ impl AgentId {
         }
     }
 
-    /// agent 品牌图标——wake crate `Assets` 内嵌的 PNG 路径(lobe-icons 素材,
+    /// agent 品牌图标的 PNG 路径,字节在 `crate::brands`(lobe-icons 素材,
     /// 与 kooky 同源)。后缀必须带上(与 SVG 图标同理,漏后缀 = 静默空白)。
     /// Copilot/Cursor/OpenCode/Pi/Grok/Kimi 是单色字形(白色+alpha):深色模式
     /// 用白色版,浅色模式用 `-light`(深墨 #2B2A26)版——等效 kooky 的染色;
@@ -303,6 +303,71 @@ impl AgentId {
                 }
             }
         }
+    }
+
+    /// Insights 趋势图的 agent 序列色:有彩色品牌的家取品牌色(从内嵌 PNG 取主色,
+    /// 与侧栏图标同调),单色字形的家(Copilot/Cursor/OpenCode/Pi/Grok/Kimi)
+    /// 给固定备选色——同一家在任何机器上颜色都不变,相邻常见组合(Claude/Codex/
+    /// Cursor/Copilot)互不撞色。两模式共用(用户 2026-09-03:单色阶梯分不清)。
+    /// 年度总结的图用它提亮的那一版(`glow_color`),所以放在 wake-core。
+    pub fn series_color(&self) -> u32 {
+        match self {
+            // Claude 品牌橙
+            AgentId::ClaudeCode => 0xD97757,
+            AgentId::Codex => 0x7A8DFF,
+            AgentId::Grok => 0x8A7F73,
+            AgentId::Dsh => 0x4D6BFE,
+            AgentId::Cursor => 0x2DB6C8,
+            AgentId::Opencode => 0xC98A2E,
+            AgentId::Pi => 0x3AAE8C,
+            AgentId::Omp => 0xB05CE6,
+            AgentId::Kiro => 0x9148FF,
+            AgentId::Kimi => 0xE4739E,
+            AgentId::Gemini => 0x3B8BD9,
+            AgentId::Copilot => 0x6E9C3F,
+            AgentId::Antigravity => 0x648AB5,
+            AgentId::Qoder => 0x2BB454,
+            AgentId::Hermes => 0xE0B040,
+            AgentId::Openclaw => 0xE04A4A,
+            AgentId::Codebuddy => 0x6C4DFF,
+            AgentId::Workbuddy => 0x0EC8A9,
+            // 品牌是黑白的,趋势图里给一档中性石板灰
+            AgentId::Zcode => 0x8B95A5,
+            // app 图标像素 "C" 的紫(取自内嵌 PNG),比 Kiro 的电光紫灰、暗
+            AgentId::CraftAgents => 0x9570BE,
+            // 标志是单色的,给一档天蓝(Devin Desktop 的主色系),蓝色家族里离 Gemini、
+            // Cursor 都最远的一档
+            AgentId::Devin => 0x3BB3F1,
+            // 品牌柠檬黄 #F7F569 在白底上几乎看不见(对比 1.15),压深一档;离 Hermes 的
+            // 金色 ΔE00 11.9(色板里最近的一对只有 5.4)
+            AgentId::Kilo => 0xC8C035,
+            // 品牌是黑白的,色板里已有两档灰(Grok Build、ZCode),再加一档分不出来;给离全部现有
+            // 颜色最远的一档深莓红(最近的 Kimi 粉 ΔE00 19.9)
+            AgentId::GrokBot => 0xAC396D,
+            // 标志是单色字标,MiMo Code 的横幅把 "MIMO" 涂成橙色:取小米标准橙,离 Claude 橙 ΔE00
+            // 11.7(Kilo 那档离 Hermes 11.9),比横幅原色(离 Claude 8.7)分得开
+            AgentId::MimoCode => 0xFF6900,
+            // 标志的蓝、青、紫三色在色板里都有近邻(CodeBuddy 8.6、WorkBuddy 6.2、Oh My Pi 5.4);
+            // 取标志的青色压深一档,离最近的 Cursor ΔE00 20.0
+            AgentId::DoubaoWork => 0x367B7D,
+            // app 图标的品牌绿 #00CB5E 离 Qoder 绿只有 ΔE00 6.1,压深一档:最近的 Qoder、Copilot
+            // 都是 14.1
+            AgentId::QwenWork => 0x0B8A4C,
+            // 品牌是黑白线条画,色板里已有两档灰(Grok Build、ZCode);在中等亮度里给离全部现有颜色最远
+            // 的一档铁锈红(最近的 OpenClaw 红 ΔE00 20.7)
+            AgentId::Alma => 0xA04000,
+            // 品牌是黑白风车;色板在中等亮度里已经很挤,给离全部现有颜色最远的一档群青(最近的
+            // CodeBuddy 紫 ΔE00 15.5)
+            AgentId::Droid => 0x2828BD,
+        }
+    }
+
+    /// 年度总结的卡片与海报(都是深底)用的 agent 色:`series_color` 保持色相,在 OKLCH 里把亮度
+    /// 提到至少 0.76、色度按同一比例放大(饱和程度不变),出了 sRGB 色域就收色度;本来就够亮的
+    /// (Hermes、Kilo)不动。这样 Claude Code 落在 #FD8E6A、Cursor 在 #32C6D9,贴着 2026-12-21
+    /// 用户选的示意稿亮色 #FF9163 / #3CC4D6。Insights 的图表仍用 `series_color`
+    pub fn glow_color(&self) -> u32 {
+        brighten(self.series_color())
     }
 }
 
@@ -1154,9 +1219,106 @@ pub fn strip_key_prefix<'a>(key: &'a str, agent: AgentId, host: &str) -> Option<
     }
 }
 
+/// `glow_color` 的亮度下限(OKLab L)
+const GLOW_LIGHTNESS: f64 = 0.76;
+
+/// 把 0xRRGGBB 在 OKLCH 里提亮到至少 `GLOW_LIGHTNESS`:色相不动,色度按亮度同比放大,出了
+/// sRGB 色域就二分着收色度(见 `AgentId::glow_color`)
+fn brighten(rgb: u32) -> u32 {
+    let floor = GLOW_LIGHTNESS;
+    let (l, a, b) = oklab(rgb);
+    if l >= floor {
+        return rgb;
+    }
+    let k = floor / l;
+    let at = |t: f64| linear_from_oklab(floor, a * k * t, b * k * t);
+    let inside = |t: f64| at(t).iter().all(|c| (-1e-6..=1.0 + 1e-6).contains(c));
+    let mut t = 1.0;
+    if !inside(t) {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..32 {
+            let mid = (lo + hi) / 2.0;
+            if inside(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        t = lo;
+    }
+    at(t).iter().fold(0, |rgb, c| {
+        let c = c.clamp(0.0, 1.0);
+        let c = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (rgb << 8) | (c * 255.0).round() as u32
+    })
+}
+
+/// 0xRRGGBB → OKLab
+fn oklab(rgb: u32) -> (f64, f64, f64) {
+    let [r, g, b] = [16, 8, 0].map(|shift| {
+        let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    (
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    )
+}
+
+/// OKLab → 线性 sRGB(可能出 0..1,调用方判色域)
+fn linear_from_oklab(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let lp = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+    let mp = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+    let sp = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+    [
+        4.076_741_662_1 * lp - 3.307_711_591_3 * mp + 0.230_969_929_2 * sp,
+        -1.268_438_004_6 * lp + 2.609_757_401_1 * mp - 0.341_319_396_5 * sp,
+        -0.004_196_086_3 * lp - 0.703_418_614_7 * mp + 1.707_614_701_0 * sp,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glow_colors_light_up_on_dark() {
+        let near = |got: u32, want: u32| {
+            let (a, b) = (oklab(got), oklab(want));
+            let d = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt();
+            assert!(d < 0.02, "#{got:06X} vs #{want:06X}: {d:.3}");
+        };
+        // 2026-12-21 用户选的示意稿亮色
+        near(AgentId::ClaudeCode.glow_color(), 0xFF9163);
+        near(AgentId::Cursor.glow_color(), 0x3CC4D6);
+        // 本来就够亮的不动
+        assert_eq!(AgentId::Hermes.glow_color(), AgentId::Hermes.series_color());
+        for agent in AgentId::ALL {
+            let (l, a, b) = oklab(agent.glow_color());
+            let (_, a0, b0) = oklab(agent.series_color());
+            assert!(l > 0.755, "{agent:?} 不够亮:{l:.3}");
+            // 色相不动(灰的那几家色相没有意义)
+            if a0.hypot(b0) > 0.04 {
+                let turn = (b.atan2(a) - b0.atan2(a0)).abs().to_degrees();
+                assert!(
+                    turn.min(360.0 - turn) < 2.0,
+                    "{agent:?} 色相偏了 {turn:.1}°"
+                );
+            }
+        }
+    }
 
     #[test]
     fn session_key_roundtrip() {

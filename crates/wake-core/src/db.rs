@@ -806,6 +806,34 @@ pub fn missing_index(path: &Path) -> String {
     )
 }
 
+/// `Store::year_activity` 的结果:年度总结要的原始行,分桶与补数在 `wrapped`
+#[derive(Debug, Clone, Default)]
+pub struct YearActivity {
+    pub prompts: Vec<YearPrompt>,
+    pub sessions: Vec<YearSession>,
+    /// 索引里所有 Claude Code 会话的原生 id(任何 host、归档与否)
+    pub claude_ids: std::collections::HashSet<String>,
+}
+
+/// 一次主线用户提问
+#[derive(Debug, Clone)]
+pub struct YearPrompt {
+    pub agent: String,
+    pub ts: i64,
+}
+
+/// 窗内新开的一个会话
+#[derive(Debug, Clone)]
+pub struct YearSession {
+    /// agent 派出去的子会话
+    pub spawned: bool,
+    /// 会话终身累计的 token(没有时间维度,按开会话的那一年算)
+    pub tokens: i64,
+    /// 会话最后用的模型
+    pub model: Option<String>,
+    pub agent: String,
+}
+
 /// 读写分连接(WAL 单写多读);Connection 非 Sync,各自套 Mutex
 pub struct Store {
     write: Mutex<Connection>,
@@ -2742,6 +2770,70 @@ impl Store {
         Ok(counts)
     }
 
+    /// 统计用的临时连接,不与 UI 的 read 连接抢锁:WAL 多读并发,几十毫秒的统计扫描不该让
+    /// 导航点击的列表查询排队(2026-08-27 Codex review)。连接是这次调用私有的,只读连接也能
+    /// 建 temp 表
+    fn stats_conn(&self) -> Result<Connection> {
+        Ok(if self.read_only {
+            open_conn_ro(&self.path)?
+        } else {
+            open_conn(&self.path)?
+        })
+    }
+
+    /// 年度总结(`wrapped::year_review`)要的原始行,时间窗 `[from_ms, to_ms)`:
+    /// 主线用户提问(`OWN_PROMPT`,同 Insights)、窗内新开的会话、索引里全部 Claude Code 会话的
+    /// 原生 id(补输入历史时去重)。**归档的也算**——年度图数的是这一年真用过的,Insights 不算
+    /// 归档是因为它跟着列表走。多台 host 上同一会话的镜像只算一份(`create_canonical_sessions`)。
+    /// 扫整张 messages 表,调用方走后台。几条查询在同一个读事务里,看到的是同一版索引:CLI 可能
+    /// 正赶上 app 在写库,一个 Claude Code 会话若在查提问之后、查 id 之前被删,已经数过的提问会被
+    /// 输入历史再补一遍
+    pub fn year_activity(&self, from_ms: i64, to_ms: i64) -> Result<YearActivity> {
+        let conn = self.stats_conn()?;
+        let snapshot = conn.unchecked_transaction()?;
+        // 归档了的也算:那一年确实用过
+        create_canonical_sessions(&conn, true)?;
+        let prompts = conn
+            .prepare(&format!(
+                "SELECT s.agent_id, m.ts
+                 FROM messages m JOIN sessions s ON s.key = m.session_key
+                 WHERE {OWN_PROMPT} AND s.key IN canonical_sessions
+                   AND m.ts >= ?1 AND m.ts < ?2"
+            ))?
+            .query_map([from_ms, to_ms], |r| {
+                Ok(YearPrompt {
+                    agent: r.get(0)?,
+                    ts: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let sessions = conn
+            .prepare(
+                "SELECT spawned, COALESCE(tokens_used, 0), model, agent_id FROM sessions
+                 WHERE key IN canonical_sessions AND created_at >= ?1 AND created_at < ?2",
+            )?
+            .query_map([from_ms, to_ms], |r| {
+                Ok(YearSession {
+                    spawned: r.get::<_, i64>(0)? != 0,
+                    tokens: r.get(1)?,
+                    model: r.get(2)?,
+                    agent: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let claude_ids = conn
+            .prepare("SELECT native_id FROM sessions WHERE agent_id = ?1")?
+            .query_map([AgentId::ClaudeCode.as_str()], |r| r.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        // 只读过(写的只有这个连接私有的临时表),回滚与提交一样;显式收尾,别等 drop
+        snapshot.rollback()?;
+        Ok(YearActivity {
+            prompts,
+            sessions,
+            claude_ids,
+        })
+    }
+
     /// Insights 页统计快照。`today` 由调用方传入(streak 相对它计算,
     /// 也让测试不依赖真实时钟);SQL 侧 `'localtime'` 与 chrono `Local`
     /// 同取系统时区,日界一致。messages 全表恰扫两遍(日×时分桶 + 榜单
@@ -2757,43 +2849,15 @@ impl Store {
                 .ok()
                 .filter(|d| *d <= today)
         };
-        // 会话数与提问数只算用户自己开的会话:agent 派出去的子会话(子代理、工作流里的一步)
-        // 不算一场会话,它开头那句"用户消息"是派活的 agent 写的,也不算提问(会话内部的
-        // sidechain 本来就不算);token 照常全算,那是模型实际花掉的(2026-10-12)
-        const OWN_SESSION: &str = "s.spawned = 0";
         // "一条 prompt" 的行集(主线用户消息)——整页口径共用这一个片段,
         // 内联多份的话谓词一漂移,总数就会与分桶/榜单悄悄不一致
         let prompt_rows = format!(
             "FROM messages m JOIN sessions s ON s.key = m.session_key
-             WHERE s.archived = 0 AND m.role = 'user' AND m.sidechain_id IS NULL
-               AND {OWN_SESSION} AND s.key IN canonical_sessions"
+             WHERE s.archived = 0 AND {OWN_PROMPT} AND s.key IN canonical_sessions"
         );
 
-        // 临时连接,不与 UI 的 read 连接抢锁:WAL 多读并发,几十毫秒的
-        // 统计扫描不该让导航点击的列表查询排队(2026-08-27 Codex review)
-        let conn = if self.read_only {
-            open_conn_ro(&self.path)?
-        } else {
-            open_conn(&self.path)?
-        };
-        // 同一会话在多台 host 上各有一份镜像时(两个远程 host 指向同一台机器,
-        // 或本地与远程都有)只算一次:按 (agent, native_id, created_at) 认同一会话
-        // ——native_id 单独不够(Hermes 的 id 是小整数,两台机器的 1 号会话不是
-        // 同一个),created_at 出自文件内容,同 id 同起点即同一会话;没有 created_at
-        // 的不合并。取更新时间最新的那份(最完整),平局按 host 名(本地 '' 最小)。
-        // scanner 层有意保留全部副本(不变量 8⑦:各机续跑会分叉),只是统计口径
-        // 不能把一份对话数两遍(2026-09-14,0.4.0 遗留)。算一次放临时表——这条
-        // 连接是本次调用私有的,只读连接也能建 temp 表;内联成子查询的话下面
-        // 七条语句会各排一遍序
-        conn.execute_batch(
-            "CREATE TEMP TABLE canonical_sessions AS
-             SELECT key FROM (
-                 SELECT key, ROW_NUMBER() OVER (
-                     PARTITION BY agent_id, native_id, created_at,
-                                  CASE WHEN created_at > 0 THEN '' ELSE key END
-                     ORDER BY updated_at DESC, host) AS rn
-                 FROM sessions WHERE archived = 0) WHERE rn = 1",
-        )?;
+        let conn = self.stats_conn()?;
+        create_canonical_sessions(&conn, false)?;
         let mut data = InsightsData {
             as_of: today,
             // Agents asking Wake:窗同 Last 7 days,按调用时刻归窗;与其余语句同一
@@ -4140,10 +4204,48 @@ fn project_activity(
     Ok(out)
 }
 
+/// 会话数与提问数只算用户自己开的会话:agent 派出去的子会话(子代理、工作流里的一步)
+/// 不算一场会话,它开头那句"用户消息"是派活的 agent 写的,也不算提问(会话内部的
+/// sidechain 本来就不算);token 照常全算,那是模型实际花掉的(2026-10-12)。Insights 与
+/// 年度总结共用
+const OWN_SESSION: &str = "s.spawned = 0";
+/// 一条提问:自己开的会话里的主线用户消息(Insights 与年度总结共用,内联多份的话谓词一漂移,
+/// 两处的数就悄悄对不上)
+const OWN_PROMPT: &str = "m.role = 'user' AND m.sidechain_id IS NULL AND s.spawned = 0";
+
+/// 在统计用的私有连接上建临时表 `canonical_sessions`:同一会话在多台 host 上各有一份镜像时
+/// (两个远程 host 指向同一台机器,或本地与远程都有)只留一份——按 (agent, native_id,
+/// created_at) 认同一会话(native_id 单独不够:Hermes 的 id 是小整数,两台机器的 1 号会话
+/// 不是同一个;created_at 出自文件内容,同 id 同起点即同一会话;没有 created_at 的不合并),
+/// 取更新时间最新的那份(最完整),平局按 host 名(本地 '' 最小)。scanner 层有意保留全部
+/// 副本(不变量 8⑦:各机续跑会分叉),只是统计口径不能把一份对话数两遍(2026-09-14,0.4.0
+/// 遗留)。算一次放临时表:内联成子查询的话每条语句会各排一遍序。`with_archived` 为假时
+/// 归档了的不算(Insights);年度总结算上
+fn create_canonical_sessions(conn: &Connection, with_archived: bool) -> Result<()> {
+    let filter = if with_archived {
+        ""
+    } else {
+        " WHERE archived = 0"
+    };
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE canonical_sessions AS
+         SELECT key FROM (
+             SELECT key, ROW_NUMBER() OVER (
+                 PARTITION BY agent_id, native_id, created_at,
+                              CASE WHEN created_at > 0 THEN '' ELSE key END
+                 ORDER BY updated_at DESC, host) AS rn
+             FROM sessions{filter}) WHERE rn = 1"
+    ))?;
+    Ok(())
+}
+
 /// (current, longest) 连续活跃天数。`daily` 须按日期升序(insights 的
 /// SQL 保证)。current 从 today 往回数;今天尚无活动时允许从昨天起算
 /// (GitHub 惯例:一天没结束不清零),更早断档即为 0。
-fn compute_streaks(daily: &[(chrono::NaiveDate, i64)], today: chrono::NaiveDate) -> (i64, i64) {
+pub(crate) fn compute_streaks(
+    daily: &[(chrono::NaiveDate, i64)],
+    today: chrono::NaiveDate,
+) -> (i64, i64) {
     let mut longest = 0i64;
     let mut run = 0i64;
     let mut prev: Option<chrono::NaiveDate> = None;

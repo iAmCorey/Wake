@@ -7773,6 +7773,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "notify",
+ "resvg 0.46.0",
  "rusqlite",
  "serde",
  "serde_json",
