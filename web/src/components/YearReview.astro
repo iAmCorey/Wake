@@ -1,64 +1,29 @@
 ---
-// The year in review (DESIGN.md "年度总结"): pictures the app itself drew from demo data
-// (scripts/demo-home.py plus a year of made-up sessions), in the visitor's language.
-// Two arrangements, for the owner to pick:
-//   'b1': the Ring poster beside the card
-//   'b2': the same, plus a glimpse of the Wake and Stream posters, cropped to the picture
-//         alone so the numbers aren't repeated
+// The year in review (DESIGN.md "年度总结"): Wake can draw your year as a picture to share.
+// The Ring poster here is the app's own rendering of made-up data, in the visitor's language.
 import { COPY, type Lang } from '../lib/copy';
-
-const LAYOUT = 'b1' as 'b1' | 'b2';
 
 interface Props {
   lang: Lang;
 }
 const { lang } = Astro.props;
 const t = COPY[lang].year;
-const zh = lang === 'zh' ? '-zh' : '';
-const [ring, wake, stream, card] = t.styles;
 ---
 
 <section class="section" id="year">
-  <div class="wrap">
-    <div class:list={['section-head', 'yr-head', `yr--${LAYOUT}`]}>
+  <div class="wrap split">
+    <div class="section-head">
       <h2>{t.title}</h2>
-      <p>{LAYOUT === 'b2' ? t.ledeStyles : t.lede}</p>
+      <p>{t.lede}</p>
     </div>
-
-    <div class:list={['yr', `yr--${LAYOUT}`]}>
-      <figure class="yr-ring">
-        <img src={`/year/ring${zh}.webp`} width="800" height="1000" alt={`${t.alt} (${ring})`} loading="lazy" decoding="async" />
-      </figure>
-      <div class="yr-side">
-        <figure class="yr-card">
-          <img src={`/year/card${zh}.webp`} width="1400" height="788" alt={`${t.alt} (${card})`} loading="lazy" decoding="async" />
-        </figure>
-        {
-          LAYOUT === 'b2' && (
-            <div class="yr-glimpse">
-              <span>{t.moreStyles}</span>
-              <figure>
-                <img src="/year/wake-strip.webp" width="800" height="320" alt={`${t.alt} (${wake})`} loading="lazy" decoding="async" />
-                <figcaption>{wake}</figcaption>
-              </figure>
-              <figure>
-                <img src="/year/stream-strip.webp" width="800" height="320" alt={`${t.alt} (${stream})`} loading="lazy" decoding="async" />
-                <figcaption>{stream}</figcaption>
-              </figure>
-            </div>
-          )
-        }
-        <ul class="yr-points">
-          {
-            t.points.map((p) => (
-              <li>
-                <h3>{p.name}</h3>
-                <p>{p.body}</p>
-              </li>
-            ))
-          }
-        </ul>
-      </div>
-    </div>
+    <img
+      class="yr-poster"
+      src={lang === 'zh' ? '/year/ring-zh.webp' : '/year/ring.webp'}
+      width="800"
+      height="1000"
+      alt={t.alt}
+      loading="lazy"
+      decoding="async"
+    />
   </div>
 </section>

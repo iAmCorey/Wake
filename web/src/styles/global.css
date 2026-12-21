@@ -1610,136 +1610,27 @@ pre {
   color: var(--muted);
 }
 
-/* ---------- Year in review: pictures the app draws, from demo data ---------- */
+/* ---------- Year in review: a split section, the poster centred on its side ---------- */
 
-/* The title over the poster, the lede over the card: one row, the same columns as below */
-.yr-head {
-  display: grid;
-  grid-template-columns: minmax(0, 38fr) minmax(0, 62fr);
-  gap: 24px;
-  max-width: none;
-  align-items: end;
+/* One sentence: wrap it evenly so no word is left alone on the second line */
+#year .section-head p {
+  text-wrap: balance;
 }
 
-.yr-head p {
-  margin: 0;
-  max-width: 36em;
-}
-
-.yr-head.yr--b2 {
-  grid-template-columns: minmax(0, 41fr) minmax(0, 59fr);
-}
-
-/* The Ring poster on the left, the card on the right with the three points under it */
-.yr {
-  display: grid;
-  grid-template-columns: minmax(0, 38fr) minmax(0, 62fr);
-  gap: 24px;
-  margin-top: 40px;
-  align-items: start;
-}
-
-.yr--b2 {
-  grid-template-columns: minmax(0, 41fr) minmax(0, 59fr);
-}
-
-.yr figure {
-  margin: 0;
-}
-
-.yr img {
+.yr-poster {
   display: block;
-  width: 100%;
+  justify-self: center;
+  width: clamp(300px, 31vw, 400px);
+  max-width: 100%;
   height: auto;
   border-radius: 10px;
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 24px 60px -24px rgb(0 0 0 / 0.8);
 }
 
-.yr figcaption {
-  margin-top: 8px;
-  font-size: 13px;
-  color: var(--dim);
-}
-
-.yr-side {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  min-width: 0;
-}
-
-/* B2: the other two poster styles, just the picture, small, with their names beside them */
-.yr-glimpse {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 20px;
-  font-size: 13px;
-  color: var(--dim);
-}
-
-.yr-glimpse figure {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.yr .yr-glimpse img {
-  width: 120px;
-  border-radius: 6px;
-}
-
-.yr .yr-glimpse figcaption {
-  margin: 0;
-  color: var(--muted);
-}
-
-.yr-points {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 24px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.yr-points li {
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-}
-
-.yr-points h3 {
-  margin: 0 0 6px;
-  font: 600 16px/1.3 var(--display);
-  letter-spacing: -0.01em;
-}
-
-.yr-points p {
-  margin: 0;
-  color: var(--muted);
-  font-size: 14.5px;
-  line-height: 1.5;
-}
-
 @media (max-width: 900px) {
-  .yr,
-  .yr--b2,
-  .yr-head,
-  .yr-head.yr--b2 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .yr-head p {
-    margin-top: 4px;
-  }
-  .yr-ring {
-    max-width: 440px;
-  }
-}
-
-@media (max-width: 600px) {
-  .yr-points {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
+  .yr-poster {
+    justify-self: start;
+    width: 400px;
   }
 }
 
