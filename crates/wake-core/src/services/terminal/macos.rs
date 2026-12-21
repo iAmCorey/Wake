@@ -37,6 +37,9 @@ pub enum TerminalApp {
     ITerm,
     Warp,
     Ghostty,
+    /// Rex(bundle id com.superlogical.rex):终端复用器,它的命令行 `rex run` 在 app 正显示的
+    /// session 里开一个新窗口跑命令(见 launch_rex)
+    Rex,
     /// 用户自己的 agent 宿主 app:roster 内走 kooky://resume 深链,
     /// 名单外经 kooky-cli 哑管道传命令文本(见 launch_kooky)。
     Kooky,
@@ -66,6 +69,7 @@ impl TerminalApp {
             TerminalApp::ITerm => "iTerm",
             TerminalApp::Warp => "Warp",
             TerminalApp::Ghostty => "Ghostty",
+            TerminalApp::Rex => "Rex",
             TerminalApp::Kooky => "Kooky",
             TerminalApp::ClaudeDesktop => "Claude Desktop",
             TerminalApp::CodexDesktop => "Codex Desktop",
@@ -80,6 +84,7 @@ impl TerminalApp {
             TerminalApp::ITerm => "iterm",
             TerminalApp::Warp => "warp",
             TerminalApp::Ghostty => "ghostty",
+            TerminalApp::Rex => "rex",
             TerminalApp::Kooky => "kooky",
             TerminalApp::ClaudeDesktop => "claude-desktop",
             TerminalApp::CodexDesktop => "codex-desktop",
@@ -106,6 +111,7 @@ impl TerminalApp {
             TerminalApp::ITerm => &["/Applications/iTerm.app"],
             TerminalApp::Warp => &["/Applications/Warp.app"],
             TerminalApp::Ghostty => &["/Applications/Ghostty.app"],
+            TerminalApp::Rex => &["/Applications/Rex.app"],
             TerminalApp::Kooky => &["/Applications/Kooky.app"],
             TerminalApp::ClaudeDesktop => &["/Applications/Claude.app"],
             // Codex desktop 的 app 名不固定:有的机器上与旧版 ChatGPT 同名(旧版改叫
@@ -136,6 +142,8 @@ impl TerminalApp {
             TerminalApp::ClaudeDesktop => b"com.anthropic.claudefordesktop",
             TerminalApp::CodexDesktop => b"com.openai.codex",
             TerminalApp::AlmaDesktop => b"com.yetone.alma",
+            // 名字太常见,同名的别家 app 不认
+            TerminalApp::Rex => REX_BUNDLE_ID.as_bytes(),
             _ => return true,
         };
         std::fs::read(app.join("Contents/Info.plist"))
@@ -197,6 +205,7 @@ pub(super) fn launch_shell(term: TerminalApp, command: &str) -> anyhow::Result<(
         TerminalApp::ITerm => launch_iterm(command),
         TerminalApp::Warp => launch_warp(command),
         TerminalApp::Ghostty => launch_ghostty(command),
+        TerminalApp::Rex => launch_rex(command),
         TerminalApp::Kooky
         | TerminalApp::ClaudeDesktop
         | TerminalApp::CodexDesktop
@@ -338,6 +347,7 @@ pub fn installed_terminals() -> &'static [TerminalApp] {
             TerminalApp::ITerm,
             TerminalApp::Warp,
             TerminalApp::Ghostty,
+            TerminalApp::Rex,
         ]
         .into_iter()
         .filter(|t| t.is_installed())
@@ -394,6 +404,53 @@ fn launch_ghostty(command: &str) -> anyhow::Result<()> {
         .status()?;
     if !status.success() {
         anyhow::bail!("open -na Ghostty failed");
+    }
+    Ok(())
+}
+
+/// Rex 的 bundle id:认 app、把 app 叫到前台都按它(名字太常见)
+const REX_BUNDLE_ID: &str = "com.superlogical.rex";
+
+/// Rex 的命令行 `rex`:Rex 启动时装进 Application Support 的那份(在 Rex 里开的 shell 的 PATH
+/// 指着它,与在跑的 server 同版本),没有就用 app 包里自带的那份。存在性每次现查(同 kooky_cli_path)
+fn rex_cli_path() -> Option<PathBuf> {
+    let installed = dirs::home_dir()?
+        .join("Library/Application Support/com.superlogical.rex/RexServer/Versions/Current")
+        .join("Rex Server.app/Contents/MacOS/rex");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let bundled = TerminalApp::Rex
+        .resolved_app_path()?
+        .join("Contents/Helpers/Rex Server.rex/Contents/MacOS/rex");
+    bundled.is_file().then_some(bundled)
+}
+
+/// Rex:命令行 `rex run` 在 app 正显示的 session 里开一个新窗口跑这条命令,跑完就返回(实测
+/// rex 1.0.1:不在 Rex 的终端里调也认得出 app 正显示哪个 session)。命令行整条作为一个参数交给
+/// `/bin/sh -c`(它自己带着 `cd <项目> &&`),不经 AppleScript 转义,也不用给 Wake 开"自动化"权限。
+/// `--interactive` 让 Rex 像在它里面开的 shell 一样读 ~/.zshrc 一类(nvm 装的 node 在那里进
+/// PATH),`--keep-open` 让 agent 退出后输出还留在屏幕上。先按 bundle id 把 app 叫到前台,没开着
+/// 就启动它
+fn launch_rex(command: &str) -> anyhow::Result<()> {
+    let Some(rex) = rex_cli_path() else {
+        anyhow::bail!("Rex's command-line tool `rex` wasn't found. Open Rex once to install it");
+    };
+    let _ = Command::new("open").args(["-b", REX_BUNDLE_ID]).status();
+    let out = Command::new(rex)
+        .args([
+            "run",
+            "--interactive",
+            "--keep-open",
+            "--",
+            "/bin/sh",
+            "-c",
+            command,
+        ])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("rex run failed: {}", err.trim());
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 - **One place for every session** — one list, filtered by project or agent, sub-agents under their parent, updated live as your agents write
 - **Full-text search** (⌘K / Ctrl+K) — every title and transcript, CJK and code (`useEffect(`) included; jumps straight to the match. Memory files and skills have their own tabs; press Tab to switch
 - **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting; session details in a side panel
-- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Kooky…) or in Claude / Codex Desktop, in the right project folder
+- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Rex, Kooky…) or in Claude / Codex Desktop, in the right project folder
 - **Manage** — star, pin, export to Markdown, hand a session to another agent, delete to the Trash
 - **Clean up** — find the sessions eating your disk and clear them out in one go
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
