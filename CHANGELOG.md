@@ -1,16 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.0] — 2026-12-21
 
-- Update: New app icon: a stack of conversations from different agents
-- Update: Redesigned main window: a narrow icon rail on the left, search at the top, and a one-line session header with a details panel on the right
+- New: In December and January, Wake turns your year with AI into an image to share: your tokens, sessions, active days, longest streak, top model and each agent's share. Pick one of three posters drawn from your days (Ring, Wake and Stream) or a card with a heatmap of the year, then copy or save it. Open it from the card on the empty Sessions page or from Insights. It's made on your computer and nothing is uploaded; `wake-cli wrapped` saves the card from the terminal
 - New: One filter button on Sessions, Memory and Skills picks a project or an agent, and shows what's selected as a removable tag
 - New: "My prompts" in a session shows only what you typed
 - New: Tool calls show what each one did: the files it changed, the command it ran, and whether it failed
 - New: With no session open, Wake shows this week's sessions, tokens and day streak, and the projects you worked on
+- Update: New app icon: a stack of conversations from different agents
+- Update: Redesigned main window: a narrow icon rail on the left, search at the top, and a one-line session header with a details panel on the right
 - Update: Open In defaults to where the session was started: the desktop app for desktop sessions, your terminal for the rest
 - Update: Insights and Clean up follow the new layout
-- New: In December and January, Wake turns your year with coding agents into an image to share: your tokens, sessions, active days, longest streak, top model and each agent. Pick one of three posters drawn from your days (Ring, Wake and Stream) or a card with a heatmap of the year. Open it from the card on the empty Sessions page or from Insights, then copy or save it. It's made on your computer and nothing is uploaded; `wake-cli wrapped` saves the card from the terminal
 
 ## [0.10.5] — 2026-12-16
 
