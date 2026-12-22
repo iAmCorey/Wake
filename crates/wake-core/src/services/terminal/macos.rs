@@ -671,6 +671,9 @@ fn sleep_ms(ms: u64) {
 /// - 打开第一个窗口时 Rex 可能又多建一个空会话组并显示它:关掉它,再把我们的切回来
 ///
 /// 命令前加一个空格:zsh 开着 hist_ignore_space(oh-my-zsh 默认开)时它不进历史
+///
+/// 同一时刻只跑一次:新标签页是比对前后两份列表认出来的,双击 Open In 时两次交错着跑会认到
+/// 同一个,两条命令都输进去(第二条会被当成一句话发给刚打开的 agent)
 fn launch_rex(command: &str) -> anyhow::Result<()> {
     // 按行输入:多出的行会在 shell 里各自执行
     if command.contains(['\n', '\r']) {
@@ -679,6 +682,10 @@ fn launch_rex(command: &str) -> anyhow::Result<()> {
     let Some(cli) = rex_cli_path() else {
         anyhow::bail!("Rex's command-line tool `rex` wasn't found. Open Rex once to install it");
     };
+    static LAUNCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _launching = LAUNCHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rex = RexCli(cli);
     let home = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/"))
