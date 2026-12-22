@@ -104,6 +104,16 @@ pub fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// 文件的 (mtime, size);不在(或不是普通文件)是 None,在却读不出元数据报错——`stat_stamp` 把两者都当
+/// 没有,这里要分开
+pub fn file_stamp(path: &std::path::Path) -> std::io::Result<Option<(i64, i64)>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file().then(|| (mtime_ms(&meta), meta.len() as i64))),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `BufRead::lines` 加上上面那条读错误规则:坏 UTF-8 的行字节已经读过,交成 `Ok(None)` 接着读
 fn jsonl_lines<R: std::io::BufRead>(reader: R) -> JsonlLines<R> {
     JsonlLines {

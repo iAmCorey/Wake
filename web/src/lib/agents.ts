@@ -19,7 +19,7 @@ export const AGENTS: Agent[] = [
   { id: 'copilot', name: 'Copilot CLI', icon: 'copilot', light: true, color: '#6E9C3F', where: '~/.copilot/session-store.db' },
   { id: 'cursor', name: 'Cursor', icon: 'cursor', light: true, color: '#2DB6C8', where: '~/.cursor/projects + state.vscdb' },
   { id: 'opencode', name: 'OpenCode', icon: 'opencode', light: true, color: '#C98A2E', where: '~/.local/share/opencode' },
-  { id: 'kiro', name: 'Kiro', icon: 'kiro', color: '#9148FF', where: '~/.kiro/sessions/cli' },
+  { id: 'kiro', name: 'Kiro', icon: 'kiro', color: '#9148FF', where: '~/.kiro/sessions' },
   { id: 'gemini', name: 'Gemini CLI', icon: 'gemini', color: '#3B8BD9', where: '~/.gemini/tmp' },
   { id: 'pi', name: 'Pi', icon: 'pi', light: true, color: '#3AAE8C', where: '~/.pi/agent/sessions' },
   { id: 'omp', name: 'Oh My Pi', icon: 'omp', color: '#B05CE6', where: '~/.omp/agent/sessions' },

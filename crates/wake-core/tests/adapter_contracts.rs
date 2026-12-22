@@ -2617,6 +2617,61 @@ fn kiro_v3_parse_contract() {
     assert_eq!(adapter.session_paths(&c.meta), vec![sub.file_path.clone()]);
 }
 
+/// 读不出不等于没有:工作区目录、会话目录或子代理目录列不出时整家报错(scanner 冻结这一轮),而不是
+/// 少列几条、被当成磁盘上已删;边车读不出时解析报错、下一轮再来,不存一条没有标题和项目的。根不在
+/// 仍是没有
+#[cfg(unix)]
+#[test]
+fn kiro_v3_unreadable_directories_freeze_instead_of_vanishing() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".kiro");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let adapter = KiroV3Adapter::new().with_custom_root(root.clone());
+    let listed = || adapter.list_session_files();
+    let ids = || -> Vec<String> { listed().unwrap().into_iter().map(|r| r.native_id).collect() };
+    let all = [KIRO_V3_SESSION, KIRO_V3_SUB];
+    assert_eq!(ids(), all);
+    let main = listed().unwrap().remove(0);
+
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let sessions = root.join("sessions");
+    let workspace = sessions.join("0123456789abcdef");
+    let session = workspace.join(KIRO_V3_SESSION);
+    let subs = session.join("sub-executions");
+    // 目录里散落的文件不算读不出
+    fs::write(sessions.join(".DS_Store"), "x").unwrap();
+    fs::write(workspace.join(".DS_Store"), "x").unwrap();
+    for dir in [&sessions, &workspace, &session, &subs] {
+        chmod(dir, 0o000);
+        let blocked = listed();
+        let claimed = KiroV3Adapter::new().claims_custom_root(&root);
+        chmod(dir, 0o755);
+        // 报错里写着读不出的是哪里(界面只显示这一句)
+        let error = blocked.expect_err("列不出时整家冻结").to_string();
+        assert!(error.starts_with(dir.to_str().unwrap()), "{error}");
+        // 子代理目录不影响认不认得出会话;更上面的读不出就不认领
+        assert_eq!(claimed, dir == &subs, "{}", dir.display());
+        assert_eq!(ids(), all, "权限恢复后照常列出");
+    }
+
+    let sidecar = session.join("session.json");
+    chmod(&sidecar, 0o000);
+    let parsed = adapter.parse_session(&main);
+    chmod(&sidecar, 0o644);
+    assert!(parsed.is_err());
+    assert_eq!(
+        adapter.parse_session(&main).unwrap().meta.title,
+        "Kiro v3 QR session"
+    );
+
+    let missing = KiroV3Adapter::new().with_custom_root(tmp.path().join("missing"));
+    assert!(missing.list_session_files().unwrap().is_empty());
+}
+
 /// 自定义 location 与远程挂载点按形状交给对的那一代:只有 v3 会话目录的归 v3;v2 的形态
 /// (`cli` 目录、两代都有的 `.kiro`)照旧归 v2。两边都留着的迁移会话让 v3 那份胜出
 #[test]

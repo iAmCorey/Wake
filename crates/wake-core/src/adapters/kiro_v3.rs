@@ -1,11 +1,11 @@
 use super::parse_utils::*;
 use super::AgentAdapter;
 use crate::models::*;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 /// Kiro v3 引擎的会话(Kiro CLI 3.x 交互模式的默认引擎,Kiro IDE 也写这一份):
@@ -68,7 +68,7 @@ impl KiroV3Adapter {
         if let Some(dir) = sub_parent_dir(path) {
             let (parsed, start) = parse_sub_session(dir, path, &r.native_id, decode_images)?;
             // 子代理没有自己的 session.json:项目与模型跟父会话,时间看它自己的消息
-            let parent = read_sidecar(dir);
+            let parent = read_sidecar(dir)?;
             let side = Sidecar {
                 cwd: parent.cwd,
                 model: parent.model,
@@ -80,7 +80,7 @@ impl KiroV3Adapter {
             return Ok((meta, parsed));
         }
         let dir = path.parent().unwrap_or(path);
-        let side = read_sidecar(dir);
+        let side = read_sidecar(dir)?;
         let mut parsed = parse_rows(path, Some(dir), decode_images)?;
         assign_seq(&mut parsed.messages);
         let placeholder = side.title == PLACEHOLDER_TITLE;
@@ -94,9 +94,12 @@ fn name_of(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()
 }
 
-/// 会话目录:里面有 session.json。没开口就关掉的会话只有它、没有 messages.jsonl,file_ref 会拒
-fn is_session_dir(dir: &Path) -> bool {
-    dir.join(SESSION_FILE).is_file()
+/// 会话目录:里面有 session.json(读不出报错)。没开口就关掉的会话只有它、没有 messages.jsonl,
+/// file_ref 会拒
+fn is_session_dir(dir: &Path) -> Result<bool> {
+    let file = dir.join(SESSION_FILE);
+    let stamp = file_stamp(&file).map_err(|e| unreadable(&file, e))?;
+    Ok(stamp.is_some())
 }
 
 /// 子会话 id 拼进路径前先过一道:只收 uuid 那样的字母、数字、`-`、`_`(id 来自转录内容与
@@ -108,34 +111,45 @@ fn is_safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// 根下的全部会话目录:`<根>/<工作区哈希>/<会话>/`;自定义根直接选了某个工作区目录时是
-/// `<根>/<会话>/`。v2 的 `cli/` 里只有文件,不进去。读不出的目录跳过,按路径排序
-fn session_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return dirs;
+/// 读不出的错误带上是哪条路径
+fn unreadable(path: &Path, e: io::Error) -> anyhow::Error {
+    anyhow!("{}: {e}", path.display())
+}
+
+/// 目录里的全部路径。目录不在(含列的时候刚消失)是没有;列不出、某一项读不出(权限、断开的网络盘)
+/// 是这一刻读不出,报错——枚举会话那一步交上去,scanner 冻结这一家这一轮,当成空则整批会话会被当成
+/// 磁盘上已删(droid.rs `transcripts` 同一规矩)
+fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let listed: io::Result<Vec<PathBuf>> = match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
+        Err(e) if is_absent(&e) => Ok(Vec::new()),
+        Err(e) => Err(e),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if name_of(&path) == Some(V2_DIR) || !path.is_dir() {
+    listed.map_err(|e| unreadable(dir, e))
+}
+
+/// 根下的全部会话目录:`<根>/<工作区哈希>/<会话>/`;自定义根直接选了某个工作区目录时是
+/// `<根>/<会话>/`。v2 的 `cli/` 里只有文件,不进去。按路径排序。根不在是没有会话,哪一层读不出
+/// 就整个报错(见 `entries`)
+fn session_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for path in entries(root)? {
+        if name_of(&path) == Some(V2_DIR) {
             continue;
         }
-        if is_session_dir(&path) {
+        if is_session_dir(&path)? {
             dirs.push(path);
             continue;
         }
-        let Ok(children) = fs::read_dir(&path) else {
-            continue;
-        };
-        dirs.extend(
-            children
-                .flatten()
-                .map(|child| child.path())
-                .filter(|child| is_session_dir(child)),
-        );
+        // 散落的文件(.DS_Store 一类)不是目录,列出来是空
+        for child in entries(&path)? {
+            if is_session_dir(&child)? {
+                dirs.push(child);
+            }
+        }
     }
     dirs.sort();
-    dirs
+    Ok(dirs)
 }
 
 /// 子代理转录 `<会话>/sub-executions/<子会话 id>.jsonl` 所在的会话目录。纯路径计算
@@ -157,18 +171,12 @@ fn sub_file(session_dir: &Path, sub_id: &str) -> PathBuf {
     session_dir.join(SUB_DIR).join(format!("{sub_id}.jsonl"))
 }
 
-/// 会话目录里派出去的子代理的转录,按路径排序;没有就空
-fn sub_files(session_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(session_dir.join(SUB_DIR)) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
+/// 会话目录里派出去的子代理的转录,按路径排序;没派过就空,列不出报错(见 `entries`)
+fn sub_files(session_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = entries(&session_dir.join(SUB_DIR))?;
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
     files.sort();
-    files
+    Ok(files)
 }
 
 /// session.json 边车
@@ -181,13 +189,18 @@ struct Sidecar {
     model: Option<String>,
 }
 
-fn read_sidecar(session_dir: &Path) -> Sidecar {
+/// 读不出(I/O)报错,让这次解析失败、下一轮再来——当成没有,标题与项目就空着入库,文件不再变便一直
+/// 空着。不在、写坏了当成没有(droid.rs `read_settings` 同一规矩):主会话的引用算着它的戳,重写后会
+/// 重新解析
+fn read_sidecar(session_dir: &Path) -> io::Result<Sidecar> {
     let mut side = Sidecar::default();
-    let Some(v) = fs::read_to_string(session_dir.join(SESSION_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    else {
-        return side;
+    let raw = match fs::read_to_string(session_dir.join(SESSION_FILE)) {
+        Ok(raw) => raw,
+        Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::InvalidData => return Ok(side),
+        Err(e) => return Err(e),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(side);
     };
     side.title = text_at(&v, "title").unwrap_or_default().to_string();
     // workspacePaths 是会话开在哪个目录;rootPaths 是早先的写法,迁来的会话可能只有它
@@ -199,7 +212,7 @@ fn read_sidecar(session_dir: &Path) -> Sidecar {
     side.created_ms = text_at(&v, "createdAt").map(iso_ms).unwrap_or(0);
     side.updated_ms = text_at(&v, "lastModifiedAt").map(iso_ms).unwrap_or(0);
     side.model = text_at(&v, "modelId").map(String::from);
-    side
+    Ok(side)
 }
 
 /// 一次派子代理(sub_agent_start):转录里画成一次工具调用,侧链按它挂
@@ -503,27 +516,29 @@ struct SubAgentStart {
 }
 
 /// 在父会话的 messages.jsonl 里找派出这个子代理的那一行。只解析含这个 id 的行:父会话的
-/// 转录可能有好几 MB。读到一半出错按没找到
-fn find_sub_agent_start(session_dir: &Path, sub_id: &str) -> Option<SubAgentStart> {
-    let file = fs::File::open(session_dir.join(MESSAGES_FILE)).ok()?;
+/// 转录可能有好几 MB。父会话的转录不在按没找到,读不出报错(同 `read_sidecar`)
+fn find_sub_agent_start(session_dir: &Path, sub_id: &str) -> io::Result<Option<SubAgentStart>> {
+    let file = match fs::File::open(session_dir.join(MESSAGES_FILE)) {
+        Ok(file) => file,
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     for row in jsonl_rows_containing::<Value, _>(BufReader::new(file), sub_id) {
-        let row = match row {
-            Ok(Some(row)) => row,
-            Ok(None) => continue,
-            Err(_) => return None,
+        let Some(row) = row? else {
+            continue;
         };
         let p = row.get("payload").unwrap_or(&Value::Null);
         if text_at(p, "type") == Some("sub_agent_start")
             && text_at(p, "subSessionId") == Some(sub_id)
         {
-            return Some(SubAgentStart {
+            return Ok(Some(SubAgentStart {
                 prompt: text_at(p, "prompt").unwrap_or_default().to_string(),
                 explanation: text_at(p, "explanation").unwrap_or_default().to_string(),
                 ts: row.get("timestamp").map(to_epoch_ms).unwrap_or(0),
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 /// 子代理的转录,开头补上派活那句话(它只记在父会话里),seq 已回填
@@ -534,7 +549,7 @@ fn parse_sub_session(
     decode_images: bool,
 ) -> Result<(Parsed, Option<SubAgentStart>)> {
     let mut parsed = parse_rows(path, Some(session_dir), decode_images)?;
-    let start = find_sub_agent_start(session_dir, sub_id);
+    let start = find_sub_agent_start(session_dir, sub_id)?;
     if let Some(start) = start.as_ref().filter(|s| !s.prompt.is_empty()) {
         parsed
             .messages
@@ -613,9 +628,18 @@ impl AgentAdapter for KiroV3Adapter {
     fn list_session_files(&self) -> Result<Vec<SessionFileRef>> {
         // 主文件判定(存在、非空、有 session.json、native_id)统一走 file_ref
         let mut refs = Vec::new();
-        for dir in session_dirs(&self.root) {
-            refs.extend(self.file_ref(&dir.join(MESSAGES_FILE)));
-            refs.extend(sub_files(&dir).iter().filter_map(|f| self.file_ref(f)));
+        for dir in session_dirs(&self.root)? {
+            let mut files = vec![dir.join(MESSAGES_FILE)];
+            files.extend(sub_files(&dir)?);
+            for file in files {
+                match self.file_ref(&file) {
+                    Some(r) => refs.push(r),
+                    // file_ref 把读不出也当没有,在这里分开
+                    None => {
+                        file_stamp(&file).map_err(|e| unreadable(&file, e))?;
+                    }
+                }
+            }
         }
         Ok(refs)
     }
@@ -623,7 +647,7 @@ impl AgentAdapter for KiroV3Adapter {
     fn file_ref(&self, path: &Path) -> Option<SessionFileRef> {
         // 子代理的转录:文件名就是子会话 id
         if let Some(dir) = sub_parent_dir(path) {
-            if !is_session_dir(dir) || !is_safe_id(path.file_stem()?.to_str()?) {
+            if !is_session_dir(dir).unwrap_or(false) || !is_safe_id(path.file_stem()?.to_str()?) {
                 return None;
             }
             return default_file_ref(AgentId::Kiro, path);
@@ -696,7 +720,9 @@ impl AgentAdapter for KiroV3Adapter {
         }
         // 会话是整个会话目录(session.json、子代理、工具输出、快照),整目录进废纸篓
         match path.parent() {
-            Some(dir) if name_of(path) == Some(MESSAGES_FILE) && is_session_dir(dir) => {
+            Some(dir)
+                if name_of(path) == Some(MESSAGES_FILE) && is_session_dir(dir).unwrap_or(false) =>
+            {
                 vec![dir.to_string_lossy().into_owned()]
             }
             _ => vec![meta.file_path.clone()],
@@ -709,7 +735,7 @@ impl AgentAdapter for KiroV3Adapter {
 
     /// v2 的形态(`cli` 目录本身,或里面有 `cli` / `sessions/cli`)照旧交给 kiro.rs 的实例:远程
     /// 挂载点 `.kiro/sessions/cli` 在同步落盘前就要按形状判给它。两代都有的 `~/.kiro` 因此也归 v2,
-    /// 只有 v3 会话目录的才归这里
+    /// 只有 v3 会话目录的才归这里。读不出的不认领
     fn claims_custom_root(&self, dir: &Path) -> bool {
         if name_of(dir) == Some(V2_DIR)
             || dir.join(V2_DIR).is_dir()
@@ -717,7 +743,8 @@ impl AgentAdapter for KiroV3Adapter {
         {
             return false;
         }
-        !session_dirs(&Self::from_custom_dir(dir.to_path_buf()).root).is_empty()
+        session_dirs(&Self::from_custom_dir(dir.to_path_buf()).root)
+            .is_ok_and(|dirs| !dirs.is_empty())
     }
 
     fn with_custom_root(&self, dir: PathBuf) -> Box<dyn AgentAdapter> {

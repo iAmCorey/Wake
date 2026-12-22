@@ -56,7 +56,7 @@ const en = {
   resume: {
     title: 'Back in the terminal in one click',
     lede:
-      "Resume runs the agent's own resume command in the session's project folder, in Terminal, iTerm2, Ghostty or Kooky. A session started in the Claude or Codex desktop app opens back there. Sessions mirrored from another machine come back as a ready-to-paste ssh command.",
+      "Resume runs the agent's own resume command in the session's project folder, in Terminal, iTerm2, Ghostty, Rex or Kooky. A session started in the Claude or Codex desktop app opens back there. Sessions mirrored from another machine come back as a ready-to-paste ssh command.",
     resumeIn: 'Resume in {}',
   },
   connect: {
@@ -238,7 +238,7 @@ const zh: Copy = {
   },
   resume: {
     title: '点一下，回终端接着聊',
-    lede: '点「继续」，Wake 会回到会话原来的项目目录，在 Terminal、iTerm2、Ghostty 或 Kooky 里用 agent 自己的恢复命令接着聊。在 Claude 或 Codex 桌面端开的会话，就回到桌面端。远程主机上的会话，则给你一条现成的 ssh 命令，拷贝到终端就能用。',
+    lede: '点「继续」，Wake 会回到会话原来的项目目录，在 Terminal、iTerm2、Ghostty、Rex 或 Kooky 里用 agent 自己的恢复命令接着聊。在 Claude 或 Codex 桌面端开的会话，就回到桌面端。远程主机上的会话，则给你一条现成的 ssh 命令，拷贝到终端就能用。',
     resumeIn: '在 {} 中继续',
   },
   connect: {
