@@ -89,6 +89,9 @@ icons!(
     "loader-circle",
     "loader",
     "circle-x",
+    // gpui-component 的成功通知(NotificationType::Success 画 IconName::CircleCheck;
+    // 缺了提示左边就是一块空白——2026-12-22 补)
+    "circle-check",
     "file-text",
     "user",
     "more-horizontal",

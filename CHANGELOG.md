@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Update: The year in review styles are now called Sunburst, Orbit, Flow and Heatmap
+- Fix: Success messages such as "Image copied" now show a check mark on the left instead of a blank space
+
 ## [0.11.1] — 2026-12-22
 
 - New: Share on X from the year in review: Wake copies the picture and opens a new post for you to paste it into

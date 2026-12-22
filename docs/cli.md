@@ -288,9 +288,9 @@ The numbers come from Wake's index and Claude Code's prompt history
 transcripts, so those prompts and sessions still count. Their tokens are gone, so the token
 figure is a floor. The command only reads, and nothing is uploaded.
 
-This image is the card, dark and in English. In December and January the app draws it in its
-own language, along with three posters to choose from: open it from the card on the empty
-Sessions page or from the banner at the top of **Insights**.
+This image is the style the app calls Heatmap, dark and in English. In December and January
+the app draws it in its own language, along with three posters to choose from: open it from the
+card on the empty Sessions page or from the banner at the top of **Insights**.
 
 ## Teaching an agent to use it
 

@@ -637,15 +637,6 @@ pub(super) fn more_tag_width(n: usize, window: &Window) -> Pixels {
     TAG_PAD_L.get() + text_width(&format!("+{n}"), TAG_FONT.get(), window) + TAG_PAD_R
 }
 
-/// 一段文字按当前字体排出来多宽
-pub(super) fn text_width(text: &str, size: Pixels, window: &Window) -> Pixels {
-    let run = window.text_style().to_run(text.len());
-    window
-        .text_system()
-        .shape_line(text.to_string().into(), size, &[run], None)
-        .width
-}
-
 /// 分段切换的轨道:内边距 2、圆角 8、共用那对颜色的轨道色(外边距由调用方给)
 pub(super) fn segment_track(cx: &App) -> Div {
     let accents = crate::theme::accents(cx.theme().mode.is_dark());

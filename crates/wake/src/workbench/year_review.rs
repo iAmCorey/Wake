@@ -4,16 +4,17 @@
 //!   在后台算,算好、缩略图也画好了卡片才出现,不卡首页;点叉后这一年不再出现(年份记在 Store 的
 //!   prefs),点开看过不算点掉;
 //! - Insights 内容列最上面的横幅(右端 Open):不带叉,首页卡片点掉后从这里找回;
-//! - 弹窗:预览区、下面一排样式缩略图(Ring / Wake / Stream 三张竖版海报与横版卡片,默认 Ring、
-//!   记住上次选的)、Copy image / Save… / Share on X。四种都只有深底。活动的天数不到 30 时只给
-//!   卡片,两处入口的小图也退回卡片缩略图(平时是年轮海报中间那一块)。
+//! - 弹窗:预览区、下面一排样式缩略图(Sunburst / Orbit / Flow 三张竖版海报与横版卡片 Heatmap,
+//!   默认 Sunburst、记住上次选的)、Copy image / Save image… / Share on X。四种都只有深底。活动的
+//!   天数不到 30 时只给卡片,两处入口的小图也退回卡片缩略图(平时是年轮海报中间那一块)。
 //!
 //! 都只在 12 月与次年 1 月出现(`wrapped::season_year`)。图上的字跟界面语言(`LocalWords`)
 
 use super::*;
 use gpui_component::Disableable as _;
 use wake_core::wrapped::{
-    self, CardWords, Numbers, Poster, YearReview, CARD_HEIGHT, CARD_WIDTH, POSTER_WIDTH,
+    self, CardWords, Numbers, Poster, YearReview, CARD_HEIGHT, CARD_WIDTH, POSTER_HEIGHT,
+    POSTER_WIDTH,
 };
 
 /// 弹窗宽(设计稿像素,`open_closable_dialog` 按缩放放大)
@@ -21,11 +22,19 @@ const DIALOG_W: f32 = 752.;
 /// 预览区高;窗口不够高时缩,最矮到 `STAGE_MIN_H`
 const STAGE_H: f32 = 476.;
 const STAGE_MIN_H: f32 = 240.;
-/// 预览区以外弹窗占的高(标题、样式一行、上下边距)加上弹窗下面留的一点空,用来算窗口不够高时
-/// 预览区缩到多少
-const DIALOG_CHROME: f32 = 184.;
-/// 样式一排的缩略图高
+/// 预览区与缩略图以外弹窗占的高(标题、样式的名字、上下边距)加上弹窗下面留的一点空,用来算窗口
+/// 不够高时预览区缩到多少
+const DIALOG_CHROME: f32 = 124.;
+/// 样式一排的缩略图高。弹窗窄到放不下四张缩略图与右边三个按钮时(150% 缩放配窄窗口)换小一档,
+/// 按钮与字号不动(`thumb_row_h`)
 const THUMB_ROW_H: f32 = 60.;
+const THUMB_ROW_SMALL_H: f32 = 44.;
+/// 缩略图之间、按钮之间的距离
+const ROW_ITEM_GAP: f32 = 12.;
+/// 缩略图与按钮之间至少留这么多,留不出就换小一档
+const ROW_SPLIT_MIN: f32 = 20.;
+/// 缩略图底下名字的字号
+const STYLE_LABEL: f32 = 11.;
 /// 弹窗上次选的样式(Store 的 prefs KV)
 const STYLE_KEY: &str = "year_review.style";
 /// 首页卡片与 Insights 横幅上的小图:活动够画海报时是年轮那一块(50×50 方形),不够时退回横版
@@ -95,7 +104,7 @@ fn decoded(png: anyhow::Result<Vec<u8>>) -> anyhow::Result<Arc<gpui::Image>> {
 /// 入口上的小图画成什么样:年轮那一块还是卡片缩略图、画的是哪一版数据、画时的语言代次、像素宽
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Thumb {
-    ring: bool,
+    sunburst: bool,
     revision: u64,
     generation: u64,
     width: u32,
@@ -103,19 +112,19 @@ struct Thumb {
 
 impl Thumb {
     fn want(review: &YearReview, revision: u64) -> Self {
-        let ring = review.fits_posters();
+        let sunburst = review.fits_posters();
         Self {
-            ring,
+            sunburst,
             revision,
             generation: crate::i18n::generation(),
-            width: pixels(if ring { BADGE } else { THUMB_W }),
+            width: pixels(if sunburst { BADGE } else { THUMB_W }),
         }
     }
 
     fn draw(self, review: &YearReview) -> anyhow::Result<Vec<u8>> {
         let words = LocalWords::new();
-        match self.ring {
-            true => wrapped::render_ring_badge(review, &words, self.width),
+        match self.sunburst {
+            true => wrapped::render_sunburst_badge(review, &words, self.width),
             false => wrapped::render_card(review, &words, self.width),
         }
     }
@@ -243,7 +252,7 @@ impl Workbench {
         let hover = crate::theme::reader_hover(theme);
         let accents = crate::theme::accents(theme.mode.is_dark());
         // 年轮那一块:方形、圆角 6、不描边(深底的图自己有边);卡片缩略图圆角 5、1px 边
-        let (w, h, radius) = match thumb.ring {
+        let (w, h, radius) = match thumb.sunburst {
             true => (BADGE, BADGE, 6.),
             false => (THUMB_W, THUMB_H, 5.),
         };
@@ -252,7 +261,7 @@ impl Workbench {
             .w(zpx(w))
             .h(zpx(h))
             .rounded(zpx(radius))
-            .when(!thumb.ring, |d| d.border_1().border_color(theme.border))
+            .when(!thumb.sunburst, |d| d.border_1().border_color(theme.border))
             .overflow_hidden()
             .child(img(image.clone()).size_full().rounded(zpx(radius)));
         Some(
@@ -401,42 +410,50 @@ impl Workbench {
     }
 }
 
-/// 弹窗里能选的四种样式,顺序就是缩略图的顺序(用户点名卡片放最后)
+/// 弹窗里能选的四种样式,顺序就是缩略图的顺序(用户点名横版卡片放最后)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Look {
-    Ring,
-    Wake,
-    Stream,
-    Card,
+    Sunburst,
+    Orbit,
+    Flow,
+    /// 横版卡片(`wrapped::render_card`)
+    Heatmap,
 }
 
 impl Look {
-    const ALL: [Look; 4] = [Look::Ring, Look::Wake, Look::Stream, Look::Card];
+    const ALL: [Look; 4] = [Look::Sunburst, Look::Orbit, Look::Flow, Look::Heatmap];
 
     /// 记在 prefs 里的名字(海报同 `Poster::slug`)
     fn slug(self) -> &'static str {
-        self.poster().map_or("card", Poster::slug)
+        self.poster().map_or("heatmap", Poster::slug)
     }
 
+    /// prefs 里记的名字认回样式。0.11.0 与 0.11.1 记的是改名前的旧名,照样认;再选一次就记成新名
     fn from_slug(slug: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|look| look.slug() == slug)
+        match slug {
+            "ring" => Some(Look::Sunburst),
+            "wake" => Some(Look::Orbit),
+            "stream" => Some(Look::Flow),
+            "card" => Some(Look::Heatmap),
+            _ => Self::ALL.into_iter().find(|look| look.slug() == slug),
+        }
     }
 
     fn poster(self) -> Option<Poster> {
         match self {
-            Look::Ring => Some(Poster::Ring),
-            Look::Wake => Some(Poster::Wake),
-            Look::Stream => Some(Poster::Stream),
-            Look::Card => None,
+            Look::Sunburst => Some(Poster::Sunburst),
+            Look::Orbit => Some(Poster::Orbit),
+            Look::Flow => Some(Poster::Flow),
+            Look::Heatmap => None,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Look::Ring => card_t("Ring (year in review)"),
-            Look::Wake => card_t("Wake (year in review)"),
-            Look::Stream => card_t("Stream (year in review)"),
-            Look::Card => card_t("Card (year in review)"),
+            Look::Sunburst => t("Sunburst"),
+            Look::Orbit => t("Orbit"),
+            Look::Flow => t("Flow"),
+            Look::Heatmap => t("Heatmap"),
         }
     }
 
@@ -448,12 +465,13 @@ impl Look {
         }
     }
 
-    /// 缩略图宽(高都是 60)
-    fn thumb_w(self) -> f32 {
-        match self.poster() {
-            Some(_) => 48.,
-            None => THUMB_ROW_H * CARD_WIDTH as f32 / CARD_HEIGHT as f32,
-        }
+    /// 缩略图高 `h` 时的宽
+    fn thumb_w(self, h: f32) -> f32 {
+        let (width, height) = match self.poster() {
+            Some(_) => (POSTER_WIDTH, POSTER_HEIGHT),
+            None => (CARD_WIDTH, CARD_HEIGHT),
+        };
+        h * width as f32 / height as f32
     }
 
     /// 要分享的那张多宽
@@ -462,6 +480,20 @@ impl Look {
             Some(_) => POSTER_WIDTH,
             None => CARD_WIDTH,
         }
+    }
+}
+
+/// 样式一排的缩略图多高:四格、`ROW_SPLIT_MIN` 与右边的按钮(宽 `buttons`)在 `room` 里放得下就照常,
+/// 放不下换小一档。都是设计像素;`label_w` 给名字的宽,名字比缩略图宽的那一格按名字算
+fn thumb_row_h(room: f32, buttons: f32, label_w: impl Fn(Look) -> f32) -> f32 {
+    let cells: f32 = Look::ALL
+        .into_iter()
+        .map(|look| look.thumb_w(THUMB_ROW_H).max(label_w(look)))
+        .sum();
+    let gaps = ROW_ITEM_GAP * (Look::ALL.len() - 1) as f32;
+    match cells + gaps + ROW_SPLIT_MIN + buttons <= room {
+        true => THUMB_ROW_H,
+        false => THUMB_ROW_SMALL_H,
     }
 }
 
@@ -492,8 +524,8 @@ impl Shot {
     }
 }
 
-/// 弹窗:上面预览区,下面一排四个样式的缩略图,右边 Copy image、Save…、Share on X。图都在后台画、
-/// 一次一张、画过的留着:先画选中样式的预览,再画四张缩略图,再画选中样式要分享的整张(三个按钮
+/// 弹窗:上面预览区,下面一排四个样式的缩略图,右边 Copy image、Save image…、Share on X。图都在
+/// 后台画、一次一张、画过的留着:先画选中样式的预览,再画四张缩略图,再画选中样式要分享的整张(三个按钮
 /// 都等它),最后把别的样式的预览也备好,切过去不用等。有活动的日子不到
 /// `wrapped::POSTER_MIN_DAYS` 天时只有卡片:没有样式那一排,记住的样式不生效也不改写
 struct YearReviewDialog {
@@ -522,7 +554,7 @@ impl YearReviewDialog {
         let chosen = store
             .pref_get(STYLE_KEY)
             .and_then(|slug| Look::from_slug(&slug))
-            .unwrap_or(Look::Ring);
+            .unwrap_or(Look::Sunburst);
         let mut this = Self {
             year,
             store: store.clone(),
@@ -563,7 +595,7 @@ impl YearReviewDialog {
     fn look(&self) -> Look {
         match self.posters() {
             true => self.chosen,
-            false => Look::Card,
+            false => Look::Heatmap,
         }
     }
 
@@ -572,7 +604,7 @@ impl YearReviewDialog {
     }
 
     fn thumb(look: Look) -> Shot {
-        Shot::new(look, pixels(look.thumb_w()))
+        Shot::new(look, pixels(look.thumb_w(THUMB_ROW_H)))
     }
 
     fn full(&self) -> Shot {
@@ -697,8 +729,9 @@ impl YearReviewDialog {
         .detach();
     }
 
-    /// 一个样式的缩略图与名字;选中的外面一圈 2px 深色描边(与图隔 2px 弹窗底色)、名字用前景色
-    fn style_choice(&self, look: Look, cx: &Context<Self>) -> Stateful<Div> {
+    /// 一个样式的缩略图(高 `thumb_h`)与名字;选中的外面一圈 2px 深色描边(与图隔 2px 弹窗底色)、
+    /// 名字用前景色。小一档也用按 `THUMB_ROW_H` 画的那张:拖窗口跨过分界时不用重画
+    fn style_choice(&self, look: Look, thumb_h: f32, cx: &Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let selected = look == self.look();
         let ring = |spread: f32, color: Hsla| BoxShadow {
@@ -713,8 +746,8 @@ impl YearReviewDialog {
             false => vec![ring(1., theme.border)],
         };
         let picture = div()
-            .w(zpx(look.thumb_w()))
-            .h(zpx(THUMB_ROW_H))
+            .w(zpx(look.thumb_w(thumb_h)))
+            .h(zpx(thumb_h))
             .rounded(zpx(5.))
             .bg(theme.muted)
             .shadow(rings)
@@ -731,7 +764,7 @@ impl YearReviewDialog {
             .child(picture)
             .child(
                 div()
-                    .text_size(zpx(11.))
+                    .text_size(zpx(STYLE_LABEL))
                     .line_height(zpx(14.))
                     .font_medium()
                     .text_color(match selected {
@@ -755,9 +788,22 @@ impl Render for YearReviewDialog {
         // 样式一行与上下边距),图按比例缩进去。都在设计像素里算,最后乘一次缩放
         let zoom = crate::ui_zoom::factor();
         let viewport = window.viewport_size();
-        let stage_w = f32::from(crate::ui::dialog_content_width(DIALOG_W, window)) / zoom;
+        let design = |length: Pixels| f32::from(length) / zoom;
+        let stage_w = design(crate::ui::dialog_content_width(DIALOG_W, window));
+        let labels = [t("Copy image"), t("Save image…"), t("Share on X")];
+        let posters = self.posters();
+        let thumb_h = match posters {
+            true => {
+                let buttons = labels.map(|label| design(action_button_width(label, window)));
+                let gaps = ROW_ITEM_GAP * (labels.len() - 1) as f32;
+                thumb_row_h(stage_w, buttons.iter().sum::<f32>() + gaps, |look| {
+                    design(text_width(look.label(), zpx(STYLE_LABEL), window))
+                })
+            }
+            false => THUMB_ROW_H,
+        };
         let below_top = 1. - crate::ui::DIALOG_TOP;
-        let stage_h = (f32::from(viewport.height) / zoom * below_top - DIALOG_CHROME)
+        let stage_h = (design(viewport.height) * below_top - DIALOG_CHROME - thumb_h)
             .clamp(STAGE_MIN_H, STAGE_H);
         let look = self.look();
         let (w, h) = look.preview_size();
@@ -811,34 +857,37 @@ impl Render for YearReviewDialog {
 
         // 右边:拷贝、存储、分享到 X(一排只有一个主按钮)。三个都等要分享的整张画好
         let ready = self.images.contains_key(&self.full());
-        // 有样式那一排时,按钮底下留 20(与缩略图的中线对齐,同示意稿)
-        let posters = self.posters();
+        let [copy, save, share] = labels;
+        // 有样式那一排时,按钮底下留 20(名字那一行与它上面的间距),与缩略图底边齐平
         let actions = h_flex()
-            .gap(zpx(12.))
+            .gap(zpx(ROW_ITEM_GAP))
             .when(posters, |row| row.pb(zpx(20.)))
             .items_center()
             .child(
                 action_button(Button::new("year-review-copy").outline())
-                    .label(t("Copy image"))
+                    .label(copy)
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
             )
             .child(
                 action_button(Button::new("year-review-save").outline())
-                    .label(t("Save…"))
+                    .label(save)
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
             .child(
                 action_button(Button::new("year-review-share").primary())
-                    .label(t("Share on X"))
+                    .label(share)
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| this.share(window, cx))),
             );
         // 天数不够画海报时没有样式那一排,只有卡片
-        let choices = h_flex().gap(zpx(12.)).items_end().when(posters, |row| {
-            row.children(Look::ALL.map(|look| self.style_choice(look, cx)))
-        });
+        let choices = h_flex()
+            .gap(zpx(ROW_ITEM_GAP))
+            .items_end()
+            .when(posters, |row| {
+                row.children(Look::ALL.map(|look| self.style_choice(look, thumb_h, cx)))
+            });
         v_flex().gap(zpx(14.)).child(stage).child(
             h_flex()
                 .justify_between()
@@ -920,8 +969,11 @@ impl CardWords for LocalWords {
 
 #[cfg(test)]
 mod tests {
-    use super::post_url;
+    use super::{
+        post_url, thumb_row_h, Look, ROW_ITEM_GAP, ROW_SPLIT_MIN, THUMB_ROW_H, THUMB_ROW_SMALL_H,
+    };
     use std::collections::HashMap;
+    use wake_core::wrapped::file_name;
 
     const INTENT: &str = "https://x.com/intent/post?text=";
     const LINK: &str = "%0A%0Ahttps%3A%2F%2Fwake.cool";
@@ -938,6 +990,56 @@ mod tests {
             false => key.to_string(),
         };
         template.replace("{}", &year.to_string())
+    }
+
+    #[test]
+    fn a_style_saved_under_its_old_name_is_still_found() {
+        // 0.11.0 与 0.11.1 记在 prefs 里的名字
+        let old = ["ring", "wake", "stream", "card"].map(Look::from_slug);
+        assert_eq!(old, Look::ALL.map(Some));
+        // 现在记的名字存得进、认得回,界面上的顺序也钉在这里
+        let now = Look::ALL.map(Look::slug);
+        assert_eq!(now, ["sunburst", "orbit", "flow", "heatmap"]);
+        assert_eq!(now.map(Look::from_slug), Look::ALL.map(Some));
+        assert_eq!(Look::from_slug("poster"), None);
+    }
+
+    /// 150% 缩放下弹窗内宽:窗口 940 宽(最小)时约 547、1000 时约 587,1200 起与 100% 一样是 720;
+    /// 三个按钮连间距英文约 296、中文约 253(2026-12-22 截图上量的)
+    #[test]
+    fn thumbnails_shrink_only_when_the_buttons_would_not_fit() {
+        let (en, zh) = (296., 253.);
+        let height = |room, buttons| thumb_row_h(room, buttons, |_| 45.);
+        assert_eq!(height(720., en), THUMB_ROW_H);
+        assert_eq!(height(720., zh), THUMB_ROW_H);
+        assert_eq!(height(587., en), THUMB_ROW_SMALL_H);
+        assert_eq!(height(587., zh), THUMB_ROW_H);
+        assert_eq!(height(547., en), THUMB_ROW_SMALL_H);
+        assert_eq!(height(547., zh), THUMB_ROW_SMALL_H);
+        // 小一档在最窄的那种情形也留得出间距(英文的名字比缩略图宽,那几格按名字算)
+        let label = |look| match look {
+            Look::Sunburst | Look::Heatmap => 45_f32,
+            Look::Orbit | Look::Flow => 25.,
+        };
+        let cells: f32 = Look::ALL
+            .map(|look| look.thumb_w(THUMB_ROW_SMALL_H).max(label(look)))
+            .iter()
+            .sum();
+        assert!(cells + ROW_ITEM_GAP * 3. + ROW_SPLIT_MIN + en <= 547.);
+    }
+
+    #[test]
+    fn saved_images_are_named_after_the_style() {
+        // 横版卡片不带样式名:`wake-cli wrapped` 写的也是它
+        assert_eq!(
+            Look::ALL.map(|look| file_name(2026, look.poster())),
+            [
+                "wake-2026-sunburst.png",
+                "wake-2026-orbit.png",
+                "wake-2026-flow.png",
+                "wake-2026.png",
+            ]
+        );
     }
 
     #[test]

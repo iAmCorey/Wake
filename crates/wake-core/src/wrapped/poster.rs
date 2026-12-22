@@ -1,9 +1,10 @@
-//! 年度总结的三张竖版海报(2026-12-21 定稿,规格与理由见 DESIGN.md「年度总结」):年轮(Ring)、
-//! 航迹(Wake)、河流(Stream),1600×2000,只有深底。画面由每天每家的提问数画出来,字的内容
+//! 年度总结的三张竖版海报(2026-12-21 定稿,规格与理由见 DESIGN.md「年度总结」):年轮(Sunburst)、
+//! 轨道(Orbit)、河流(Flow),1600×2000,只有深底。画面由每天每家的提问数画出来,字的内容
 //! 与卡片一致(大数字、四个小数、各家占比)。
 //!
-//! 几何照示意稿 poster/index.html 里 `ring()` / `wake()` / `stream()` 三个函数抄来(数值一个没改,
-//! 只有两处是规格另定的:年轮的射线按有活动的日子的第 95 百分位归一,航迹的弧距按弧数算)。
+//! 几何照示意稿 poster/index.html 里 `ring()` / `wake()` / `stream()` 三个函数抄来(那里还是
+//! 2026-12-22 改名前的旧名,顺序对应)。数值一个没改,只有两处是规格另定的:年轮的射线按有活动的
+//! 日子的第 95 百分位归一,轨道的弧距按弧数算。
 //! 字的位置从示意稿的 CSS 算成基线:基线 = 行顶 + 半个行高 + 0.385 em(WakeCard 的 ascent
 //! 1.09、descent 0.32),行高 normal 时就是行顶 + 1.09 em。
 //!
@@ -21,22 +22,22 @@ pub const POSTER_HEIGHT: u32 = 2000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Poster {
     /// 年轮:一天一根射线,围一圈
-    Ring,
-    /// 航迹:一周一道弧,越早越远越大
-    Wake,
+    Sunburst,
+    /// 轨道:一周一道弧,越早越远越大
+    Orbit,
     /// 河流:前三家各一条色带,宽窄是那一周的提问数
-    Stream,
+    Flow,
 }
 
 impl Poster {
-    pub const ALL: [Poster; 3] = [Poster::Ring, Poster::Wake, Poster::Stream];
+    pub const ALL: [Poster; 3] = [Poster::Sunburst, Poster::Orbit, Poster::Flow];
 
-    /// 存储时文件名里的那段:`wake-2026-ring.png`
+    /// 存储时文件名里的那段:`wake-2026-sunburst.png`
     pub fn slug(self) -> &'static str {
         match self {
-            Poster::Ring => "ring",
-            Poster::Wake => "wake",
-            Poster::Stream => "stream",
+            Poster::Sunburst => "sunburst",
+            Poster::Orbit => "orbit",
+            Poster::Flow => "flow",
         }
     }
 }
@@ -51,9 +52,9 @@ const MONTH_INK: &str = "#6c6c76";
 /// 年轮上没有活动的那天
 const IDLE_DOT: &str = "#3a3a42";
 /// 年轮的圆心、内半径、最长的射线;月份名写在内半径往里 `MONTH_INSET` 处
-const RING_CENTER: (f32, f32) = (800.0, 640.0);
-const RING_R0: f32 = 318.0;
-const RING_RAY: f32 = 262.0;
+const SUNBURST_CENTER: (f32, f32) = (800.0, 640.0);
+const SUNBURST_R0: f32 = 318.0;
+const SUNBURST_RAY: f32 = 262.0;
 const MONTH_INSET: f32 = 30.0;
 /// 前三家以外的几家
 const REST: u32 = 0xC9C9D2;
@@ -90,9 +91,9 @@ pub fn render_poster(
 
 /// 首页卡片与 Insights 横幅上的小图:年轮海报里 (200, 40) 起 1200×1200 那一块,出成 `size` 像素
 /// 见方。只画年轮与圆心的大数字、那句话;左上的字标会被裁进这一块的角上,不画(2026-12-21)
-pub fn render_ring_badge(r: &YearReview, w: &dyn CardWords, size: u32) -> Result<Vec<u8>> {
+pub fn render_sunburst_badge(r: &YearReview, w: &dyn CardWords, size: u32) -> Result<Vec<u8>> {
     let scale = size as f32 / 1200.0;
-    let svg = poster_svg(r, Poster::Ring, w, scale, false);
+    let svg = poster_svg(r, Poster::Sunburst, w, scale, false);
     rasterize(&svg, (200.0, 40.0, 1200.0, 1200.0), size)
 }
 
@@ -149,9 +150,9 @@ struct Days {
     days: Vec<[f32; BUCKETS]>,
     /// 每天画哪个桶的颜色(`winner`):年轮的射线
     day_top: Vec<usize>,
-    /// 每周各桶之和,已在第 95 百分位封顶(`capped`):航迹与河流按它画
+    /// 每周各桶之和,已在第 95 百分位封顶(`capped`):轨道与河流按它画
     weeks: Vec<[f32; BUCKETS]>,
-    /// 每周画哪个桶的颜色:航迹的弧
+    /// 每周画哪个桶的颜色:轨道的弧
     week_top: Vec<usize>,
     /// 截止日是第几天(这一年过完了是最后一天)
     last: usize,
@@ -221,7 +222,7 @@ fn weekly(days: &[[f32; BUCKETS]], last: usize) -> Vec<[f32; BUCKETS]> {
 }
 
 /// 按周的总量在有活动的周的第 95 百分位封顶,超过的那一周各家按比例缩:一周特别多,河流不该
-/// 在那儿冲成一个尖、其余各周被压扁,航迹的其余弧也不该全变细(2026-12-21 用户定,同年轮的思路)
+/// 在那儿冲成一个尖、其余各周被压扁,轨道的其余弧也不该全变细(2026-12-21 用户定,同年轮的思路)
 fn capped(mut weeks: Vec<[f32; BUCKETS]>) -> Vec<[f32; BUCKETS]> {
     let cap = p95(&weeks);
     for week in &mut weeks {
@@ -258,7 +259,7 @@ fn winner(cast: &Cast, agents: &[(AgentId, f32)]) -> usize {
         .map_or(BUCKETS - 1, |(agent, _)| cast.bucket(*agent))
 }
 
-/// 有活动的那些天(或周)里第 95 百分位的提问数(最近秩):年轮的射线按它归一,航迹与河流的
+/// 有活动的那些天(或周)里第 95 百分位的提问数(最近秩):年轮的射线按它归一,轨道与河流的
 /// 周在这里封顶——一天或一周特别多,不该把其余全压短
 fn p95(days: &[[f32; BUCKETS]]) -> f32 {
     let mut active: Vec<f32> = days.iter().map(total).filter(|n| *n > 0.0).collect();
@@ -302,9 +303,9 @@ fn poster_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{POSTER_WIDTH}" height="{POSTER_HEIGHT}" viewBox="0 0 {POSTER_WIDTH} {POSTER_HEIGHT}"><rect width="{POSTER_WIDTH}" height="{POSTER_HEIGHT}" fill="{BG}"/>"#
     );
     match poster {
-        Poster::Ring => ring(&mut c, &days, &cast, w),
-        Poster::Wake => wake(&mut c, &days, &cast),
-        Poster::Stream => stream(&mut c, &days, &cast, w),
+        Poster::Sunburst => sunburst(&mut c, &days, &cast, w),
+        Poster::Orbit => orbit(&mut c, &days, &cast),
+        Poster::Flow => flow(&mut c, &days, &cast, w),
     }
 
     hero(&mut c, r, w, poster, cast.tokens);
@@ -332,8 +333,8 @@ fn poster_svg(
 
 /// 年轮:一天一根射线,1 月 1 日在正上方、顺时针,颜色是当天问得最多的那家;没有活动的日子
 /// (含截止日之后)在内圈点一个小灰点;两层模糊叠在下面做辉光;月份名写在圈内侧
-fn ring(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
-    let ((cx, cy), r0, max_len) = (RING_CENTER, RING_R0, RING_RAY);
+fn sunburst(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
+    let ((cx, cy), r0, max_len) = (SUNBURST_CENTER, SUNBURST_R0, SUNBURST_RAY);
     let norm = p95(&days.days);
     let count = days.days.len() as f32;
     let (mut sharp, mut soft, mut dots) = (String::new(), String::new(), String::new());
@@ -385,10 +386,10 @@ fn ring(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
     }
 }
 
-/// 航迹:右上角的亮点是"今天",身后每一周一道弧,越早的越远越大,只画背向亮点的那段,所有弧的
+/// 轨道:右上角的亮点是"今天",身后每一周一道弧,越早的越远越大,只画背向亮点的那段,所有弧的
 /// 包络是一个 V 形;线宽与不透明度随那一周的提问数,颜色是那一周问得最多的那家;整组用竖向渐变
 /// mask 在 40%–60% 高度之间淡出
-fn wake(c: &mut Canvas, days: &Days, cast: &Cast) {
+fn orbit(c: &mut Canvas, days: &Days, cast: &Cast) {
     let (ox, oy) = (1340.0, 214.0);
     let ang = 157.0 * PI / 180.0;
     let (ux, uy) = (ang.cos(), ang.sin());
@@ -456,7 +457,7 @@ fn smooth(points: &[(f32, f32)], floor: f32) -> String {
 /// 可用区域(`RIVER_HEIGHT`),以中线上下对称堆叠,最低不过月份名上面那一行空(`RIVER_FLOOR`);
 /// 从上到下是第三家、第一家、第二家。右端收成一点、点上亮点;
 /// 每条带五根细的流线、上沿一条亮线;左半边罩一层由底色到透明的渐变(越早越暗)
-fn stream(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
+fn flow(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
     let weeks = &days.weeks;
     let last = weeks.len() - 1;
     let smoothed: Vec<[f32; BUCKETS]> = (0..weeks.len())
@@ -575,23 +576,23 @@ fn stream(c: &mut Canvas, days: &Days, cast: &Cast, w: &dyn CardWords) {
     }
 }
 
-/// 大数字与它下面那句,三张的位置不同:年轮放圆心居中(210px),航迹右对齐、落在航迹右下的
+/// 大数字与它下面那句,三张的位置不同:年轮放圆心居中(210px),轨道右对齐、落在轨道右下的
 /// 空处,河流左对齐。单位 0.56 em(中文"亿""万"是 0.5 em 的细体)。字距 -0.02 em 是在大数字上
 /// 定的,单位继承的是同一个像素值。万一长得超出能放的宽度,整体按比例缩(同卡片)
 fn hero(c: &mut Canvas, r: &YearReview, w: &dyn CardWords, poster: Poster, tokens: bool) {
     // (数字字号, 能放多宽, 对齐到哪、怎么对齐, 那句的字号、位置与对齐)。年轮的大数字别碰到圈
     // 内侧的月份名(左右各留出一个月份名的宽)
     let (size, room, at, anchor, line_size, line_at, line_anchor) = match poster {
-        Poster::Ring => (
+        Poster::Sunburst => (
             210.0,
-            2.0 * (RING_R0 - MONTH_INSET - 30.0),
-            (RING_CENTER.0, 666.95),
+            2.0 * (SUNBURST_R0 - MONTH_INSET - 30.0),
+            (SUNBURST_CENTER.0, 666.95),
             Anchor::Middle,
             42.0,
-            (RING_CENTER.0, 737.98),
+            (SUNBURST_CENTER.0, 737.98),
             Anchor::Middle,
         ),
-        Poster::Wake => (
+        Poster::Orbit => (
             330.0,
             1400.0,
             (1500.0, 1062.35),
@@ -600,7 +601,7 @@ fn hero(c: &mut Canvas, r: &YearReview, w: &dyn CardWords, poster: Poster, token
             (1494.0, 1172.18),
             Anchor::End,
         ),
-        Poster::Stream => (
+        Poster::Flow => (
             330.0,
             1408.0,
             (92.0, 1162.35),
@@ -877,7 +878,7 @@ mod tests {
                 "页脚只有 wake.cool"
             );
         }
-        let png = render_poster(&r, Poster::Stream, &English, POSTER_WIDTH).unwrap();
+        let png = render_poster(&r, Poster::Flow, &English, POSTER_WIDTH).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         assert_eq!((dim(16), dim(20)), (POSTER_WIDTH, POSTER_HEIGHT));
@@ -888,16 +889,16 @@ mod tests {
         // 年轮一天一根:截止日之前是射线,之后是小灰点,加起来是这一年的天数
         let rays = |svg: &str| svg.matches(r#"stroke-width="3.4""#).count();
         let dots = |svg: &str| svg.matches(r#"r="1.6""#).count();
-        let ring = svg(&review(day(2026, 12, 20), &MANY), Poster::Ring);
-        assert_eq!((rays(&ring), dots(&ring)), (354, 11));
-        let leap = svg(&review(day(2028, 12, 31), &MANY), Poster::Ring);
+        let sunburst = svg(&review(day(2026, 12, 20), &MANY), Poster::Sunburst);
+        assert_eq!((rays(&sunburst), dots(&sunburst)), (354, 11));
+        let leap = svg(&review(day(2028, 12, 31), &MANY), Poster::Sunburst);
         assert_eq!((rays(&leap), dots(&leap)), (366, 0));
 
-        // 航迹一周一道弧(每道三条 path:两层辉光各一条、实线一条)。截止日那一周不满 7 天时并进
+        // 轨道一周一道弧(每道三条 path:两层辉光各一条、实线一条)。截止日那一周不满 7 天时并进
         // 前一周:12 月 9 日是一周最后一天(第 49 周),12 月 10 日多出的一天并进去,仍是 49 道;
         // 12 月 20 日是 50 道,看去年整年(12 月 31 日单出一天)是 52 道
         let arcs = |through| {
-            let svg = svg(&review(through, &MANY), Poster::Wake);
+            let svg = svg(&review(through, &MANY), Poster::Orbit);
             art(&svg).matches("<path d=\"M").count() / 3
         };
         assert_eq!(arcs(day(2026, 12, 9)), 49);
@@ -912,18 +913,18 @@ mod tests {
         for poster in Poster::ALL {
             svg(&one, poster);
         }
-        let stream = svg(&one, Poster::Stream);
+        let flow = svg(&one, Poster::Flow);
         assert_eq!(
-            art(&stream).matches(r#"fill="url(#f"#).count(),
+            art(&flow).matches(r#"fill="url(#f"#).count(),
             1,
             "一家只有一条色带"
         );
-        assert!(!stream.contains("more<"), "一家不出 \"N more\"");
+        assert!(!flow.contains("more<"), "一家不出 \"N more\"");
 
         let mut no_tokens = review(day(2026, 12, 20), &MANY);
         no_tokens.tokens = 0;
         no_tokens.agents.iter_mut().for_each(|a| a.tokens = 0);
-        assert!(svg(&no_tokens, Poster::Ring).contains(">prompts<"));
+        assert!(svg(&no_tokens, Poster::Sunburst).contains(">prompts<"));
 
         let empty = YearReview {
             year: 2026,
@@ -946,12 +947,12 @@ mod tests {
         assert_eq!(total(&weeks[20]), 10.0);
         assert_eq!(weeks[20][0] / weeks[20][1], 1.5);
 
-        // 画出来:每天 1 次、有一天 500 次,航迹其余各周的弧仍是最粗的那档(1.4 + 6.5)
+        // 画出来:每天 1 次、有一天 500 次,轨道其余各周的弧仍是最粗的那档(1.4 + 6.5)
         let mut r = review(day(2026, 12, 20), &MANY);
         r.daily_agents.iter_mut().for_each(|d| d.2 = 1);
         r.daily_agents[100].2 = 500;
-        let wake = svg(&r, Poster::Wake);
-        assert!(art(&wake).matches(r#"stroke-width="7.9""#).count() >= 48);
+        let orbit = svg(&r, Poster::Orbit);
+        assert!(art(&orbit).matches(r#"stroke-width="7.9""#).count() >= 48);
     }
 
     #[test]
@@ -970,16 +971,16 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_badge_is_square_and_has_no_wordmark() {
+    fn the_sunburst_badge_is_square_and_has_no_wordmark() {
         let r = review(day(2026, 12, 20), &MANY);
-        let svg = poster_svg(&r, Poster::Ring, &English, 1.0, false);
+        let svg = poster_svg(&r, Poster::Sunburst, &English, 1.0, false);
         usvg::Tree::from_str(&svg, &options()).unwrap();
         assert!(
             !svg.contains(">Wake<") && !svg.contains("<svg x="),
             "不带字标与图标"
         );
         assert!(svg.contains(">tokens in 2026<"), "圆心那句话留着");
-        let png = render_ring_badge(&r, &English, 100).unwrap();
+        let png = render_sunburst_badge(&r, &English, 100).unwrap();
         let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         assert_eq!((dim(16), dim(20)), (100, 100));
     }
@@ -1094,7 +1095,7 @@ mod tests {
             review(day(2026, 12, 20), &[AgentId::Codex]),
         ];
         for r in &cases {
-            let svg = svg(r, Poster::Stream);
+            let svg = svg(r, Poster::Flow);
             let mut paths = 0;
             for d in art(&svg).split(" d=\"").skip(1) {
                 let d = &d[..d.find('"').unwrap()];

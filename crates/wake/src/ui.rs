@@ -364,6 +364,22 @@ pub fn action_button(button: Button) -> Button {
         .rounded(RADIUS_BUTTON)
 }
 
+/// 一段文字按当前字体排出来多宽
+pub fn text_width(text: &str, size: Pixels, window: &Window) -> Pixels {
+    let run = window.text_style().to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), size, &[run], None)
+        .width
+}
+
+/// 只有文字的 `action_button` 有多宽:字按组件 Small 档的 0.875rem 排(外层的 text_size 管不到它,
+/// 见上),加两边的内边距与 1px 边
+pub fn action_button_width(label: &str, window: &Window) -> Pixels {
+    let size = gpui::rems(0.875).to_pixels(window.rem_size());
+    text_width(label, size, window) + SPACE_MD.get() * 2. + px(2.)
+}
+
 /// 快捷键标签
 pub const RADIUS_KBD: Zpx = Zpx(5.);
 /// 小胶囊 badge(项目名 / model / source / 各处计数共用)
@@ -504,7 +520,7 @@ const NOTIFICATION_PRIORITY: usize = 50;
 /// 关闭仍归 sentinel。升级到含 df1d07b2 的 gpui-component 后与那个补丁一起删
 ///
 /// 通知层延后到 dialog 之后画(`NOTIFICATION_PRIORITY`):dialog 是 deferred 的,按顺序排在
-/// 它后面的普通元素照样被它盖住——弹窗开着时弹的通知(年度总结的 Copy image / Save… /
+/// 它后面的普通元素照样被它盖住——弹窗开着时弹的通知(年度总结的 Copy image / Save image… /
 /// Share on X)原先右上角被弹窗压掉一截,字的下半截都看不见(2026-12-21 截图看到)
 pub fn overlay_layers(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
     let mask = window.has_active_dialog(cx).then(|| {
@@ -632,7 +648,7 @@ mod tests {
                 0,
             ),
             ("settings.rs", include_str!("settings.rs"), 2),
-            ("ui.rs", include_str!("ui.rs"), 1),
+            ("ui.rs", include_str!("ui.rs"), 2),
             ("ui_zoom.rs", include_str!("ui_zoom.rs"), 2),
             ("main.rs", include_str!("main.rs"), 0),
             ("theme.rs", include_str!("theme.rs"), 0),

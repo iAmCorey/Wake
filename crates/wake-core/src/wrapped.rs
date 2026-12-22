@@ -30,7 +30,7 @@ use crate::models::{local_ms, AgentId};
 use crate::text::{plural, thousands};
 
 mod poster;
-pub use poster::{render_poster, render_ring_badge, Poster, POSTER_HEIGHT, POSTER_WIDTH};
+pub use poster::{render_poster, render_sunburst_badge, Poster, POSTER_HEIGHT, POSTER_WIDTH};
 
 /// 一年的用量
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub struct AgentYear {
     pub tokens: i64,
 }
 
-/// 有活动的日子不到这么多天,三张海报都画不成样子(一圈几乎全是灰点、航迹只剩两三道弧、河流
+/// 有活动的日子不到这么多天,三张海报都画不成样子(一圈几乎全是灰点、轨道只剩两三道弧、河流
 /// 一根细线):弹窗只给卡片,首页与 Insights 的小图退回卡片缩略图(2026-12-21 用户定)
 pub const POSTER_MIN_DAYS: i64 = 30;
 
@@ -934,7 +934,7 @@ fn esc(s: &str) -> String {
     out
 }
 
-/// 存下来的文件名:卡片 `wake-2026.png`,海报 `wake-2026-ring.png` 等(wake-cli 与 app 共用)
+/// 存下来的文件名:卡片 `wake-2026.png`,海报 `wake-2026-sunburst.png` 等(wake-cli 与 app 共用)
 pub fn file_name(year: i32, poster: Option<Poster>) -> String {
     match poster {
         Some(poster) => format!("wake-{year}-{}.png", poster.slug()),
