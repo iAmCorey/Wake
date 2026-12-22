@@ -63,12 +63,20 @@ impl KiroV3Adapter {
         }
     }
 
-    fn parse(&self, r: &SessionFileRef, decode_images: bool) -> Result<(SessionMeta, Parsed)> {
+    /// 入库(`indexing`)与看正文共用。入库不解图片,session.json 读不出就报错(见 `read_sidecar`);
+    /// 看正文(详情页、导出、MCP)时它读不出只是缺标题与项目,消息和 seq 不靠它,正文照给。父会话的
+    /// 转录不在此列:读不出时子会话少了开头那句,seq 与索引错一位,两边都报错
+    fn parse(&self, r: &SessionFileRef, indexing: bool) -> Result<(SessionMeta, Parsed)> {
+        let decode_images = !indexing;
+        let sidecar = |dir: &Path| match read_sidecar(dir) {
+            Err(_) if !indexing => Ok(Sidecar::default()),
+            read => read,
+        };
         let path = Path::new(&r.file_path);
         if let Some(dir) = sub_parent_dir(path) {
             let (parsed, start) = parse_sub_session(dir, path, &r.native_id, decode_images)?;
             // 子代理没有自己的 session.json:项目与模型跟父会话,时间看它自己的消息
-            let parent = read_sidecar(dir)?;
+            let parent = sidecar(dir)?;
             let side = Sidecar {
                 cwd: parent.cwd,
                 model: parent.model,
@@ -80,7 +88,7 @@ impl KiroV3Adapter {
             return Ok((meta, parsed));
         }
         let dir = path.parent().unwrap_or(path);
-        let side = read_sidecar(dir)?;
+        let side = sidecar(dir)?;
         let mut parsed = parse_rows(path, Some(dir), decode_images)?;
         assign_seq(&mut parsed.messages);
         let placeholder = side.title == PLACEHOLDER_TITLE;
@@ -95,11 +103,61 @@ fn name_of(path: &Path) -> Option<&str> {
 }
 
 /// 会话目录:里面有 session.json(读不出报错)。没开口就关掉的会话只有它、没有 messages.jsonl,
-/// file_ref 会拒
+/// session_ref 会拒
 fn is_session_dir(dir: &Path) -> Result<bool> {
-    let file = dir.join(SESSION_FILE);
-    let stamp = file_stamp(&file).map_err(|e| unreadable(&file, e))?;
-    Ok(stamp.is_some())
+    Ok(stamp_of(&dir.join(SESSION_FILE))?.is_some())
+}
+
+/// `file_stamp`,读不出的错误带上路径
+fn stamp_of(file: &Path) -> Result<Option<(i64, i64)>> {
+    file_stamp(file).map_err(|e| unreadable(file, e))
+}
+
+/// 会话文件的引用(`file_ref` 与枚举共用):要存在、非空、所在会话有 session.json。哪一次读不出就带着
+/// 那次的错误回去——先当没有、再回头分辨读不读得出的话,两次之间恢复了就既没列出也没报错,会话被
+/// 当成磁盘上已删
+fn session_ref(path: &Path) -> Result<Option<SessionFileRef>> {
+    let sub_dir = sub_parent_dir(path);
+    let (file, dir, native_id) = match (sub_dir, name_of(path)) {
+        // 子代理的转录:文件名就是子会话 id
+        (Some(dir), _) => {
+            let id = path.file_stem().and_then(|stem| stem.to_str());
+            (path.to_path_buf(), dir, id.filter(|id| is_safe_id(id)))
+        }
+        (None, Some(name @ (MESSAGES_FILE | SESSION_FILE))) => {
+            let Some(dir) = path.parent() else {
+                return Ok(None);
+            };
+            // session.json 单独改了(改标题、换模型)也要重新解析:换成同会话的转录,
+            // 它的戳并进引用——全量扫描按引用判脏
+            let file = match name {
+                SESSION_FILE => path.with_file_name(MESSAGES_FILE),
+                _ => path.to_path_buf(),
+            };
+            (file, dir, name_of(dir))
+        }
+        _ => return Ok(None),
+    };
+    let Some(native_id) = native_id else {
+        return Ok(None);
+    };
+    let Some(sidecar) = stamp_of(&dir.join(SESSION_FILE))? else {
+        return Ok(None);
+    };
+    let Some((mut mtime_ms, mut size)) = stamp_of(&file)?.filter(|(_, size)| *size > 0) else {
+        return Ok(None);
+    };
+    if sub_dir.is_none() {
+        mtime_ms = mtime_ms.max(sidecar.0);
+        size += sidecar.1;
+    }
+    Ok(Some(SessionFileRef {
+        agent: AgentId::Kiro,
+        native_id: native_id.to_string(),
+        file_path: file.to_string_lossy().into_owned(),
+        mtime_ms,
+        size,
+    }))
 }
 
 /// 子会话 id 拼进路径前先过一道:只收 uuid 那样的字母、数字、`-`、`_`(id 来自转录内容与
@@ -150,6 +208,20 @@ fn session_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     }
     dirs.sort();
     Ok(dirs)
+}
+
+/// 根下(两层,同 `session_dirs`)认不认得出一个会话目录,找到即停。只用来判形状,读不出的跳过:
+/// 一个工作区读不出就不认领的话,整个自定义位置会退给 v2 实例,它把每个 messages.jsonl 都认成同一条
+/// 会话(Codex review 2026-12-22)
+fn has_session_dir(root: &Path) -> bool {
+    let list = |dir: &Path| {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path())
+    };
+    let is_session = |dir: &Path| is_session_dir(dir).unwrap_or(false);
+    list(root)
+        .filter(|path| name_of(path) != Some(V2_DIR))
+        .any(|path| is_session(&path) || list(&path).any(|child| is_session(&child)))
 }
 
 /// 子代理转录 `<会话>/sub-executions/<子会话 id>.jsonl` 所在的会话目录。纯路径计算
@@ -549,7 +621,9 @@ fn parse_sub_session(
     decode_images: bool,
 ) -> Result<(Parsed, Option<SubAgentStart>)> {
     let mut parsed = parse_rows(path, Some(session_dir), decode_images)?;
-    let start = find_sub_agent_start(session_dir, sub_id)?;
+    // 报错写明是父会话的转录:子会话自己的文件是好的
+    let start = find_sub_agent_start(session_dir, sub_id)
+        .map_err(|e| unreadable(&session_dir.join(MESSAGES_FILE), e))?;
     if let Some(start) = start.as_ref().filter(|s| !s.prompt.is_empty()) {
         parsed
             .messages
@@ -626,52 +700,22 @@ impl AgentAdapter for KiroV3Adapter {
     }
 
     fn list_session_files(&self) -> Result<Vec<SessionFileRef>> {
-        // 主文件判定(存在、非空、有 session.json、native_id)统一走 file_ref
         let mut refs = Vec::new();
         for dir in session_dirs(&self.root)? {
-            let mut files = vec![dir.join(MESSAGES_FILE)];
-            files.extend(sub_files(&dir)?);
-            for file in files {
-                match self.file_ref(&file) {
-                    Some(r) => refs.push(r),
-                    // file_ref 把读不出也当没有,在这里分开
-                    None => {
-                        file_stamp(&file).map_err(|e| unreadable(&file, e))?;
-                    }
-                }
+            refs.extend(session_ref(&dir.join(MESSAGES_FILE))?);
+            for file in sub_files(&dir)? {
+                refs.extend(session_ref(&file)?);
             }
         }
         Ok(refs)
     }
 
     fn file_ref(&self, path: &Path) -> Option<SessionFileRef> {
-        // 子代理的转录:文件名就是子会话 id
-        if let Some(dir) = sub_parent_dir(path) {
-            if !is_session_dir(dir).unwrap_or(false) || !is_safe_id(path.file_stem()?.to_str()?) {
-                return None;
-            }
-            return default_file_ref(AgentId::Kiro, path);
-        }
-        let messages = match name_of(path)? {
-            MESSAGES_FILE => path.to_path_buf(),
-            // session.json 单独改了(改标题、换模型)也要重新解析:换成同会话的转录,
-            // 它的戳并进引用——全量扫描按引用判脏
-            SESSION_FILE => path.with_file_name(MESSAGES_FILE),
-            _ => return None,
-        };
-        let dir = messages.parent()?;
-        let sidecar = dir.join(SESSION_FILE);
-        if !sidecar.is_file() {
-            return None;
-        }
-        let mut r = default_file_ref(AgentId::Kiro, &messages)?;
-        r.native_id = name_of(dir)?.to_string();
-        fold_stamp(&mut r, &sidecar);
-        Some(r)
+        session_ref(path).ok().flatten()
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, parsed) = self.parse(r, false)?;
+        let (meta, parsed) = self.parse(r, true)?;
         Ok(ParsedSession::derive(
             meta,
             &parsed.messages,
@@ -680,7 +724,7 @@ impl AgentAdapter for KiroV3Adapter {
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, parsed) = self.parse(r, true)?;
+        let (meta, parsed) = self.parse(r, false)?;
         Ok(ParsedTranscript {
             meta,
             sidechains: sidechains(Path::new(&r.file_path), &parsed.sub_agents),
@@ -735,7 +779,7 @@ impl AgentAdapter for KiroV3Adapter {
 
     /// v2 的形态(`cli` 目录本身,或里面有 `cli` / `sessions/cli`)照旧交给 kiro.rs 的实例:远程
     /// 挂载点 `.kiro/sessions/cli` 在同步落盘前就要按形状判给它。两代都有的 `~/.kiro` 因此也归 v2,
-    /// 只有 v3 会话目录的才归这里。读不出的不认领
+    /// 只有 v3 会话目录的才归这里(读不出的目录跳过,见 `has_session_dir`)
     fn claims_custom_root(&self, dir: &Path) -> bool {
         if name_of(dir) == Some(V2_DIR)
             || dir.join(V2_DIR).is_dir()
@@ -743,8 +787,7 @@ impl AgentAdapter for KiroV3Adapter {
         {
             return false;
         }
-        session_dirs(&Self::from_custom_dir(dir.to_path_buf()).root)
-            .is_ok_and(|dirs| !dirs.is_empty())
+        has_session_dir(&Self::from_custom_dir(dir.to_path_buf()).root)
     }
 
     fn with_custom_root(&self, dir: PathBuf) -> Box<dyn AgentAdapter> {

@@ -2617,9 +2617,20 @@ fn kiro_v3_parse_contract() {
     assert_eq!(adapter.session_paths(&c.meta), vec![sub.file_path.clone()]);
 }
 
+/// 拿掉这个文件或目录的权限跑 `f`,跑完还原、再交结果(断言留给调用方,失败了也已还原)。root 不受
+/// 权限位限制,照样读得出就不跑,给 None
+#[cfg(unix)]
+fn while_unreadable<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+    let before = fs::metadata(path).unwrap().permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = fs::File::open(path).is_err().then(f);
+    fs::set_permissions(path, before).unwrap();
+    result
+}
+
 /// 读不出不等于没有:工作区目录、会话目录或子代理目录列不出时整家报错(scanner 冻结这一轮),而不是
-/// 少列几条、被当成磁盘上已删;边车读不出时解析报错、下一轮再来,不存一条没有标题和项目的。根不在
-/// 仍是没有
+/// 少列几条、被当成磁盘上已删。根不在仍是没有
 #[cfg(unix)]
 #[test]
 fn kiro_v3_unreadable_directories_freeze_instead_of_vanishing() {
@@ -2633,11 +2644,7 @@ fn kiro_v3_unreadable_directories_freeze_instead_of_vanishing() {
     let ids = || -> Vec<String> { listed().unwrap().into_iter().map(|r| r.native_id).collect() };
     let all = [KIRO_V3_SESSION, KIRO_V3_SUB];
     assert_eq!(ids(), all);
-    let main = listed().unwrap().remove(0);
 
-    let chmod = |path: &Path, mode| {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    };
     let sessions = root.join("sessions");
     let workspace = sessions.join("0123456789abcdef");
     let session = workspace.join(KIRO_V3_SESSION);
@@ -2646,30 +2653,121 @@ fn kiro_v3_unreadable_directories_freeze_instead_of_vanishing() {
     fs::write(sessions.join(".DS_Store"), "x").unwrap();
     fs::write(workspace.join(".DS_Store"), "x").unwrap();
     for dir in [&sessions, &workspace, &session, &subs] {
-        chmod(dir, 0o000);
-        let blocked = listed();
-        let claimed = KiroV3Adapter::new().claims_custom_root(&root);
-        chmod(dir, 0o755);
+        let Some((blocked, claimed)) = while_unreadable(dir, || {
+            (listed(), KiroV3Adapter::new().claims_custom_root(&root))
+        }) else {
+            continue;
+        };
         // 报错里写着读不出的是哪里(界面只显示这一句)
         let error = blocked.expect_err("列不出时整家冻结").to_string();
         assert!(error.starts_with(dir.to_str().unwrap()), "{error}");
-        // 子代理目录不影响认不认得出会话;更上面的读不出就不认领
+        // 只有这一个会话:它读不出就没有 v3 的证据了;子代理目录不影响
         assert_eq!(claimed, dir == &subs, "{}", dir.display());
         assert_eq!(ids(), all, "权限恢复后照常列出");
     }
 
-    let sidecar = session.join("session.json");
-    chmod(&sidecar, 0o000);
-    let parsed = adapter.parse_session(&main);
-    chmod(&sidecar, 0o644);
-    assert!(parsed.is_err());
-    assert_eq!(
-        adapter.parse_session(&main).unwrap().meta.title,
-        "Kiro v3 QR session"
-    );
+    // 列得出名字、读不出元数据:报的是那个文件
+    let sub = subs.join(format!("{KIRO_V3_SUB}.jsonl"));
+    fs::set_permissions(&subs, fs::Permissions::from_mode(0o444)).unwrap();
+    let blocked = fs::metadata(&sub).is_err().then(listed);
+    fs::set_permissions(&subs, fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(blocked) = blocked {
+        let error = blocked.expect_err("读不出元数据也冻结").to_string();
+        assert!(error.starts_with(sub.to_str().unwrap()), "{error}");
+    }
 
     let missing = KiroV3Adapter::new().with_custom_root(tmp.path().join("missing"));
     assert!(missing.list_session_files().unwrap().is_empty());
+}
+
+/// session.json 读不出:入库报错、下一轮再来(不存一条没有标题和项目的),看正文照给,消息与 seq 和
+/// 读得出时一样。父会话的转录读不出时子会话两边都报错:少了开头那句派活的话,seq 会错一位
+#[cfg(unix)]
+#[test]
+fn kiro_v3_unreadable_sidecar_blocks_indexing_but_not_reading() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".kiro");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let adapter = KiroV3Adapter::new().with_custom_root(root.clone());
+    let refs = adapter.list_session_files().unwrap();
+    let [main, sub] = refs.as_slice() else {
+        panic!("样本里是一个会话加它的子代理");
+    };
+    let rows = |r: &SessionFileRef| {
+        let messages = adapter.parse_transcript(r)?.mainline;
+        let rows = messages.into_iter().map(|m| (m.seq, m.text));
+        anyhow::Ok(rows.collect::<Vec<_>>())
+    };
+    let session = Path::new(&main.file_path).parent().unwrap();
+
+    for r in [main, sub] {
+        let readable = rows(r).unwrap();
+        assert!(!readable.is_empty());
+        let Some((indexed, read, again)) = while_unreadable(&session.join("session.json"), || {
+            let again = adapter.list_session_files();
+            (adapter.parse_session(r), rows(r), again)
+        }) else {
+            return;
+        };
+        assert!(indexed.is_err(), "{}", r.native_id);
+        assert_eq!(read.unwrap(), readable, "{}", r.native_id);
+        assert_eq!(again.unwrap().len(), 2, "读不出内容不影响列出");
+        let title = adapter.parse_session(r).unwrap().meta.title;
+        assert_ne!(title, UNTITLED, "恢复后照常入库");
+    }
+
+    let (indexed, read) = while_unreadable(Path::new(&main.file_path), || {
+        (adapter.parse_session(sub), rows(sub))
+    })
+    .expect("上面确认过权限位管用");
+    assert!(indexed.is_err());
+    let error = read.expect_err("seq 会错位,不给").to_string();
+    assert!(error.starts_with(&main.file_path), "{error}");
+}
+
+/// 自定义位置里有一个工作区读不出,别的工作区认得出 v3 会话,就仍由 v3 实例来:退给 v2 的话每个
+/// messages.jsonl 都成了同一条会话。读不出的那一轮冻结,恢复后都列得出
+#[cfg(unix)]
+#[test]
+fn kiro_v3_custom_root_survives_one_unreadable_workspace() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kiro-backup");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let sessions = root.join("sessions");
+    let other_id = "sess_77777777-aaaa-bbbb-cccc-000000000007";
+    let template = sessions.join("0123456789abcdef").join(KIRO_V3_SESSION);
+    // 两边各挡一次:先列到的是哪个由文件系统定
+    let workspaces = [
+        sessions.join("0123456789abcdef"),
+        sessions.join("fedcba9876543210"),
+    ];
+    let other = workspaces[1].join(other_id);
+    fs::create_dir_all(&other).unwrap();
+    for name in ["session.json", "messages.jsonl"] {
+        fs::copy(template.join(name), other.join(name)).unwrap();
+    }
+    for workspace in &workspaces {
+        let Some((adapter, blocked)) = while_unreadable(workspace, || {
+            let adapter =
+                wake_core::adapters::create_adapters_with(&[(AgentId::Kiro, root.clone())], &[])
+                    .pop()
+                    .expect("自定义实例");
+            let blocked = adapter.list_session_files();
+            (adapter, blocked)
+        }) else {
+            return;
+        };
+        assert!(blocked.is_err(), "全量枚举仍然严格");
+        let ids: Vec<String> = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.native_id)
+            .collect();
+        assert_eq!(ids, [KIRO_V3_SESSION, KIRO_V3_SUB, other_id]);
+    }
 }
 
 /// 自定义 location 与远程挂载点按形状交给对的那一代:只有 v3 会话目录的归 v3;v2 的形态
@@ -6375,7 +6473,6 @@ fn doubao_work_assignments_reach_the_ref() {
 #[cfg(unix)]
 #[test]
 fn doubao_work_unreadable_sessions_freeze_instead_of_vanishing() {
-    use std::os::unix::fs::PermissionsExt;
     setup();
     let tmp = tempfile::tempdir().unwrap();
     common::copy_tree(&fixture("doubao/Default"), &tmp.path().join("Default"));
@@ -6387,10 +6484,11 @@ fn doubao_work_unreadable_sessions_freeze_instead_of_vanishing() {
         .nth(3)
         .unwrap()
         .to_path_buf();
-    fs::set_permissions(&agents, fs::Permissions::from_mode(0o000)).unwrap();
-    let listed = adapter.list_session_files();
-    let links = adapter.parent_links();
-    fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
+    let Some((listed, links)) = while_unreadable(&agents, || {
+        (adapter.list_session_files(), adapter.parent_links())
+    }) else {
+        return;
+    };
     assert!(listed.is_err(), "列不出的会话让这一家冻结,不是从列表里消失");
     assert!(links.is_none());
 }
