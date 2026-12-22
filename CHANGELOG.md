@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.1] — 2026-12-22
 
 - New: Share on X from the year in review: Wake copies the picture and opens a new post for you to paste it into
 - Fix: Messages such as "Image copied" are no longer partly hidden behind an open dialog
