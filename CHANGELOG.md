@@ -4,7 +4,7 @@
 
 - New: Kiro CLI 3 and Kiro IDE sessions, with sub-agents listed under the session that started them (#94, thanks @0x1301FDF)
 - New: Open In resumes Kiro sessions with `kiro-cli` (#94, thanks @0x1301FDF)
-- New: Open In → Rex on macOS (#94, thanks @0x1301FDF)
+- New: Open In → Rex on macOS (#94, #95, thanks @0x1301FDF)
 - Update: The year in review styles are now called Sunburst, Orbit, Flow and Heatmap
 - Fix: Success messages such as "Image copied" now show a check mark on the left instead of a blank space
 
