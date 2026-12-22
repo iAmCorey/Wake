@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::ops::{Add, Mul, Neg, Sub};
 
 use gpui::{
-    div, px, AbsoluteLength, AnyElement, App, DefiniteLength, Div, FontWeight, Global, Hsla,
-    InteractiveElement as _, IntoElement, Length, MouseButton, ParentElement as _, Pixels,
+    deferred, div, px, AbsoluteLength, AnyElement, App, DefiniteLength, Div, FontWeight, Global,
+    Hsla, InteractiveElement as _, IntoElement, Length, MouseButton, ParentElement as _, Pixels,
     SharedString, Styled, Window, WindowId,
 };
 use gpui_component::{
@@ -491,6 +491,10 @@ fn rails_factor_at(rails: f32, viewport_width: f32, min_window: f32, factor: f32
         .max(1.)
 }
 
+/// 通知层的绘制优先级:高过 dialog(gpui-component 的 `10 + 层号`),低过弹出菜单与下拉
+/// (`POPUP_PRIORITY` = 100,弹窗里打开的菜单仍压在通知上面)
+const NOTIFICATION_PRIORITY: usize = 50;
+
 /// 窗口根节点内容之后的几层 overlay:遮罩、dialog、notification、点面板外关闭的 sentinel,
 /// 顺序即契约(遮罩在 dialog 之下;sentinel 必须在 dialog 层之后,才能盖在它的 occlude 层上面)。
 ///
@@ -498,6 +502,10 @@ fn rails_factor_at(rails: f32, viewport_width: f32, min_window: f32, factor: f32
 /// 点遮罩关不掉同一个病),压根画不出来,所以弹窗开着时这里补一层整窗的 `theme.overlay`
 /// (用户 2026-12-17 要 ⌘K 打开时有遮罩;所有弹窗一起有)。不挂监听器,不挡鼠标,点面板外
 /// 关闭仍归 sentinel。升级到含 df1d07b2 的 gpui-component 后与那个补丁一起删
+///
+/// 通知层延后到 dialog 之后画(`NOTIFICATION_PRIORITY`):dialog 是 deferred 的,按顺序排在
+/// 它后面的普通元素照样被它盖住——弹窗开着时弹的通知(年度总结的 Copy image / Save… /
+/// Share on X)原先右上角被弹窗压掉一截,字的下半截都看不见(2026-12-21 截图看到)
 pub fn overlay_layers(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
     let mask = window.has_active_dialog(cx).then(|| {
         div()
@@ -507,8 +515,11 @@ pub fn overlay_layers(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
             .into_any_element()
     });
     let dialogs = Root::render_dialog_layer(window, cx).map(IntoElement::into_any_element);
-    let notifications =
-        Root::render_notification_layer(window, cx).map(IntoElement::into_any_element);
+    let notifications = Root::render_notification_layer(window, cx).map(|layer| {
+        deferred(layer)
+            .with_priority(NOTIFICATION_PRIORITY)
+            .into_any_element()
+    });
     let id = window.window_handle().window_id();
     let sentinel = cx
         .default_global::<ClosableDialogs>()

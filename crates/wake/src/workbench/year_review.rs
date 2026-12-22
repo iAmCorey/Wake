@@ -5,8 +5,8 @@
 //!   prefs),点开看过不算点掉;
 //! - Insights 内容列最上面的横幅(右端 Open):不带叉,首页卡片点掉后从这里找回;
 //! - 弹窗:预览区、下面一排样式缩略图(Ring / Wake / Stream 三张竖版海报与横版卡片,默认 Ring、
-//!   记住上次选的)、Copy image / Save…。四种都只有深底。活动的天数不到 30 时只给卡片,两处入口的
-//!   小图也退回卡片缩略图(平时是年轮海报中间那一块)。
+//!   记住上次选的)、Copy image / Save… / Share on X。四种都只有深底。活动的天数不到 30 时只给
+//!   卡片,两处入口的小图也退回卡片缩略图(平时是年轮海报中间那一块)。
 //!
 //! 都只在 12 月与次年 1 月出现(`wrapped::season_year`)。图上的字跟界面语言(`LocalWords`)
 
@@ -35,6 +35,16 @@ const THUMB_W: f32 = 89.;
 const THUMB_H: f32 = 50.;
 /// 点掉首页卡片的那一年(Store 的 prefs KV)
 const DISMISSED_KEY: &str = "year_review.dismissed";
+/// Share on X 打开的发帖页(文字经 `text=` 预先填好)
+const POST_INTENT: &str = "https://x.com/intent/post?text=";
+/// 发帖文字末尾空一行接的链接
+const POST_LINK: &str = "https://wake.cool";
+/// 发帖文字里原样留下的:字母数字与 `-._~`(RFC 3986 的 unreserved),其余按 UTF-8 百分号编码
+const POST_TEXT_KEEP: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 /// 两次开算之间至少隔这么久。索引一变(刷新、远程同步收工、增删数据源,也包括监听到会话文件有
 /// 写入)年度数据就旧了,但它要读整张 messages 表与输入历史,不跟着每一次变化重算;算失败了也隔
 /// 这么久再试。工作台每分钟至少 render 一次(`_calendar_task`),到点了总会接上
@@ -67,6 +77,14 @@ pub(super) struct YearReviewState {
 /// 按 2 倍屏、当前缩放画多少像素宽(gpui 把大图缩很小会起锯齿)。入口小图与弹窗共用
 fn pixels(design: f32) -> u32 {
     (design * 2. * crate::ui_zoom::factor()).round() as u32
+}
+
+/// X 的发帖页,文字预先填好:`sentence` 是界面语言的那一句(调用方已把年份填进去),空一行接
+/// `POST_LINK`。文字固定、**不带用户的任何数字**——进了网址就等于发给了外部服务
+fn post_url(sentence: &str) -> String {
+    let text = format!("{sentence}\n\n{POST_LINK}");
+    let text = percent_encoding::utf8_percent_encode(&text, POST_TEXT_KEEP);
+    format!("{POST_INTENT}{text}")
 }
 
 /// 画好的 PNG 在后台就解成 gpui 的图(解码要把整张图哈希一遍,别放在 UI 线程)
@@ -474,10 +492,10 @@ impl Shot {
     }
 }
 
-/// 弹窗:上面预览区,下面一排四个样式的缩略图,右边 Copy image、Save…。图都在后台画、一次一张、
-/// 画过的留着:先画选中样式的预览,再画四张缩略图,再画选中样式要分享的整张(Copy / Save 用它),
-/// 最后把别的样式的预览也备好,切过去不用等。有活动的日子不到 `wrapped::POSTER_MIN_DAYS`
-/// 天时只有卡片:没有样式那一排,记住的样式不生效也不改写
+/// 弹窗:上面预览区,下面一排四个样式的缩略图,右边 Copy image、Save…、Share on X。图都在后台画、
+/// 一次一张、画过的留着:先画选中样式的预览,再画四张缩略图,再画选中样式要分享的整张(三个按钮
+/// 都等它),最后把别的样式的预览也备好,切过去不用等。有活动的日子不到
+/// `wrapped::POSTER_MIN_DAYS` 天时只有卡片:没有样式那一排,记住的样式不生效也不改写
 struct YearReviewDialog {
     year: i32,
     store: Arc<Store>,
@@ -630,12 +648,36 @@ impl YearReviewDialog {
         cx.notify();
     }
 
-    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 把要分享的整张拷进剪贴板;还没画好(或画失败了)就什么都不做,返回 false
+    fn put_on_clipboard(&self, cx: &mut Context<Self>) -> bool {
         let Some(image) = self.images.get(&self.full()) else {
-            return;
+            return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_image(image));
-        window.push_notification(Notification::success(t("Image copied")), cx);
+        true
+    }
+
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.put_on_clipboard(cx) {
+            window.push_notification(Notification::success(t("Image copied")), cx);
+        }
+    }
+
+    /// 拷图(同 Copy image)→ 提示 → 用系统浏览器打开 X 的发帖页。提示在打开浏览器之前弹:
+    /// Wake 随后失焦,gpui-component 的通知在窗口失活时停表,用户切回来时提示还在、再过 5 秒
+    /// 自己收起
+    fn share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.put_on_clipboard(cx) {
+            return;
+        }
+        window.push_notification(
+            Notification::success(t("Image copied. Paste it into your post.")),
+            cx,
+        );
+        cx.open_url(&post_url(&crate::tf!(
+            "My {} AI Wrapped, made with Wake.",
+            self.year
+        )));
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -767,7 +809,7 @@ impl Render for YearReviewDialog {
             .bg(accents.stage)
             .child(shown);
 
-        // 右边:拷贝与存储
+        // 右边:拷贝、存储、分享到 X(一排只有一个主按钮)。三个都等要分享的整张画好
         let ready = self.images.contains_key(&self.full());
         // 有样式那一排时,按钮底下留 20(与缩略图的中线对齐,同示意稿)
         let posters = self.posters();
@@ -782,10 +824,16 @@ impl Render for YearReviewDialog {
                     .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
             )
             .child(
-                action_button(Button::new("year-review-save").primary())
+                action_button(Button::new("year-review-save").outline())
                     .label(t("Save…"))
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
+            .child(
+                action_button(Button::new("year-review-share").primary())
+                    .label(t("Share on X"))
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, window, cx| this.share(window, cx))),
             );
         // 天数不够画海报时没有样式那一排,只有卡片
         let choices = h_flex().gap(zpx(12.)).items_end().when(posters, |row| {
@@ -867,5 +915,63 @@ impl CardWords for LocalWords {
             Some(tag) if tag.starts_with("zh") => Numbers::Chinese,
             _ => Numbers::Western,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::post_url;
+    use std::collections::HashMap;
+
+    const INTENT: &str = "https://x.com/intent/post?text=";
+    const LINK: &str = "%0A%0Ahttps%3A%2F%2Fwake.cool";
+
+    /// 发帖文字的英文 key 与中文译文(从语言包里读,不经全局的当前语言)
+    fn sentence(zh: bool, year: i32) -> String {
+        let key = "My {} AI Wrapped, made with Wake.";
+        let template = match zh {
+            true => {
+                let table: HashMap<String, String> =
+                    serde_json::from_str(include_str!("../../locales/zh-Hans.json")).unwrap();
+                table[key].clone()
+            }
+            false => key.to_string(),
+        };
+        template.replace("{}", &year.to_string())
+    }
+
+    #[test]
+    fn post_on_x_fills_in_the_sentence_and_the_link() {
+        assert_eq!(
+            post_url(&sentence(false, 2026)),
+            format!("{INTENT}My%202026%20AI%20Wrapped%2C%20made%20with%20Wake.{LINK}"),
+        );
+        // 中文:每个字按 UTF-8 编码,全角逗号句号也是;年份跟着弹窗那一年
+        assert_eq!(
+            post_url(&sentence(true, 2025)),
+            format!(
+                "{INTENT}%E6%88%91%E7%9A%84%202025%20AI%20%E5%B9%B4%E5%BA%A6%E6%80%BB%E7%BB%93\
+                 %EF%BC%8C%E7%94%A8%20Wake%20%E7%94%9F%E6%88%90%E3%80%82{LINK}"
+            ),
+        );
+    }
+
+    #[test]
+    fn post_on_x_encodes_whatever_means_something_in_a_url() {
+        // 空格、换行、逗号与 & # % = + ? / 都编码,只留字母数字与 -._~
+        assert_eq!(
+            post_url("a&b=c#d%e+f?g/h, -._~\ni"),
+            format!("{INTENT}a%26b%3Dc%23d%25e%2Bf%3Fg%2Fh%2C%20-._~%0Ai{LINK}"),
+        );
+        // 解回来是原文,后面空一行接链接
+        let url = post_url(&sentence(true, 2026));
+        let text = percent_encoding::percent_decode_str(&url[INTENT.len()..])
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(
+            text,
+            "我的 2026 AI 年度总结，用 Wake 生成。\n\nhttps://wake.cool"
+        );
+        assert!(!url[INTENT.len()..].contains(['&', '#', ' ', '\n', ',', '+', '?']));
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- New: Share on X from the year in review: Wake copies the picture and opens a new post for you to paste it into
+- Fix: Messages such as "Image copied" are no longer partly hidden behind an open dialog
+
 ## [0.11.0] — 2026-12-21
 
 - New: In December and January, Wake turns your year with AI into an image to share: your tokens, sessions, active days, longest streak, top model and each agent's share. Pick one of three posters drawn from your days (Ring, Wake and Stream) or a card with a heatmap of the year, then copy or save it. Open it from the card on the empty Sessions page or from Insights. It's made on your computer and nothing is uploaded; `wake-cli wrapped` saves the card from the terminal
