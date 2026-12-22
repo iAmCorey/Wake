@@ -37,8 +37,8 @@ pub enum TerminalApp {
     ITerm,
     Warp,
     Ghostty,
-    /// Rex(bundle id com.superlogical.rex):终端复用器,它的命令行 `rex run` 在 app 正显示的
-    /// session 里开一个新窗口跑命令(见 launch_rex)
+    /// Rex(bundle id com.superlogical.rex):终端复用器。新开一个标签页,把命令输进里面的 shell
+    /// (见 launch_rex)
     Rex,
     /// 用户自己的 agent 宿主 app:roster 内走 kooky://resume 深链,
     /// 名单外经 kooky-cli 哑管道传命令文本(见 launch_kooky)。
@@ -426,31 +426,341 @@ fn rex_cli_path() -> Option<PathBuf> {
     bundled.is_file().then_some(bundled)
 }
 
-/// Rex:命令行 `rex run` 在 app 正显示的 session 里开一个新窗口跑这条命令,跑完就返回(实测
-/// rex 1.0.1:不在 Rex 的终端里调也认得出 app 正显示哪个 session)。命令行整条作为一个参数交给
-/// `/bin/sh -c`(它自己带着 `cd <项目> &&`),不经 AppleScript 转义,也不用给 Wake 开"自动化"权限。
-/// `--interactive` 让 Rex 像在它里面开的 shell 一样读 ~/.zshrc 一类(nvm 装的 node 在那里进
-/// PATH),`--keep-open` 让 agent 退出后输出还留在屏幕上。先按 bundle id 把 app 叫到前台,没开着
-/// 就启动它
+/// 调 `rex` 命令行:成功给 stdout,失败把 stderr 带进错误。Rex 的说法:会话(session)是侧边栏里的
+/// 一组标签页,命令行把标签页叫 window,标签页里的终端叫 block
+struct RexCli(PathBuf);
+
+/// 会话组里的一个标签页
+struct RexTab {
+    window: String,
+    block: String,
+}
+
+impl RexCli {
+    fn run(&self, args: &[&str]) -> anyhow::Result<String> {
+        let out = Command::new(&self.0).args(args).output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("rex {} failed: {}", args.first().unwrap_or(&""), err.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn json(&self, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_str(&self.run(args)?)?)
+    }
+
+    /// 全部会话组的 id;读不出给空
+    fn sessions(&self) -> Vec<String> {
+        let Ok(v) = self.json(&["ls", "--json"]) else {
+            return Vec::new();
+        };
+        v["sessions"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s["session_id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn tabs(&self, sid: &str) -> anyhow::Result<Vec<RexTab>> {
+        let v = self.json(&["session", "inspect", sid, "--json"])?;
+        Ok(v["windows"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|w| {
+                        Some(RexTab {
+                            window: w["window_id"].as_str()?.to_string(),
+                            block: w["focused_block_id"].as_str()?.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Rex 启动时自己建的那种会话组:这次调用开始之后才建、只有一个标签页、里面是空闲的 shell
+    fn is_fresh_shell(&self, sid: &str, since_ms: u64) -> bool {
+        if rex_id_created_ms(sid).is_none_or(|ms| ms < since_ms) {
+            return false;
+        }
+        let Ok(tabs) = self.tabs(sid) else {
+            return false;
+        };
+        let [tab] = tabs.as_slice() else {
+            return false;
+        };
+        let label = self.json(&["block", "inspect", tab.block.as_str(), "--json"]);
+        if label
+            .ok()
+            .as_ref()
+            .and_then(|v| v["block"]["label"].as_str())
+            != Some("shell")
+        {
+            return false;
+        }
+        let process = self.json(&["block", "call", "-b", tab.block.as_str(), "process"]);
+        process
+            .ok()
+            .as_ref()
+            .and_then(|v| v["foreground"]["name"].as_str())
+            .is_some_and(is_shell_name)
+    }
+
+    /// 在会话组里开一个新标签页:让 app 执行 New Tab(与 ⌘T 一样,新标签页显示在前台),按前后的
+    /// 标签页列表找到它;app 没开出来(没有自动化权限、显示的不是这个组)就用命令行补一个,
+    /// 绝不往已有的标签页里输入
+    fn new_tab_in(&self, sid: &str, cwd: &str) -> anyhow::Result<RexTab> {
+        let before: Vec<String> = self.tabs(sid)?.into_iter().map(|t| t.window).collect();
+        rex_tell(&["activate", "perform \"client.tab.new\""]);
+        if let Some(tab) = self
+            .tabs(sid)?
+            .into_iter()
+            .find(|t| !before.contains(&t.window))
+        {
+            return Ok(tab);
+        }
+        let v = self.json(&["window", "new", "-s", sid, "-c", cwd, "--json"])?;
+        match (v["window_id"].as_str(), v["block_ids"][0].as_str()) {
+            (Some(window), Some(block)) => Ok(RexTab {
+                window: window.to_string(),
+                block: block.to_string(),
+            }),
+            _ => anyhow::bail!("rex window new returned no tab"),
+        }
+    }
+
+    /// 把一行命令输进标签页的 shell 并回车。Rex 构建 2429 去掉过 `send --submit`,那时改成输入
+    /// 文本再按回车
+    fn type_line(&self, block: &str, line: &str) -> anyhow::Result<()> {
+        match self.run(&["send", "--submit", "-b", block, "--", line]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("unknown flag: --submit") => {
+                self.run(&["send", "-b", block, "--", line])?;
+                self.run(&["send-key", "-b", block, "enter"])?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Rex 的 id(`session:<UUIDv7>`)前 48 位是创建时刻的毫秒数
+fn rex_id_created_ms(id: &str) -> Option<u64> {
+    let hex: String = id
+        .rsplit(':')
+        .next()?
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    u64::from_str_radix(hex.get(..12)?, 16).ok()
+}
+
+fn is_shell_name(name: &str) -> bool {
+    matches!(name.trim_start_matches('-'), "zsh" | "bash" | "fish" | "sh")
+}
+
+/// 会话组 id 只会是 `session:` 加 UUID;拼进 AppleScript 之前过这一道
+fn is_rex_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-')
+}
+
+/// AppleScript 里会话组的 id 是 `<主机 id>/session:…`,命令行只认斜杠后面那段
+fn rex_session_of(script_id: &str) -> Option<String> {
+    let id = script_id.rsplit('/').next()?.trim();
+    is_rex_id(id).then(|| id.to_string())
+}
+
+/// 对 Rex 执行一段 AppleScript,成功给输出。要用户给 Wake 开"自动化"权限(Wake 驱动 Terminal、
+/// iTerm 也要),没开时一律失败、调用方退回命令行
+fn rex_tell(body: &[&str]) -> Option<String> {
+    let mut lines = vec![format!("tell application id \"{REX_BUNDLE_ID}\"")];
+    lines.extend(body.iter().map(|line| line.to_string()));
+    lines.push("end tell".to_string());
+    let out = osascript(&lines).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Rex 在不在跑。这句不给 app 发事件、不会启动它,也不要自动化权限;读不出按在跑算
+fn rex_app_running() -> bool {
+    let line = format!("application id \"{REX_BUNDLE_ID}\" is running");
+    osascript(&[line])
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "false")
+        .unwrap_or(true)
+}
+
+/// Rex 窗口正显示的会话组;没有窗口给 None
+fn rex_shown_session() -> Option<String> {
+    let id = rex_tell(&[
+        "set s to current session",
+        "if s is missing value then return \"\"",
+        "return id of s",
+    ])?;
+    rex_session_of(&id)
+}
+
+/// 让 Rex 显示这个会话组并到前台;app 还不认识这个组时给 false
+fn rex_show(sid: &str) -> bool {
+    if !is_rex_id(sid) {
+        return false;
+    }
+    let test = format!("if (id of s) ends with \"/{sid}\" then");
+    rex_tell(&[
+        "repeat with s in sessions",
+        test.as_str(),
+        "show s",
+        "activate",
+        "return \"ok\"",
+        "end if",
+        "end repeat",
+        "return \"\"",
+    ])
+    .as_deref()
+        == Some("ok")
+}
+
+/// Rex 上次聚焦的会话组,存在它的偏好里(`Workspace.lastFocusedSession`,JSON 数据
+/// `{"sessionID":"session:…"}`)
+fn rex_last_focused_session() -> Option<String> {
+    let out = Command::new("/usr/bin/defaults")
+        .args(["export", REX_BUNDLE_ID, "-"])
+        .output()
+        .ok()?;
+    last_focused_from_prefs(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn last_focused_from_prefs(xml: &str) -> Option<String> {
+    use base64::Engine as _;
+    let after = xml
+        .split("<key>Workspace.lastFocusedSession</key>")
+        .nth(1)?;
+    let data = after
+        .trim_start()
+        .strip_prefix("<data>")?
+        .split("</data>")
+        .next()?;
+    let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let sid = v["sessionID"].as_str()?;
+    is_rex_id(sid).then(|| sid.to_string())
+}
+
+fn sleep_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Rex:新开一个标签页,把命令(它自己带着 `cd <项目> &&`)输进里面的 shell 跑,命令结束后回到
+/// shell。做法照 Kiro Sessions(Tinycast 插件)里实测过的那套:
+/// - Rex 在显示某个会话组:让 app 在里面开新标签页。命令行开的标签页只在 server 那边变成当前
+///   标签,界面不会切过去(要切得打开 Rex 设置里默认关着的 Remote Control),所以不用 `rex run`
+/// - Rex 没在跑:启动它,等它自己建的那个只有空 shell 的会话组出现(一般一两秒,最多约 6 秒),
+///   直接用那个标签页。原先这里紧接着 `rex run`,app 还没连上、一个会话组都没有,就报
+///   "session target default not found: no sessions"
+/// - Rex 在跑但没有窗口:显示上次用的会话组再开标签页;一个会话组都没有就 `rex new` 建一个
+/// - 打开第一个窗口时 Rex 可能又多建一个空会话组并显示它:关掉它,再把我们的切回来
+///
+/// 命令前加一个空格:zsh 开着 hist_ignore_space(oh-my-zsh 默认开)时它不进历史
 fn launch_rex(command: &str) -> anyhow::Result<()> {
-    let Some(rex) = rex_cli_path() else {
+    // 按行输入:多出的行会在 shell 里各自执行
+    if command.contains(['\n', '\r']) {
+        anyhow::bail!("multi-line command");
+    }
+    let Some(cli) = rex_cli_path() else {
         anyhow::bail!("Rex's command-line tool `rex` wasn't found. Open Rex once to install it");
     };
-    let _ = Command::new("open").args(["-b", REX_BUNDLE_ID]).status();
-    let out = Command::new(rex)
-        .args([
-            "run",
-            "--interactive",
-            "--keep-open",
-            "--",
-            "/bin/sh",
-            "-c",
-            command,
-        ])
-        .output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("rex run failed: {}", err.trim());
+    let rex = RexCli(cli);
+    let home = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let started = now_ms.saturating_sub(1000);
+    // 先于启动 app 记下已有的会话组
+    let existing = rex.sessions();
+    let mut opening = !rex_app_running();
+    let mut sid = if opening {
+        // 启动 app,等它显示出会话组(或者 server 那边多出一个新的)
+        let _ = Command::new("open").args(["-b", REX_BUNDLE_ID]).status();
+        let mut found = None;
+        for _ in 0..40 {
+            found = rex_shown_session()
+                .or_else(|| rex.sessions().into_iter().find(|id| !existing.contains(id)));
+            if found.is_some() {
+                break;
+            }
+            sleep_ms(150);
+        }
+        found.unwrap_or_default()
+    } else {
+        rex_shown_session().unwrap_or_default()
+    };
+    let tab = if !sid.is_empty() && !existing.contains(&sid) && rex.is_fresh_shell(&sid, started) {
+        // Rex 刚启动时自己开的那个空 shell 标签页
+        let tab = rex.tabs(&sid)?.into_iter().next();
+        rex_show(&sid);
+        tab
+    } else if !sid.is_empty() {
+        Some(rex.new_tab_in(&sid, &home)?)
+    } else if let Some(first) = existing.first() {
+        opening = true;
+        sid = rex_last_focused_session()
+            .filter(|last| existing.contains(last))
+            .unwrap_or_else(|| first.clone());
+        rex_show(&sid);
+        for _ in 0..10 {
+            if rex_shown_session().as_deref() == Some(sid.as_str()) {
+                break;
+            }
+            sleep_ms(100);
+        }
+        Some(rex.new_tab_in(&sid, &home)?)
+    } else {
+        opening = true;
+        let created = rex.json(&["new", "-c", home.as_str(), "--json"])?;
+        sid = created["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let tab = rex.tabs(&sid)?.into_iter().next();
+        for _ in 0..20 {
+            if rex_show(&sid) {
+                break;
+            }
+            sleep_ms(100);
+        }
+        tab
+    };
+    let Some(tab) = tab else {
+        anyhow::bail!("Rex did not open a tab");
+    };
+    rex.type_line(&tab.block, &format!(" {command}"))?;
+    if opening {
+        for _ in 0..5 {
+            sleep_ms(200);
+            let stray = rex
+                .sessions()
+                .into_iter()
+                .find(|id| *id != sid && !existing.contains(id) && rex.is_fresh_shell(id, started));
+            if let Some(stray) = stray {
+                let _ = rex.run(&["kill", stray.as_str()]);
+                rex_show(&sid);
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -832,6 +1142,48 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn rex_ids_parse_like_the_app_writes_them() {
+        // UUIDv7:前 48 位是毫秒(实测 rex 1.1 的 `rex new --json`)
+        assert_eq!(
+            rex_id_created_ms("session:01a29c55-6f00-765e-8815-2e49accdf4f4"),
+            Some(1_797_919_174_400)
+        );
+        assert_eq!(rex_id_created_ms("session:"), None);
+        assert_eq!(rex_id_created_ms("session:zz"), None);
+        // AppleScript 的 id 带主机前缀
+        assert_eq!(
+            rex_session_of(
+                "A4D68E7A-8A6E-4C39-9D9D-CFFEA559A42C/session:01a29c4e-10bb-74fd-ba0c-22a7a2b57570"
+            )
+            .as_deref(),
+            Some("session:01a29c4e-10bb-74fd-ba0c-22a7a2b57570")
+        );
+        assert_eq!(rex_session_of(""), None);
+        // 拼进 AppleScript 的只能是 id 字符
+        assert!(!is_rex_id("session:x\" & quit"));
+        assert!(is_shell_name("-zsh"));
+        assert!(is_shell_name("bash"));
+        assert!(!is_shell_name("kiro-cli"));
+    }
+
+    #[test]
+    fn rex_last_focused_session_reads_the_prefs_export() {
+        let xml = "<dict>\n\t<key>Workspace.lastFocusedSession</key>\n\t<data>\n\t\
+                   eyJzZXNzaW9uSUQiOiJzZXNzaW9uOjAxYTI5YzRlLTEwYmItNzRmZC1iYTBjLTIyYTdh\n\t\
+                   MmI1NzU3MCJ9\n\t</data>\n</dict>";
+        assert_eq!(
+            last_focused_from_prefs(xml).as_deref(),
+            Some("session:01a29c4e-10bb-74fd-ba0c-22a7a2b57570")
+        );
+        assert_eq!(last_focused_from_prefs("<dict></dict>"), None);
+    }
+
+    #[test]
+    fn rex_refuses_multi_line_commands() {
+        assert!(launch_rex("echo a\necho b").is_err());
+    }
 
     #[test]
     fn uuid_gate_matches_desktop_handlers() {
