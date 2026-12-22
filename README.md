@@ -22,7 +22,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 - **One place for every session** — one list, filtered by project or agent, sub-agents under their parent, updated live as your agents write
 - **Full-text search** (⌘K / Ctrl+K) — every title and transcript, CJK and code (`useEffect(`) included; jumps straight to the match. Memory files and skills have their own tabs; press Tab to switch
 - **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting; session details in a side panel
-- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Kooky…) or in Claude / Codex Desktop, in the right project folder
+- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Rex, Kooky…) or in Claude / Codex Desktop, in the right project folder
 - **Manage** — star, pin, export to Markdown, hand a session to another agent, delete to the Trash
 - **Clean up** — find the sessions eating your disk and clear them out in one go
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
@@ -46,7 +46,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 | Cursor | `~/.cursor/projects/**/agent-transcripts` + Cursor's `state.vscdb` (IDE chats) | ✅ | ✅ |
 | OpenCode | `~/.local/share/opencode/opencode.db` | ✅ | — |
 | OpenCode 2 (`opencode2`) | `~/.local/share/opencode/{opencode.db,opencode-next.db}` | ✅ | — |
-| Kiro | `~/.kiro/sessions/cli` | ✅ | — |
+| Kiro | `~/.kiro/sessions/*/*/` (v3 engine, Kiro CLI 3.x and Kiro IDE) + `~/.kiro/sessions/cli` (v2 engine) | ✅ | — |
 | Gemini CLI | `~/.gemini/tmp/**/chats` | — | — |
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` | ✅ | — |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | ✅ | — |
@@ -75,6 +75,7 @@ Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respe
 
 - **Codex** — background threads (auto-review, `/review`, compaction) are skipped; `spawn_agent` sub-agents are listed under their parent
 - **Cursor** — chats are read from transcripts, or from Cursor's own database when there is no transcript
+- **Kiro** — sub-agents are listed under the session that started them, and a v2 session that Kiro moved to v3 under the same id is listed once. Open In resumes a session with `kiro-cli chat --resume-id`
 - **Craft Agents** — on a Claude connection, Wake shows the Craft session and hides the duplicate Claude Code copy
 - **Alma** — each chat shows the version you're looking at after editing or regenerating; when Alma runs Codex, Wake shows the Alma chat and hides the copies Codex saves
 - **Kilo Code** — the new extension, CLI and JetBrains plugin share `kilo.db`; tasks from the legacy extension are listed too
