@@ -82,7 +82,9 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function setUp(t) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'npm-wake-wrapped-test-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // The stand-in for the picture viewer is left running, as the real one is, with `out` as its
+  // folder: Windows refuses to delete that folder until it has exited
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const at = (...parts) => path.join(root, ...parts);
   for (const dir of ['home', 'out', 'release', 'crates/wake-core/assets/fonts']) mkdirSync(at(dir), { recursive: true });
   for (const dir of ['bin', 'lib', 'scripts', 'package.json']) cpSync(path.join(here, dir), at('npm/wake-wrapped', dir), { recursive: true });
