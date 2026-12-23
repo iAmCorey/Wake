@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.3] — 2026-12-23
 
 - New: Finch sessions are indexed from `~/.finch/pi/sessions`. Wake follows the conversation as it stands now, so answers you regenerated and prompts you edited aren't listed twice, and a session you branched inside Finch is listed under the original. No Open In, since Finch has no command line (#92, thanks @yangmingyuan380)
 - Fix: Long Antigravity replies and tool output are no longer cut off: Wake reads the full transcript when Antigravity keeps one (#91, thanks @humgent)
