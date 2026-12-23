@@ -308,6 +308,7 @@ pub fn stage_dir_fixtures(home: &Path) {
         ("codebuddy", ".workbuddy"),
         ("craft-agents", ".craft-agent"),
         ("droid", ".factory"),
+        ("finch", ".finch"),
     ] {
         copy_tree(&fixture(src), &home.join(dst));
     }

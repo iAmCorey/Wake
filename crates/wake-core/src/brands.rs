@@ -58,6 +58,7 @@ brands!(
     "alma",
     "droid",
     "droid-light",
+    "finch",
 );
 
 #[cfg(test)]

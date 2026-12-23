@@ -41,6 +41,7 @@ export const AGENTS: Agent[] = [
   { id: 'qwenwork', name: 'Qwen Work', icon: 'qwenwork', color: '#0B8A4C', where: '~/.qwenworkcn/projects' },
   { id: 'alma', name: 'Alma', icon: 'alma', color: '#A04000', where: 'alma/chat_threads.db' },
   { id: 'droid', name: 'Droid', icon: 'droid', light: true, color: '#2828BD', where: '~/.factory/sessions' },
+  { id: 'finch', name: 'Finch', icon: 'finch', color: '#1B9891', where: '~/.finch/pi/sessions' },
 ];
 
 export const AGENT_BY_ID = Object.fromEntries(AGENTS.map((a) => [a.id, a])) as Record<string, Agent>;

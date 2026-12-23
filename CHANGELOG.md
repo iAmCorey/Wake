@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- New: Finch sessions are indexed from `~/.finch/pi/sessions`. Wake follows the conversation as it stands now, so answers you regenerated and prompts you edited aren't listed twice, and a session you branched inside Finch is listed under the original. No Open In, since Finch has no command line (#92, thanks @yangmingyuan380)
 - Fix: The Resume button keeps its rounded corners when you hover over it (#96, thanks @jacobmichels)
 
 ## [0.11.2] — 2026-12-23

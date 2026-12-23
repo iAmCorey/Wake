@@ -366,7 +366,9 @@ fn user_dirs(agent: AgentId) -> Option<UserDirs> {
         | AgentId::Hermes
         | AgentId::Openclaw
         // `~/.factory/skills`(FACTORY_HOME_OVERRIDE 挪的是整个家目录,跟着 home 走)
-        | AgentId::Droid => FromHome("skills"),
+        | AgentId::Droid
+        // Finch 的用户级 skill 在 `~/.finch/skills`(手装的与小程序带的都在这里)
+        | AgentId::Finch => FromHome("skills"),
         // 每个工作区一个
         AgentId::CraftAgents => FromHome("workspaces/*/skills"),
         // 新版桌面端 / IDE、CLI,与旧版(本机还有)
@@ -420,6 +422,7 @@ fn project_dirs(agent: AgentId) -> &'static [&'static str] {
         AgentId::Alma => &[".alma/skills"],
         // 子目录里的 `<区域>/.factory/skills` 要等 Droid 看过那一块才加载,只列项目根这一处
         AgentId::Droid => &[".factory/skills"],
+        AgentId::Finch => &[".finch/skills"],
         AgentId::Openclaw
         | AgentId::CraftAgents
         | AgentId::Kimi
