@@ -1,6 +1,6 @@
 {
   "name": "wake-wrapped",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "Your year with coding agents, drawn as one image. One command, nothing to install, nothing uploaded.",
   "keywords": ["wrapped", "year in review", "claude code", "codex", "cursor", "coding agents", "cli"],
   "homepage": "https://wake.cool",

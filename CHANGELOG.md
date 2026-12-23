@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.2] — 2026-12-23
 
 - New: Kiro CLI 3 and Kiro IDE sessions, with sub-agents listed under the session that started them (#94, thanks @0x1301FDF)
 - New: Open In resumes Kiro sessions with `kiro-cli` (#94, thanks @0x1301FDF)
