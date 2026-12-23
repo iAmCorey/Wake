@@ -14,13 +14,14 @@ use std::sync::Arc;
 /// - `~/.gemini/antigravity-cli/conversation_summaries.db`:跨端的会话索引(WAL)。只有元数据
 ///   ——标题在 preview 列(title 列常空)、时间、workspace、父会话、会话所在的 app 数据目录
 ///   (`app_data_dir`,老库没有这一列);正文另存为加密 .pb,读不到。
-/// - `<app 数据目录>/brain/<id>/.system_generated/logs/transcript_full.jsonl`（以及精简版
-///   `transcript.jsonl`）:新版本写下的明文转录(桌面端 `~/.gemini/antigravity/brain`、IDE
+/// - `<app 数据目录>/brain/<id>/.system_generated/logs/transcript_full.jsonl`(以及精简版
+///   `transcript.jsonl`):新版本写下的明文转录(桌面端 `~/.gemini/antigravity/brain`、IDE
 ///   `~/.gemini/antigravity-ide/brain`、CLI `~/.gemini/antigravity-cli/brain`),用户贴图在同会话
 ///   的 `.user_uploaded/media_<毫秒>.<ext>`。两份 JSONL 结构一致,但精简版会把较长的正文、
 ///   思考和工具输出截断为 `<truncated N bytes>` 并记入 `truncated_fields`。
 ///   格式来自 PR #52(@iroha3)对桌面端与 IDE 真实数据的整理,CLI 那份由 PR #71(@dingtwo)
-///   用真实转录核过同一形态;本机的 brain 目录还没有转录,未经真机验证。
+///   用真实转录核过同一形态,完整版与精简版并存是 PR #91(@humgent)报的;本机的 brain 目录
+///   还没有转录,未经真机验证。
 ///
 /// 完整转录、精简转录与卡片都如实列出,同一会话的胜负交给 scanner 的副本裁决(`dedup_rank`:
 /// 完整转录 > 精简转录 > 卡片,前者读不出时逐级回退);转录的标题、工作区与来自哪一端仍以索引

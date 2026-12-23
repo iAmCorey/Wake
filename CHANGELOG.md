@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Fix: Long Antigravity replies and tool output are no longer cut off: Wake reads the full transcript when Antigravity keeps one (#91, thanks @humgent)
 - Fix: The Resume button keeps its rounded corners when you hover over it (#96, thanks @jacobmichels)
 
 ## [0.11.2] — 2026-12-23
