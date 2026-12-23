@@ -57,6 +57,9 @@ cp.spawn = (command, args, options) => {
     fs.copyFileSync(served(args.at(-1)), args[args.indexOf('--output') + 1]);
   } else if (['open', 'xdg-open', 'explorer.exe'].includes(command)) {
     log('open ' + args[0]);
+    // Not a process: the launcher leaves the viewer running, and Windows won't delete a
+    // folder (the test's own, afterwards) while a process started in it is alive
+    return Object.assign(new EventEmitter(), { unref() {} });
   } else {
     return spawn(command, args, options);
   }
@@ -82,9 +85,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function setUp(t) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'npm-wake-wrapped-test-')));
-  // The stand-in for the picture viewer is left running, as the real one is, with `out` as its
-  // folder: Windows refuses to delete that folder until it has exited
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const at = (...parts) => path.join(root, ...parts);
   for (const dir of ['home', 'out', 'release', 'crates/wake-core/assets/fonts']) mkdirSync(at(dir), { recursive: true });
   for (const dir of ['bin', 'lib', 'scripts', 'package.json']) cpSync(path.join(here, dir), at('npm/wake-wrapped', dir), { recursive: true });
