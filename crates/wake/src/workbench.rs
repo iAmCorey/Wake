@@ -7752,6 +7752,7 @@ impl Workbench {
                     t("Copy the SSH command that resumes this session on its host").into(),
                     cx,
                 )
+                .rounded(RADIUS_BUTTON)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.do_resume(terminal::ResumeTarget::CopySshCommand, false, window, cx);
                 }))
@@ -7796,6 +7797,7 @@ impl Workbench {
                 },
                 cx,
             )
+            .rounded_l(RADIUS_BUTTON)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(term) = current {
                     this.do_resume(terminal::ResumeTarget::App(term), false, window, cx);
@@ -7826,6 +7828,7 @@ impl Workbench {
                                 .active(accents.resume_hover),
                         )
                         .rounded(px(0.))
+                        .rounded_r(RADIUS_BUTTON)
                         .h(zpx(28.))
                         .w(zpx(22.))
                         .icon(icon("icons/chevron-down.svg").with_size(zpx(12.)))
@@ -10121,7 +10124,8 @@ fn section_header_row(
 }
 
 /// Resume 按钮的外壳:深浅两种模式都是浅底(用户 2026-12-17),高 28、圆角 6。边框画在最上面
-/// 一层、不占位,两段的点击区就是整整 28 高
+/// 一层、不占位,两段的点击区就是整整 28 高。gpui 的 `overflow_hidden` 只按矩形裁、不认圆角,
+/// 所以贴着外沿的段要自己圆外侧的角,不然段的底色(悬停时最明显)会把外壳的圆角填方
 fn resume_shell(children: Vec<AnyElement>, theme: &gpui_component::Theme) -> AnyElement {
     let accents = crate::theme::accents(theme.mode.is_dark());
     h_flex()
