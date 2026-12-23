@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.4] — 2026-12-23
 
 - New: Wake tells you before Claude Code deletes old sessions. A notice above the session list counts the sessions due in the next 7 days; open it to see which ones, and the one setting that keeps them longer (#80, thanks @yifengingit)
 
