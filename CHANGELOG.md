@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix: The Resume button keeps its rounded corners when you hover over it (#96, thanks @jacobmichels)
+
 ## [0.11.2] — 2026-12-23
 
 - New: Kiro CLI 3 and Kiro IDE sessions, with sub-agents listed under the session that started them (#94, thanks @0x1301FDF)
