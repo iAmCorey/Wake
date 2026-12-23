@@ -103,6 +103,13 @@ fn cli_raw_with(args: &[&str], with: impl FnOnce(&mut Command)) -> (String, Stri
     )
 }
 
+/// PNG 头(IHDR)里的宽高
+fn png_size(png: &[u8]) -> (u32, u32) {
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (dim(16), dim(20))
+}
+
 /// 冲着 fixture 库跑
 fn cli_run(args: &[&str]) -> (String, String, Option<i32>) {
     let db = env().db.to_str().expect("tmp path is utf-8");
@@ -502,18 +509,223 @@ fn wrapped_draws_the_year_into_this_folder() {
         "{text}"
     );
     let png = std::fs::read(out.path().join(format!("wake-{year}.png"))).expect("image written");
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
-    assert_eq!(
-        (dim(16), dim(20)),
-        (
-            wake_core::wrapped::CARD_WIDTH,
-            wake_core::wrapped::CARD_HEIGHT
-        ),
-        "IHDR 里的宽高"
-    );
+    assert_eq!(png_size(&png), wake_core::wrapped::Look::Heatmap.size());
     assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read(&env().db).unwrap(), before);
+}
+
+/// 一台从没装过 Wake 的机器:只有 Claude Code 的会话,到今天为止连着 `days` 天每天问一次。
+/// 时间按真实时钟给(`wrapped` 数的就是今年),家目录、临时目录、工作目录都是自己的
+struct Newcomer {
+    root: tempfile::TempDir,
+}
+
+impl Newcomer {
+    fn new(days: i64) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["home/.claude/projects/-tmp-demo", "tmp", "out"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let me = Self { root };
+        let today = chrono::Local::now().date_naive();
+        // 1 月画的是去年:从去年最后一天往回数
+        let last = chrono::NaiveDate::from_ymd_opt(Self::year(), 12, 31)
+            .unwrap()
+            .min(today);
+        for back in 0..days {
+            let id = format!("99999999-aaaa-bbbb-cccc-{back:012}");
+            // 刚过零点:今天那条不会晚于现在。有的时区在零点进夏令时(智利),那天没有零点这一小时,
+            // 取当天第一个有的整点
+            let day = last - chrono::Days::new(back as u64);
+            let when = (0..24)
+                .find_map(|hour| wake_core::models::local_ms(day.and_hms_opt(hour, 0, 1)?))
+                .unwrap();
+            let when = chrono::DateTime::from_timestamp_millis(when)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let line = |role: &str, n: u8, content: Value| {
+                json!({ "type": role, "sessionId": id, "uuid": format!("{id}-{n}"),
+                    "cwd": "/tmp/demo", "timestamp": when, "message": { "role": role, "content": content } })
+            };
+            let text = [
+                line("user", 1, json!("Draw the demo chart")),
+                line("assistant", 2, json!([{ "type": "text", "text": "Done." }])),
+            ]
+            .map(|l| format!("{l}\n"))
+            .concat();
+            let dir = me.dir("home/.claude/projects/-tmp-demo");
+            std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+        }
+        me
+    }
+
+    fn year() -> i32 {
+        wake_core::wrapped::default_year(chrono::Local::now().date_naive())
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// 让 `cmd` 在这台机器上跑
+    fn dress(&self, cmd: &mut Command) {
+        env(); // 清掉各家的 env 根覆盖,子进程继承
+        cmd.current_dir(self.dir("out"));
+        for var in ["HOME", "WAKE_HOME"] {
+            cmd.env(var, self.dir("home"));
+        }
+        for var in ["TMPDIR", "TMP", "TEMP"] {
+            cmd.env(var, self.dir("tmp"));
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (String, String, Option<i32>) {
+        cli_raw_with(args, |cmd| self.dress(cmd))
+    }
+
+    fn files(&self, dir: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir(dir))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Windows 的索引位置来自系统接口、不看环境变量,换不掉:那台机器上真有索引就没法扮新人
+    fn cannot_be_one() -> bool {
+        cfg!(windows) && !db::no_default_index()
+    }
+}
+
+/// 没有索引也能画:临时建一份、用完就删。家目录里除了 agent 自己的文件什么都没多,临时目录是空的
+#[test]
+fn wrapped_works_where_wake_never_ran() {
+    if Newcomer::cannot_be_one() {
+        return;
+    }
+    let year = Newcomer::year();
+    let me = Newcomer::new(30);
+    let (text, err, code) = me.run(&["wrapped"]);
+    assert_eq!((err.as_str(), code), ("", Some(0)));
+    assert!(
+        text.starts_with(&format!("Saved your {year} to ")),
+        "{text}"
+    );
+    // 启动脚本就是照这句的样子(年份、以 .png 结尾的路径、左括号)认出图在哪的
+    let sunburst = format!("wake-{year}-sunburst.png");
+    let tail = format!("{sunburst} (30 sessions across 30 days).\n");
+    assert!(text.ends_with(&tail), "{text}");
+    // 与正经建一份索引再画的分毫不差(临时的那份不存正文)
+    let drawn = |name: &str| std::fs::read(me.dir("out").join(name)).unwrap();
+    let picture = drawn(&sunburst);
+    let db = me.dir("real.db");
+    let db = db.to_str().unwrap();
+    assert_eq!(me.run(&["--db", db, "index"]).2, Some(0));
+    assert_eq!(me.run(&["--db", db, "wrapped"]), (text, err, code));
+    assert!(picture == drawn(&sunburst), "两张图不一样");
+    // 够画海报,默认年轮,同 app
+    assert_eq!(me.files("out"), [sunburst]);
+    assert_eq!(me.files("tmp"), Vec::<String>::new());
+    assert_eq!(me.files("home"), [".claude"]);
+
+    // 天数不够:没点名就安静地给热力图,点了名才说一句
+    let me = Newcomer::new(3);
+    let (_, err, code) = me.run(&["wrapped"]);
+    assert_eq!((err.as_str(), code), ("", Some(0)));
+    let (_, err, code) = me.run(&["wrapped", "--style", "orbit"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        err,
+        format!("wake-cli: orbit needs 30 active days and your {year} has 3, so this is heatmap\n")
+    );
+    assert_eq!(me.files("out"), [format!("wake-{year}.png")]);
+
+    // 什么都没找到:不画一张全是 0 的图
+    let me = Newcomer::new(0);
+    let (text, err, code) = me.run(&["wrapped"]);
+    assert_eq!((text.as_str(), code), ("", Some(1)));
+    assert!(err.contains("found no coding agent sessions"), "{err}");
+    assert_eq!(me.files("out"), Vec::<String>::new());
+    assert_eq!(me.files("tmp"), Vec::<String>::new());
+    assert_eq!(me.files("home"), [".claude"]);
+}
+
+/// `--db` 点名的库不在是路径写错了,不替他现建一份
+#[test]
+fn wrapped_still_refuses_a_named_index_that_is_missing() {
+    let me = Newcomer::new(1);
+    let missing = me.dir("nope.db");
+    let (_, err, code) = me.run(&["--db", missing.to_str().unwrap(), "wrapped"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("no Wake index at"), "{err}");
+    assert_eq!(me.files("out"), Vec::<String>::new());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn wrapped_draws_the_style_it_is_asked_for() {
+    use wake_core::wrapped::{file_name, Look};
+    let me = Newcomer::new(30);
+    let db = me.dir("wake.db");
+    let db = db.to_str().unwrap();
+    let (_, err, code) = me.run(&["--db", db, "index"]);
+    assert_eq!(code, Some(0), "{err}");
+    for look in Look::ALL {
+        let (text, err, code) = me.run(&["--db", db, "wrapped", "--style", look.slug()]);
+        assert_eq!((err.as_str(), code), ("", Some(0)));
+        let name = file_name(Newcomer::year(), look);
+        assert!(text.contains(&name), "{text}");
+        let png = std::fs::read(me.dir("out").join(name)).expect("image written");
+        assert_eq!(png_size(&png), look.size(), "{}", look.slug());
+    }
+}
+
+/// 画到一半按 Ctrl-C:临时索引里有全部会话的标题与路径,不能留在 /tmp 里
+#[cfg(unix)]
+#[test]
+fn an_interrupted_wrapped_leaves_nothing_behind() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::time::{Duration, Instant};
+    for (name, signal) in [("INT", 2), ("TERM", 15), ("KILL", 9)] {
+        // 会话多一些,信号到的时候还在扫
+        let me = Newcomer::new(300);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wake-cli"));
+        me.dress(&mut cmd);
+        let mut child = cmd
+            .arg("wrapped")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        // 等到库文件真的在写了
+        let writing = || {
+            me.files("tmp")
+                .first()
+                .is_some_and(|dir| !me.files(&format!("tmp/{dir}")).is_empty())
+        };
+        while !writing() {
+            assert!(start.elapsed() < Duration::from_secs(20), "没有建临时索引");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let kill = Command::new("kill")
+            // 发给整组:终端里的 Ctrl-C、agent 超时后的收尾都是这样
+            .args([format!("-{name}"), "--".into(), format!("-{}", child.id())])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(signal), "照旧是被信号结束的");
+        // 看守进程等它没了才动手
+        let gone = Instant::now();
+        while !me.files("tmp").is_empty() {
+            assert!(gone.elapsed() < Duration::from_secs(20), "{name}: 没有删掉");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(me.files("out"), Vec::<String>::new(), "{name}");
+    }
 }
 
 /// 一旦有人把 open_or_rebuild 摸进来,或者把 `index` 那道口子放宽到已存在的
@@ -926,6 +1138,20 @@ fn context_shows_where_each_agent_left_off_or_nothing() {
     assert_eq!((out.as_str(), code), ("", Some(0)));
     assert!(err.contains(ON_REQUEST_ENV), "{err}");
     assert_eq!(context_with(&project, Some("0")).0, text);
+}
+
+/// npm 包 `wake-wrapped` 按自己的版本号下载同版本 Release 里的 wake-cli:版本跟着 Wake 走
+/// (文件名与发版流程传上去的对不对得上,由 npm/wake-wrapped 自己的测试照 lib/builds.mjs 核对)
+#[test]
+fn the_npm_launcher_downloads_what_a_release_uploads() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
+    let package: Value = serde_json::from_str(&read("npm/wake-wrapped/package.json")).unwrap();
+    assert_eq!(package["version"], env!("CARGO_PKG_VERSION"));
+
+    // 启动脚本从 wake-cli 说的这句话里认出图在哪(两边的测试各自钉着这句的样子)
+    assert!(read("npm/wake-wrapped/bin/wake-wrapped.mjs")
+        .contains(r"/^Saved your (\d+) to (.+\.png) \(/m"));
 }
 
 /// 插件只是一层壳:清单、钩子、MCP 配置都指向仓库里真实存在的脚本,钩子调的是 `wake-cli

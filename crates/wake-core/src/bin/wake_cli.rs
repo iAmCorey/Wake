@@ -8,7 +8,7 @@
 //!   wake-cli index                    库不存在时建一次(见 scanner::build_index)
 //!   wake-cli refresh                  库已在、Wake 没开时增量刷一轮(见 scanner::refresh_index)
 //!   wake-cli context                  当前目录所在项目最近的会话,给 SessionStart 钩子
-//!   wake-cli wrapped                  这一年的总结画成一张图,存进当前目录(见 wrapped.rs)
+//!   wake-cli wrapped [--style NAME]   这一年的总结画成一张图,存进当前目录(见 wrapped.rs)
 //!   wake-cli --version | --help
 //!
 //! 输出就是 MCP 工具那份文本、一字不改(tests/cli.rs 逐字节卡),所以 docs 与
@@ -16,11 +16,12 @@
 //! 出码。查询一律只读打开索引(工具走 `mcp::open_index`;`setup` / `context` 不读会话
 //! 文件,直接 `Store::open_read_only`、不建 roster),**绝不 open_or_rebuild**;
 //! 写库的只有 `index` 与 `refresh` 两个子命令,都先拿 `db::IndexLock`——规矩与
-//! 理由在 `scanner::build_index` / `refresh_index`,别在这里复述或放宽。
+//! 理由在 `scanner::build_index` / `refresh_index`,别在这里复述或放宽。`wrapped` 在没有
+//! 索引的机器上建的是临时目录里的一份,用完就删(见 temp_index.rs)。
 //!
 //! **结果不许走 println!**:Rust 忽略 SIGPIPE,`wake-cli show K | head` 会让
 //! println! panic 成 101。所有输出统一经 cli::emit,BrokenPipe 由 write 收场。
-use std::io::{self, IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -28,6 +29,8 @@ use wake_core::cli::{self, Action, CliError, Report, Stream};
 use wake_core::db::{self, LockHolder, Store};
 use wake_core::mcp::{self, tools, Usage};
 use wake_core::scanner::{self, NullEvents, Outcome, ScanEvents, ScanProgress, Skip};
+use wake_core::temp_index::TempIndex;
+use wake_core::wrapped::{self, Look, YearReview};
 
 fn main() -> ExitCode {
     // args()(而非 args_os)对非 UTF-8 参数是 panic,退出码 101 —— Linux 上
@@ -59,7 +62,7 @@ fn main() -> ExitCode {
         Action::Index => write(index(&db_path(&inv.db))),
         Action::Refresh => write(refresh(&db_path(&inv.db))),
         Action::Context => context(&inv.db),
-        Action::Wrapped => wrapped(&inv.db),
+        Action::Wrapped { look } => wrapped(&inv.db, look),
         Action::Tool { tool, args } => run(&inv.db, tool, &args),
     }
 }
@@ -68,6 +71,15 @@ fn ok(text: String) -> Report {
     Report {
         stream: Stream::Stdout,
         text,
+        code: 0,
+    }
+}
+
+/// 顺带说一句、不算出错:走 stderr,退出码照旧是 0
+fn note(message: String) -> Report {
+    Report {
+        stream: Stream::Stderr,
+        text: format!("wake-cli: {message}"),
         code: 0,
     }
 }
@@ -98,14 +110,10 @@ fn context(db: &Option<PathBuf>) -> ExitCode {
     // 只在被要求时使用(#64):新会话开场什么都不加,与 wake-mcp 同一个开关、同一个判法。钩子把
     // stderr 丢掉,这句只有在终端里自己跑的人看得见
     if Usage::from_env() == Usage::OnRequest {
-        return write(Report {
-            stream: Stream::Stderr,
-            text: format!(
-                "wake-cli: {} is on, so new sessions get no context until you ask",
-                mcp::ON_REQUEST_ENV
-            ),
-            code: 0,
-        });
+        return write(note(format!(
+            "{} is on, so new sessions get no context until you ask",
+            mcp::ON_REQUEST_ENV
+        )));
     }
     let dir = match std::env::current_dir() {
         Ok(dir) => dir,
@@ -123,38 +131,62 @@ fn context(db: &Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// 这一年的总结画成一张图,存进当前目录的 `wake-<年>.png`(同名的覆盖——就是上次画的那张);
-/// 1 月画去年。补 Claude Code 的输入历史要知道它的 home,所以建 roster(同 `run`)。
-/// 不收旗标:深底的卡片、英文(wake-core 不做 i18n);界面语言与三张海报在 app 里
-fn wrapped(db: &Option<PathBuf>) -> ExitCode {
-    use wake_core::text::{plural, thousands};
-    use wake_core::wrapped::{self, English, CARD_WIDTH};
-    let (store, adapters) = match mcp::open_index(&db_path(db)) {
-        Ok(x) => x,
-        Err(e) => return write(refuse(e)),
-    };
+/// 这一年的总结画成一张图,存进当前目录(文件名是 `wrapped::file_name`;同名的覆盖——就是上次画的
+/// 那张);1 月画去年。补 Claude Code 的输入历史要知道它的 home,所以建 roster(同 `run`)。图上是
+/// 英文(wake-core 不做 i18n),界面语言在 app 里。
+///
+/// 没装过 Wake 的人也能跑:默认位置上没有索引就在临时目录里现建一份(`TempIndex`),数完就删、图还
+/// 没画它已经不在了。`--db` 点名的库不在照旧报错——那是路径写错了,不是没有索引
+fn wrapped(db: &Option<PathBuf>, asked: Option<Look>) -> ExitCode {
     let today = chrono::Local::now().date_naive();
     let year = wrapped::default_year(today);
-    let drawn = wrapped::year_review(&store, &adapters, year, today).and_then(|review| {
-        let png = wrapped::render_card(&review, &English, CARD_WIDTH)?;
-        let path = std::env::current_dir()?.join(format!("wake-{year}.png"));
-        save_beside(&path, &png)?;
-        Ok((review, path))
-    });
-    match drawn {
-        Ok((review, path)) => {
-            let (sessions, days) = (review.sessions, review.active_days());
-            write(ok(format!(
-                "Saved your {year} to {} ({} session{} across {} day{}).",
-                path.display(),
-                thousands(sessions),
-                plural(sessions),
-                thousands(days),
-                plural(days),
-            )))
+    let review = if db.is_none() && db::no_default_index() {
+        TempIndex::build(progress_events(&READING))
+            .and_then(|index| index.year_review(year, today))
+            .and_then(|review| {
+                // 刚把整台机器找了一遍,什么都没有:别给一张全是 0 的图。只有 agent 自己跑的活
+                // (定时任务、子代理)时会话与提问都是 0、token 不是,那张图有索引时画得出来
+                let empty = review.sessions == 0 && review.prompts == 0 && review.tokens == 0;
+                anyhow::ensure!(
+                    !empty,
+                    "found no coding agent sessions from {year} on this computer"
+                );
+                Ok(review)
+            })
+    } else {
+        match mcp::open_index(&db_path(db)) {
+            Ok((store, adapters)) => wrapped::year_review(&store, &adapters, year, today),
+            Err(e) => return write(refuse(e)),
         }
-        Err(e) => write(cli::report(Err(e.into()))),
+    };
+    let saved = review.and_then(|review| save_year(&review, asked));
+    write(cli::report(saved.map_err(Into::into)))
+}
+
+/// `wrapped` 的后一半:出图、存下来,返回说图在哪的那一句
+fn save_year(review: &YearReview, asked: Option<Look>) -> anyhow::Result<String> {
+    use wake_core::text::{plural, thousands};
+    let (year, sessions, days) = (review.year, review.sessions, review.active_days());
+    let look = review.look(asked.unwrap_or_default());
+    let png = look.render(review, &wrapped::English, look.size().0)?;
+    let path = std::env::current_dir()?.join(wrapped::file_name(year, look));
+    save_beside(&path, &png)?;
+    if let Some(asked) = asked.filter(|asked| *asked != look) {
+        let _ = write(note(format!(
+            "{} needs {} active days and your {year} has {days}, so this is {}",
+            asked.slug(),
+            wrapped::POSTER_MIN_DAYS,
+            look.slug()
+        )));
     }
+    Ok(format!(
+        "Saved your {year} to {} ({} session{} across {} day{}).",
+        path.display(),
+        thousands(sessions),
+        plural(sessions),
+        thousands(days),
+        plural(days),
+    ))
 }
 
 /// 先写进旁边一个新建的临时文件再改名成 `path`:画到一半被打断不留半张图。临时文件独占创建
@@ -194,7 +226,7 @@ fn save_beside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 建一次索引,然后说一句人话。建不建、凭什么敢建全在 `scanner::build_index`,
 /// 这里只剩措辞。场景是"装了 Wake 但从没启动过":skill 让 agent 跑这一条自救
 fn index(path: &Path) -> Report {
-    match scanner::build_index(path, progress_events()) {
+    match scanner::build_index(path, progress_events(&INDEXING)) {
         Ok(Outcome::Done(tally)) => cli::report(Ok(format!(
             "Indexed {tally} into {}.\n\
              Launch Wake to keep it current — it watches the agents' files while it runs. \
@@ -209,7 +241,7 @@ fn index(path: &Path) -> Report {
 
 /// 增量刷一轮已有的索引,然后说一句人话。刷不刷、凭什么敢刷全在 `scanner::refresh_index`
 fn refresh(path: &Path) -> Report {
-    match scanner::refresh_index(path, progress_events()) {
+    match scanner::refresh_index(path, progress_events(&INDEXING)) {
         Ok(Outcome::Done(tally)) => cli::report(Ok(format!(
             "Refreshed the index at {}: {tally}.",
             path.display()
@@ -267,21 +299,23 @@ fn busy_text(holder: &LockHolder) -> String {
 
 /// 进度只给终端看:扫描要几秒到几十秒,没有反馈像卡死;管道与 agent 调用时
 /// stderr 保持安静(它是诊断通道,tests/cli.rs 也这么断言)
-fn progress_events() -> &'static dyn ScanEvents {
+fn progress_events(line: &'static TtyProgress) -> &'static dyn ScanEvents {
     if io::stderr().is_terminal() {
-        &TtyProgress
+        line
     } else {
         &NullEvents
     }
 }
 
-/// `index` / `refresh` 在终端上的进度:格式在 `cli::progress_line`(有单测),这里只负责
-/// "写到 stderr"。写失败一律忽略——进度条不是结果;stderr 无缓冲,不需要 flush
-struct TtyProgress;
+/// 终端上的进度:格式在 `cli::progress_line` / `reading_line`(有单测),这里只负责"写到 stderr"。写失败一律忽略——进度条不是结果;stderr 无缓冲,不需要 flush
+struct TtyProgress(fn(&ScanProgress, &mut dyn Write) -> io::Result<()>);
+
+static INDEXING: TtyProgress = TtyProgress(cli::progress_line);
+static READING: TtyProgress = TtyProgress(cli::reading_line);
 
 impl ScanEvents for TtyProgress {
     fn on_progress(&self, p: &ScanProgress) {
-        let _ = cli::progress_line(p, &mut io::stderr().lock());
+        let _ = (self.0)(p, &mut io::stderr().lock());
     }
     fn on_sessions_changed(&self) {}
 }

@@ -31,15 +31,6 @@ pub enum Poster {
 
 impl Poster {
     pub const ALL: [Poster; 3] = [Poster::Sunburst, Poster::Orbit, Poster::Flow];
-
-    /// 存储时文件名里的那段:`wake-2026-sunburst.png`
-    pub fn slug(self) -> &'static str {
-        match self {
-            Poster::Sunburst => "sunburst",
-            Poster::Orbit => "orbit",
-            Poster::Flow => "flow",
-        }
-    }
 }
 
 const BG: &str = "#121216";

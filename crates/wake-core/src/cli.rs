@@ -18,6 +18,7 @@ use crate::mcp::tools;
 use crate::models::AgentId;
 use crate::scanner::ScanProgress;
 use crate::services::terminal::sh_quote;
+use crate::wrapped::Look;
 
 // ---------------------------------------------------------------- 命令表
 
@@ -38,12 +39,13 @@ pub enum Arity {
 pub struct FlagSpec {
     /// 含前导 `--`
     pub long: &'static str,
-    /// MCP 工具的参数名,必须与 inputSchema 的 property 同名(单测卡)
+    /// MCP 工具的参数名,必须与 inputSchema 的 property 同名(单测卡);PLAIN 的旗标不是工具参数,
+    /// 只是解析结果里的键
     pub key: &'static str,
     pub arity: Arity,
     /// 帮助里的值占位符;Switch 用 ""
     pub placeholder: &'static str,
-    /// 帮助里的说明。**不写默认值/取值区间的数字**——那些由 definitions() 现渲染
+    /// 帮助里的说明。工具的旗标**不写默认值/取值区间的数字**——那些由 definitions() 现渲染
     pub help: &'static str,
     /// 取值检查。**CLI 仅有的值语义只能长在这里**:别在 parse 里按 key 名写
     /// `if`,那样这张表就不再是 CLI 表面的完整描述,加第二条时没有东西会红
@@ -85,15 +87,17 @@ pub struct CommandSpec {
     pub summary: &'static str,
 }
 
-/// 不走 `mcp::tools` 的子命令:不收位置参数、不收旗标,因此也不参与
-/// COMMANDS 与 `tools::definitions()` 的双射
+/// 不走 `mcp::tools` 的子命令:不收位置参数,旗标(有的话)也不是工具参数,因此不
+/// 参与 COMMANDS 与 `tools::definitions()` 的双射
 #[derive(Debug)]
 struct PlainSpec {
     name: &'static str,
-    /// **`Action` 就在表里**——所以 parse 不必在末尾按名字再认一遍,加一行
-    /// 忘了配 match 这种事从此不存在(那是运行时 panic、退 101,而这个 bin
-    /// 的两处显眼设计 args_os 与 cli::emit 都是为了永不退 101)
-    action: Action,
+    /// **怎么得到 `Action` 就在表里**(收的是 `flags` 解析出来的那些值)——所以
+    /// parse 不必在末尾按名字再认一遍,加一行忘了配 match 这种事从此不存在(那是
+    /// 运行时 panic、退 101,而这个 bin 的两处显眼设计 args_os 与 cli::emit 都是
+    /// 为了永不退 101)
+    action: fn(&Map<String, Value>) -> Action,
+    flags: &'static [FlagSpec],
     summary: &'static str,
 }
 
@@ -101,28 +105,38 @@ struct PlainSpec {
 const PLAIN: &[PlainSpec] = &[
     PlainSpec {
         name: "setup",
-        action: Action::Setup,
+        action: |_| Action::Setup,
+        flags: &[],
         summary: "print this binary's path and how to point an agent at it",
     },
     PlainSpec {
         name: "index",
-        action: Action::Index,
+        action: |_| Action::Index,
+        flags: &[],
         summary: "build the index once, when Wake has never run here",
     },
     PlainSpec {
         name: "refresh",
-        action: Action::Refresh,
+        action: |_| Action::Refresh,
+        flags: &[],
         summary: "update an existing index while Wake is closed",
     },
     PlainSpec {
         name: "context",
-        action: Action::Context,
+        action: |_| Action::Context,
+        flags: &[],
         summary: "where your agents left off in this folder's project — for a session-start hook; prints nothing when there are none",
     },
     PlainSpec {
         name: "wrapped",
-        action: Action::Wrapped,
-        summary: "draw your year with coding agents as an image to share, saved as wake-YEAR.png in this folder",
+        action: |flags| Action::Wrapped {
+            look: flags
+                .get(F_STYLE.key)
+                .and_then(Value::as_str)
+                .and_then(Look::from_slug),
+        },
+        flags: &[F_STYLE],
+        summary: "draw your year with coding agents as an image to share, saved in this folder; needs no index",
     },
 ];
 
@@ -211,6 +225,15 @@ const F_SUBAGENT: FlagSpec = FlagSpec::new(
     "ID",
     "read this subagent transcript instead of the main one ('*' lists the ids)",
 );
+/// 不给就按 app 的默认:够画海报画年轮,不够画热力图。名字与 `Look::ALL` 对得上由单测卡
+const F_STYLE: FlagSpec = FlagSpec::new(
+    "--style",
+    "style",
+    Arity::Value,
+    "NAME",
+    "sunburst, orbit, flow or heatmap; the first three need 30 active days",
+)
+.validated(check_style);
 
 const SEARCH_FLAGS: &[FlagSpec] = &[F_PROJECT, F_AGENT, F_SINCE, F_LIMIT];
 const SESSIONS_FLAGS: &[FlagSpec] = &[F_PROJECT, F_AGENT, F_SINCE, F_LIMIT, F_STARRED];
@@ -279,8 +302,11 @@ pub enum Action {
     /// 当前目录所在项目最近的会话,给 SessionStart 钩子(`tools::session_start_context`);
     /// 没有就一个字都不写
     Context,
-    /// 这一年的总结画成一张图,存进当前目录(`wrapped::year_review` + `render_card`)
-    Wrapped,
+    /// 这一年的总结画成一张图,存进当前目录(`wrapped::year_review` + `Look::render`)。
+    /// `look` = 点名要的样式
+    Wrapped {
+        look: Option<Look>,
+    },
     /// 一次工具调用。`args` **恒为 JSON object**——mcp/mod.rs 那道
     /// `arguments` 形状检查在这条路上不可达,别再补一遍
     Tool {
@@ -379,10 +405,24 @@ pub fn emit(text: &str, out: &mut impl Write) -> std::io::Result<()> {
 /// 扫描收尾(parent_links / backfill)出错时 done 已经等于 total,先打一行成功再
 /// 跟一行错误是撒谎。总数未知的首帧只写 "Indexing…"。写到哪条流、写不写由调用方
 /// 定(bin 只在 stderr 是 TTY 时调);行只会变长(总数定了、done 单调增),不必补空格
-pub fn progress_line(p: &ScanProgress, out: &mut impl Write) -> std::io::Result<()> {
+pub fn progress_line(p: &ScanProgress, out: &mut dyn Write) -> std::io::Result<()> {
     match (p.scanning, p.total) {
         (true, 0) => write!(out, "\rIndexing…"),
         (true, total) => write!(out, "\rIndexing {}/{total}…", p.done),
+        (false, _) => writeln!(out),
+    }
+}
+
+/// 同上,`wake-cli wrapped` 现建临时索引时的那一行:没装过 Wake 的人看到的,不提索引
+pub fn reading_line(p: &ScanProgress, out: &mut dyn Write) -> std::io::Result<()> {
+    match (p.scanning, p.total) {
+        (true, 0) => write!(out, "\rReading your coding-agent sessions…"),
+        (true, total) => write!(
+            out,
+            "\rReading your coding-agent sessions… {} / {}",
+            crate::text::thousands(p.done as i64),
+            crate::text::thousands(total as i64)
+        ),
         (false, _) => writeln!(out),
     }
 }
@@ -403,12 +443,18 @@ fn next_value(it: &mut std::slice::Iter<'_, String>, msg: &str) -> Result<String
         .ok_or_else(|| err(msg.to_string(), false))
 }
 
+/// 两张表里收旗标的命令:名字、对应的 MCP 工具(PLAIN 没有,给空串)、旗标
+fn flag_tables() -> impl Iterator<Item = (&'static str, &'static str, &'static [FlagSpec])> {
+    let tools = COMMANDS.iter().map(|c| (c.name, c.tool, c.flags));
+    let plain = PLAIN.iter().map(|p| (p.name, "", p.flags));
+    tools.chain(plain).filter(|(.., flags)| !flags.is_empty())
+}
+
 /// 这个 long 归哪些命令(给 "只对 sessions 有效" / "要放在命令之后" 用)
 fn flag_owners(long: &str) -> Vec<&'static str> {
-    COMMANDS
-        .iter()
-        .filter(|c| c.flags.iter().any(|f| f.long == long))
-        .map(|c| c.name)
+    flag_tables()
+        .filter(|(.., flags)| flags.iter().any(|f| f.long == long))
+        .map(|(name, ..)| name)
         .collect()
 }
 
@@ -438,13 +484,24 @@ fn check_project(v: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `--style` 的取值(挂在 F_STYLE 上)
+fn check_style(v: &str) -> Result<(), String> {
+    match Look::from_slug(v) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "--style needs one of {} (got `{v}`)",
+            Look::ALL.map(Look::slug).join(", ")
+        )),
+    }
+}
+
 /// 解析途中已经认出的东西。三态一个枚举——`Option<&CommandSpec>` 加一个
 /// `setup: bool` 能拼出第四种不该存在的状态,于是每个分支都要自证不可达
 #[derive(Clone, Copy)]
 enum Seen {
     Nothing,
     /// PLAIN 表里的子命令。与下面一行同形:**存表行、不存名字**,下游就不必
-    /// 再认一遍(`&'static` 引用恒 Copy,`Action` 不 Copy 不碍事)
+    /// 再认一遍
     Plain(&'static PlainSpec),
     Command(&'static CommandSpec),
 }
@@ -494,17 +551,18 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
                     _ => (s, None),
                 };
                 // 2) 子命令 flag。命令还没出现 ⇒ 位置写反了,直说
-                let cmd = match seen {
-                    Seen::Command(c) => c,
-                    Seen::Plain(p) => {
+                let flags = match seen {
+                    Seen::Command(c) => c.flags,
+                    Seen::Plain(p) if p.flags.is_empty() => {
                         return Err(err(
                             format!("{} takes no options (got {name})", p.name),
                             true,
                         ))
                     }
+                    Seen::Plain(p) => p.flags,
                     Seen::Nothing => return Err(misplaced(name, false)),
                 };
-                let Some(f) = cmd.flags.iter().find(|f| f.long == name) else {
+                let Some(f) = flags.iter().find(|f| f.long == name) else {
                     return Err(misplaced(name, true));
                 };
                 let v = match (f.arity, inline) {
@@ -578,7 +636,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
         Seen::Plain(p) => {
             return Ok(Invocation {
                 db,
-                action: p.action.clone(),
+                action: (p.action)(&map),
             })
         }
         Seen::Nothing => return Err(err("needs a command".into(), true)),
@@ -730,7 +788,7 @@ fn wrapped(items: &[&str], width: usize) -> String {
 }
 
 /// `--help` 的全文。命令块、各命令的选项块、默认值上限与 agent 名全部由
-/// COMMANDS 表与 `tools::definitions()` / `AgentId::ALL` 渲染,静态散文只剩
+/// COMMANDS / PLAIN 表与 `tools::definitions()` / `AgentId::ALL` 渲染,静态散文只剩
 /// 不含事实的那几段
 pub fn help() -> String {
     let defs = tools::definitions();
@@ -751,15 +809,15 @@ pub fn help() -> String {
         out.push_str(&row(format!("  wake-cli {}", p.name), p.summary, CMD_COL));
     }
     out.push_str(HELP_GLOBALS);
-    for c in COMMANDS {
-        out.push_str(&format!("\n{} OPTIONS:\n", c.name));
-        for f in c.flags {
+    for (name, tool, flags) in flag_tables() {
+        out.push_str(&format!("\n{name} OPTIONS:\n"));
+        for f in flags {
             let left = if f.placeholder.is_empty() {
                 format!("  {}", f.long)
             } else {
                 format!("  {} {}", f.long, f.placeholder)
             };
-            let help = format!("{}{}", f.help, limits_of(&defs, c.tool, f.key));
+            let help = format!("{}{}", f.help, limits_of(&defs, tool, f.key));
             out.push_str(&row(left, &help, OPT_COL));
         }
     }
@@ -1084,15 +1142,12 @@ mod tests {
 
     #[test]
     fn flag_specs_are_consistent_across_commands() {
-        for c in COMMANDS {
-            for f in c.flags {
-                for other in COMMANDS.iter().flat_map(|c| c.flags) {
-                    if other.long == f.long {
-                        assert_eq!(other.key, f.key, "{} 在两处映到不同的键", f.long);
-                        assert_eq!(other.arity, f.arity, "{} 在两处 arity 不同", f.long);
-                        assert_eq!(other.help, f.help, "{} 在两处说明不同", f.long);
-                    }
-                }
+        let all = || flag_tables().flat_map(|(.., flags)| flags);
+        for f in all() {
+            for other in all().filter(|other| other.long == f.long) {
+                assert_eq!(other.key, f.key, "{} 在两处映到不同的键", f.long);
+                assert_eq!(other.arity, f.arity, "{} 在两处 arity 不同", f.long);
+                assert_eq!(other.help, f.help, "{} 在两处说明不同", f.long);
             }
         }
     }
@@ -1105,12 +1160,12 @@ mod tests {
         let n = names.len();
         names.dedup();
         assert_eq!(n, names.len(), "命令重名");
-        for c in COMMANDS {
-            let mut longs: Vec<&str> = c.flags.iter().map(|f| f.long).collect();
+        for (name, _, flags) in flag_tables() {
+            let mut longs: Vec<&str> = flags.iter().map(|f| f.long).collect();
             longs.sort_unstable();
             let n = longs.len();
             longs.dedup();
-            assert_eq!(n, longs.len(), "{} 的旗标重名", c.name);
+            assert_eq!(n, longs.len(), "{name} 的旗标重名");
         }
     }
 
@@ -1236,7 +1291,7 @@ mod tests {
         assert!(message(&["setup", "x"]).contains("takes no arguments"));
         assert!(message(&["index", "x"]).contains("takes no arguments"));
         assert!(message(&["refresh", "x"]).contains("takes no arguments"));
-        // PLAIN 命令不收旗标,包括全局之外的任何一个
+        // 没有旗标的 PLAIN 命令,全局之外的一个都不收
         assert!(message(&["index", "--limit", "5"]).contains("takes no options"));
         assert!(message(&["refresh", "--full"]).contains("takes no options"));
         assert!(message(&[]).contains("needs a command"));
@@ -1269,9 +1324,39 @@ mod tests {
         assert_eq!(p(&["index"]).unwrap().action, Action::Index);
         assert_eq!(p(&["refresh"]).unwrap().action, Action::Refresh);
         assert_eq!(p(&["context"]).unwrap().action, Action::Context);
-        assert_eq!(p(&["wrapped"]).unwrap().action, Action::Wrapped);
+        assert_eq!(
+            p(&["wrapped"]).unwrap().action,
+            Action::Wrapped { look: None }
+        );
         assert!(USAGE.lines().count() < 15, "USAGE 不该长回参考手册");
         assert!(!USAGE.ends_with('\n'));
+    }
+
+    #[test]
+    fn wrapped_takes_a_style_by_the_name_the_app_uses() {
+        for look in Look::ALL {
+            let want = Action::Wrapped { look: Some(look) };
+            assert_eq!(
+                p(&["wrapped", "--style", look.slug()]).unwrap().action,
+                want
+            );
+            assert!(
+                F_STYLE.help.contains(look.slug()),
+                "help 缺 {}",
+                look.slug()
+            );
+        }
+        assert!(F_STYLE
+            .help
+            .contains(&format!("{} active days", crate::wrapped::POSTER_MIN_DAYS)));
+        let bad = message(&["wrapped", "--style=ring"]);
+        assert!(bad.contains("heatmap") && bad.contains("`ring`"), "{bad}");
+        assert!(message(&["wrapped", "--style"]).contains("needs a value"));
+        assert!(message(&["wrapped", "--limit", "5"]).contains("only valid for"));
+        assert!(message(&["wrapped", "x"]).contains("takes no arguments"));
+        // 放错地方时说得出它归谁
+        assert!(message(&["sessions", "--style", "flow"]).contains("only valid for `wrapped`"));
+        assert!(message(&["--style", "flow", "wrapped"]).contains("must come after"));
     }
 
     #[test]
@@ -1287,6 +1372,9 @@ mod tests {
         for p in PLAIN {
             assert!(h.contains(p.name), "help 缺命令 {}", p.name);
             assert!(h.contains(p.summary), "help 缺 {} 的说明", p.name);
+            for f in p.flags {
+                assert!(h.contains(f.help), "help 缺旗标 {}", f.long);
+            }
         }
         for a in AgentId::ALL {
             assert!(h.contains(a.as_str()), "help 缺 agent {}", a.as_str());
@@ -1370,6 +1458,14 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\rIndexing…\rIndexing 3/10…\n"
+        );
+        let mut out = Vec::new();
+        reading_line(&step(true, 0, 0, None), &mut out).unwrap();
+        reading_line(&step(true, 209, 1284, None), &mut out).unwrap();
+        reading_line(&step(false, 1284, 1284, None), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\rReading your coding-agent sessions…\rReading your coding-agent sessions… 209 / 1,284\n"
         );
         // 出错收场同样只是换行:错误由 cli::report 打,这里不抢着宣布任何结果
         let mut out = Vec::new();

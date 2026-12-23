@@ -28,7 +28,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
 - **Skills** — every skill your agents have installed, which agents share each one, and which copies have drifted apart
 - **Insights** — activity heatmap, streaks, weekly trends, and your top agents, projects and models
-- **Year in review** — every December and January, your year with AI as an image to share
+- **Year in review** — every December and January, your year with AI as an image to share. Without Wake: `npx wake-wrapped`
 - **Remote hosts** — mirror the sessions on your other machines over SSH
 - **MCP and CLI** — `wake-mcp` and `wake-cli` let any agent search your history and read transcripts
 - **Links** — `wake://session/…` opens that session in Wake from a terminal, your notes or a chat; the MCP and CLI print them

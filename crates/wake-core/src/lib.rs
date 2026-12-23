@@ -10,6 +10,7 @@ pub mod remote;
 pub mod scanner;
 pub mod services;
 pub mod skills;
+pub mod temp_index;
 pub mod text;
 pub mod tool_kind;
 pub mod watcher;

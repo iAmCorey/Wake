@@ -844,6 +844,8 @@ pub struct Store {
     /// `open_read_only` 建的实例:所有连接(含 insights 的临时连接)都只读,
     /// 写方法在运行期报 SQLITE_READONLY
     read_only: bool,
+    /// `create_counts_only` 建的实例:写入时丢掉消息正文
+    counts_only: bool,
 }
 
 impl Store {
@@ -856,7 +858,37 @@ impl Store {
             read: Mutex::new(open_conn(path)?),
             path: anchored(path),
             read_only: false,
+            counts_only: false,
         })
+    }
+
+    /// 新建一份只用来数的索引(temp_index.rs,用完就删):会话与每条消息的角色、时间都在,正文与标题
+    /// 不存。对话不落进临时目录,也省掉首扫绝大部分时间——那是花在正文与它的全文索引上的。搜不出
+    /// 东西,所以不给 crate 外面用
+    pub(crate) fn create_counts_only(path: &Path) -> Result<Self> {
+        anyhow::ensure!(!path.exists(), "{} already exists", path.display());
+        Ok(Self {
+            counts_only: true,
+            ..Self::open(path)?
+        })
+    }
+
+    pub(crate) fn counts_only(&self) -> bool {
+        self.counts_only
+    }
+
+    /// 会话行入库时的样子:只数数的库不存标题(正文在 `write_session_guarded` 里丢)。没人读它,而
+    /// `upsert_session` 每次都要先在 titles_fts 里按 key 整表找一遍旧标题——表空着,这一步才不随
+    /// 会话数变慢
+    fn stored<'a>(&self, meta: &'a SessionMeta) -> std::borrow::Cow<'a, SessionMeta> {
+        if self.counts_only {
+            std::borrow::Cow::Owned(SessionMeta {
+                title: String::new(),
+                ..meta.clone()
+            })
+        } else {
+            std::borrow::Cow::Borrowed(meta)
+        }
     }
 
     /// 只读打开既有索引库(wake-mcp 这类旁路读者用):不建表、不迁移、不改
@@ -884,6 +916,7 @@ impl Store {
             read: Mutex::new(read),
             path: anchored(path),
             read_only: true,
+            counts_only: false,
         })
     }
 
@@ -980,7 +1013,21 @@ impl Store {
                 return Ok(removed);
             }
         }
-        write_session_tx(&tx, meta, file_mtime, units, lookups)?;
+        let blank: Vec<IndexUnit>;
+        let units = if self.counts_only {
+            blank = units
+                .iter()
+                .map(|u| IndexUnit {
+                    text: String::new(),
+                    sidechain_id: u.sidechain_id.clone(),
+                    ..*u
+                })
+                .collect();
+            &blank
+        } else {
+            units
+        };
+        write_session_tx(&tx, &self.stored(meta), file_mtime, units, lookups)?;
         tx.prepare_cached("UPDATE sessions SET copy_of = ?2 WHERE key = ?1 AND copy_of <> ?2")?
             .execute(params![meta.key, copy_of.unwrap_or_default()])?;
         tx.commit()?;
@@ -1031,7 +1078,7 @@ impl Store {
         for (meta, mtime) in metas {
             // quick 路径也是写库路径,认领的替身同样挡在门外
             if !is_claimed(&tx, &meta.key)? {
-                upsert_session(&tx, meta, *mtime)?;
+                upsert_session(&tx, &self.stored(meta), *mtime)?;
             }
         }
         tx.commit()?;
@@ -4290,32 +4337,44 @@ pub fn path_or_default(db: Option<&Path>) -> PathBuf {
 /// 索引库路径:macOS 为 ~/Library/Application Support/wake,Linux 为
 /// ~/.local/share/wake,Windows 为 %LOCALAPPDATA%\wake
 /// (从旧 vibex 路径一次性迁移,保留收藏等 user_data)。
-///
-/// Windows 取 data_local_dir 而非 data_dir:后者是漫游 %APPDATA%,而本库
-/// 开 WAL——WAL 要 -shm 共享内存映射,重定向到网络盘的漫游目录上根本打不开
-/// (域环境 Folder Redirection 是标配),Wake 会在启动即致命退出;何况这是
-/// 可随时重建的索引,几百 MB 跟着登录/注销来回同步纯属浪费(2026-08-25 review)
-pub fn default_db_path() -> std::path::PathBuf {
-    #[cfg(target_os = "windows")]
-    let data = dirs::data_local_dir();
-    #[cfg(not(target_os = "windows"))]
-    let data = dirs::data_dir();
-    let data = data.unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = data.join("wake");
-    let db = dir.join("wake.db");
+pub fn default_db_path() -> PathBuf {
+    let db = default_db_file();
     if !db.exists() {
-        let old_db = data.join("vibex").join("vibex-rs.db");
-        if old_db.exists() {
-            let _ = std::fs::create_dir_all(&dir);
+        let old = data_dir().join("vibex");
+        if old.join("vibex-rs.db").exists() {
+            if let Some(dir) = db.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             for suffix in ["", "-wal", "-shm"] {
-                let src = data.join("vibex").join(format!("vibex-rs.db{suffix}"));
+                let src = old.join(format!("vibex-rs.db{suffix}"));
                 if src.exists() {
-                    let _ = std::fs::copy(&src, dir.join(format!("wake.db{suffix}")));
+                    let _ = std::fs::copy(&src, db.with_file_name(format!("wake.db{suffix}")));
                 }
             }
         }
     }
     db
+}
+
+/// 默认位置上还没有索引。只看不写,不像 `default_db_path` 会顺手把旧 vibex 库拷过来
+pub fn no_default_index() -> bool {
+    matches!(default_db_file().try_exists(), Ok(false))
+}
+
+fn default_db_file() -> PathBuf {
+    data_dir().join("wake").join("wake.db")
+}
+
+/// Windows 取 data_local_dir 而非 data_dir:后者是漫游 %APPDATA%,而本库
+/// 开 WAL——WAL 要 -shm 共享内存映射,重定向到网络盘的漫游目录上根本打不开
+/// (域环境 Folder Redirection 是标配),Wake 会在启动即致命退出;何况这是
+/// 可随时重建的索引,几百 MB 跟着登录/注销来回同步纯属浪费(2026-08-25 review)
+fn data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let data = dirs::data_local_dir();
+    #[cfg(not(target_os = "windows"))]
+    let data = dirs::data_dir();
+    data.unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -4333,6 +4392,71 @@ mod tests {
         assert_eq!(cjk_bigrams("コー・ヒー").as_deref(), Some("コー ヒー"));
         assert_eq!(cjk_bigrams("a 字 b"), None);
         assert_eq!(cjk_bigrams("plain text"), None);
+    }
+
+    #[test]
+    fn a_counts_only_index_never_holds_what_was_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wake.db");
+        let store = Store::create_counts_only(&path).unwrap();
+        let meta = SessionMeta {
+            host: String::new(),
+            key: "claude-code:1".into(),
+            id: "1".into(),
+            agent: AgentId::ClaudeCode,
+            title: "Title".into(),
+            project_path: "/tmp/demo".into(),
+            project_name: "demo".into(),
+            file_path: "/tmp/demo/1.jsonl".into(),
+            created_at: 1,
+            updated_at: 2,
+            message_count: 1,
+            size_bytes: 1,
+            git_branch: None,
+            model: None,
+            tokens_used: None,
+            archived: false,
+            source: None,
+            spawned: false,
+            favorite: false,
+            pinned: false,
+        };
+        let unit = IndexUnit {
+            seq: 0,
+            sidechain_id: Some("side".into()),
+            role: Role::User,
+            timestamp: Some(7),
+            text: "zanzibar".into(),
+        };
+        store
+            .write_session_guarded(&meta, 1, &[unit], &[], &|_| 0, None, None)
+            .unwrap();
+        let row: (String, i64, String, String) = store
+            .read
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT role, ts, sidechain_id, text FROM messages",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("user".into(), 7, "side".into(), String::new()));
+        // 标题也不存:quick 那条路同样
+        store.write_meta_only(&[(meta, 1)]).unwrap();
+        let titles: (String, i64) = store
+            .read
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT title FROM sessions), (SELECT COUNT(*) FROM titles_fts)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(titles, (String::new(), 0));
+        // 已有的库不能换成这一种
+        assert!(Store::create_counts_only(&path).is_err());
     }
 
     #[test]

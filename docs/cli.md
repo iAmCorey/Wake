@@ -38,7 +38,7 @@ wake-cli setup
 wake-cli context
 wake-cli index
 wake-cli refresh
-wake-cli wrapped
+wake-cli wrapped [--style NAME]
 wake-cli --help | --version
 ```
 
@@ -276,21 +276,38 @@ Draws your year with coding agents as an image to share:
 
 ```bash
 wake-cli wrapped
+wake-cli wrapped --style orbit
 ```
 
-It saves `wake-2026.png` in the current folder, replacing one of the same name, and prints
-where. The image shows the tokens you used, your sessions, active days and longest streak,
-your top model, each agent's tokens and a heatmap of the whole year. In January it covers
-the year that just ended.
+| Option | Value | Notes |
+|---|---|---|
+| `--style` | `sunburst`, `orbit`, `flow` or `heatmap` | default `sunburst`; the first three need 30 active days, with fewer you get `heatmap` |
+
+It saves the image in the current folder, replacing one of the same name, and prints where:
+`wake-2026-sunburst.png`, or `wake-2026.png` for `heatmap`. The image shows the tokens you
+used, your sessions, active days and longest streak, your top model and each agent's share
+of the year. In January it covers the year that just ended.
+
+It works without an index. When Wake has never run on this computer, the command builds one
+in a private temporary folder, without the text of your conversations, and deletes it as soon
+as the year is counted. On a computer without
+Wake at all, this does the same with nothing to install (Node.js 18 or newer):
+
+```bash
+npx wake-wrapped
+```
+
+It takes the same options, and opens the image when it's done. See
+[npm/wake-wrapped](../npm/wake-wrapped/README.md).
 
 The numbers come from Wake's index and Claude Code's prompt history
 (`~/.claude/history.jsonl`), which keeps what you typed after Claude Code clears old
 transcripts, so those prompts and sessions still count. Their tokens are gone, so the token
 figure is a floor. The command only reads, and nothing is uploaded.
 
-This image is the style the app calls Heatmap, dark and in English. In December and January
-the app draws it in its own language, along with three posters to choose from: open it from the
-card on the empty Sessions page or from the banner at the top of **Insights**.
+The image is in English. In December and January the app draws the same four styles in its
+own language: open them from the card on the empty Sessions page or from the banner at the top
+of **Insights**.
 
 ## Teaching an agent to use it
 

@@ -182,6 +182,19 @@ pub fn build_index(path: &Path, events: &dyn ScanEvents) -> Result<Outcome> {
     Ok(Outcome::Done(tally))
 }
 
+/// 在 `path` 现建一份只为数一遍的索引:默认 roster、与首扫同一条全量扫描,只是不存正文、不收记忆。
+/// `path` 要在只有自己用的目录里——不拿锁、不占位(`temp_index::TempIndex`)。交回扫描用的库与
+/// roster:调用方接着拿它们数,不另开一遍(roster 只建一次,不变量 8)
+pub(crate) fn scan_once(
+    path: &Path,
+    events: &dyn ScanEvents,
+) -> Result<(Arc<Store>, Vec<Box<dyn AgentAdapter>>)> {
+    let store = Arc::new(Store::create_counts_only(path)?);
+    let adapters = crate::adapters::create_adapters_for(&store);
+    run_scan(&adapters, &store, events, true)?;
+    Ok((store, adapters))
+}
+
 /// 增量刷新一份**已有**的索引(`wake-cli refresh`):给"app 不开、靠 MCP / CLI 用 Wake"
 /// 的人用 launch agent / systemd timer 定时跑(issue #43)。做的正是 GUI 启动与 ⌘R
 /// 那一轮——增量 `run_scan`,收尾同步记忆,升级后的 FTS 回填旗子照常生效——只少远程
@@ -734,7 +747,9 @@ fn run_scan_inner(
     if store.sync_linked_claims()? {
         events.on_sessions_changed();
     }
-    if sync_memories(adapters, store) {
+    // 只数会话的那份不收记忆,两个缘由:记忆的正文(CLAUDE.md 等)不该落进临时目录——`replace_memories`
+    // 不看 counts_only,挡在这里;要翻每个项目的目录,放在"文稿""桌面"里的,macOS 会弹框问要不要给权限
+    if !store.counts_only() && sync_memories(adapters, store) {
         events.on_sessions_changed();
     }
     if force_grok_backfill && grok_backfill_succeeded {

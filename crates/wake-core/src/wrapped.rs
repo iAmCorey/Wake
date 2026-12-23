@@ -8,7 +8,7 @@
 //! sessionId:补得回提问、天数与会话数,补不回 token 与模型。
 //!
 //! **出图也在本机**:按固定版式拼 SVG,用 resvg(gpui 画图标用的同一份)转成 PNG。界面与
-//! `wake-cli wrapped` 出的是同一张卡片(CLI 只出卡片)。wake-core 不做 i18n:图上的字由调用方
+//! `wake-cli wrapped` 出的是同样的四种图(`Look`)。wake-core 不做 i18n:图上的字由调用方
 //! 经 `CardWords` 给,界面按界面语言,wake-cli 用 `English`。版式的出处是 2026-12-20(卡片)与
 //! 12-21(海报)定稿的示意稿,规格与理由在 DESIGN.md「年度总结」
 
@@ -30,7 +30,8 @@ use crate::models::{local_ms, AgentId};
 use crate::text::{plural, thousands};
 
 mod poster;
-pub use poster::{render_poster, render_sunburst_badge, Poster, POSTER_HEIGHT, POSTER_WIDTH};
+use poster::{render_poster, POSTER_HEIGHT, POSTER_WIDTH};
+pub use poster::{render_sunburst_badge, Poster};
 
 /// 一年的用量
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,6 +76,14 @@ impl YearReview {
         self.active_days() >= POSTER_MIN_DAYS
     }
 
+    /// 实际画哪种:天数不够画海报时只有卡片
+    pub fn look(&self, wanted: Look) -> Look {
+        match self.fits_posters() {
+            true => wanted,
+            false => Look::Heatmap,
+        }
+    }
+
     /// 问过东西的天数
     pub fn active_days(&self) -> i64 {
         self.daily.len() as i64
@@ -83,6 +92,62 @@ impl YearReview {
     /// 最长的连续活跃天数
     pub fn longest_streak(&self) -> i64 {
         crate::db::compute_streaks(&self.daily, self.through).1
+    }
+}
+
+/// 能选的四种样式,顺序就是弹窗里缩略图的顺序(用户点名横版卡片放最后)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Look {
+    /// 没选过时就是它(弹窗与 wake-cli 一样)
+    #[default]
+    Sunburst,
+    Orbit,
+    Flow,
+    /// 横版卡片(`render_card`)
+    Heatmap,
+}
+
+impl Look {
+    pub const ALL: [Look; 4] = [Look::Sunburst, Look::Orbit, Look::Flow, Look::Heatmap];
+
+    /// 界面的 prefs、`wake-cli wrapped --style` 与存储时文件名里用的名字
+    pub fn slug(self) -> &'static str {
+        match self {
+            Look::Sunburst => "sunburst",
+            Look::Orbit => "orbit",
+            Look::Flow => "flow",
+            Look::Heatmap => "heatmap",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|look| look.slug() == slug)
+    }
+
+    /// `None` = 横版卡片
+    pub fn poster(self) -> Option<Poster> {
+        match self {
+            Look::Sunburst => Some(Poster::Sunburst),
+            Look::Orbit => Some(Poster::Orbit),
+            Look::Flow => Some(Poster::Flow),
+            Look::Heatmap => None,
+        }
+    }
+
+    /// 按 `width` 像素宽出 PNG
+    pub fn render(self, r: &YearReview, w: &dyn CardWords, width: u32) -> Result<Vec<u8>> {
+        match self.poster() {
+            Some(poster) => render_poster(r, poster, w, width),
+            None => render_card(r, w, width),
+        }
+    }
+
+    /// 分享用的那张的宽高
+    pub fn size(self) -> (u32, u32) {
+        match self.poster() {
+            Some(_) => (POSTER_WIDTH, POSTER_HEIGHT),
+            None => (CARD_WIDTH, CARD_HEIGHT),
+        }
     }
 }
 
@@ -543,8 +608,8 @@ fn count(n: i64, numbers: Numbers) -> Short {
 // 每家 agent 一行;底部全年热力图;右下角 wake.cool。没有任何说明文字
 
 /// 图的尺寸:16:9,X 单图不裁
-pub const CARD_WIDTH: u32 = 1600;
-pub const CARD_HEIGHT: u32 = 900;
+const CARD_WIDTH: u32 = 1600;
+const CARD_HEIGHT: u32 = 900;
 
 /// 卡片的颜色(示意稿的 `:root`)。只有深底:2026-12-21 用户定四种样式都只给深色("统一一点"),
 /// 浅底那套连同弹窗里的 Light / Dark 开关一起删了
@@ -935,10 +1000,10 @@ fn esc(s: &str) -> String {
 }
 
 /// 存下来的文件名:卡片 `wake-2026.png`,海报 `wake-2026-sunburst.png` 等(wake-cli 与 app 共用)
-pub fn file_name(year: i32, poster: Option<Poster>) -> String {
-    match poster {
-        Some(poster) => format!("wake-{year}-{}.png", poster.slug()),
-        None => format!("wake-{year}.png"),
+pub fn file_name(year: i32, look: Look) -> String {
+    match look {
+        Look::Heatmap => format!("wake-{year}.png"),
+        _ => format!("wake-{year}-{}.png", look.slug()),
     }
 }
 
@@ -1372,6 +1437,24 @@ mod tests {
 
     fn ms(m: u32, d: u32, h: u32) -> i64 {
         local_ms(day(m, d).and_hms_opt(h, 30, 0).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn saved_images_are_named_after_the_style() {
+        // 横版卡片不带样式名:改名之前 `wake-cli wrapped` 写的就是它
+        assert_eq!(
+            Look::ALL.map(|look| file_name(2026, look)),
+            [
+                "wake-2026-sunburst.png",
+                "wake-2026-orbit.png",
+                "wake-2026-flow.png",
+                "wake-2026.png",
+            ]
+        );
+        assert_eq!(
+            Look::ALL.map(|look| Look::from_slug(look.slug())),
+            Look::ALL.map(Some)
+        );
     }
 
     #[test]

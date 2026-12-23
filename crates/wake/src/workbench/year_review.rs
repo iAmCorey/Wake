@@ -12,10 +12,7 @@
 
 use super::*;
 use gpui_component::Disableable as _;
-use wake_core::wrapped::{
-    self, CardWords, Numbers, Poster, YearReview, CARD_HEIGHT, CARD_WIDTH, POSTER_HEIGHT,
-    POSTER_WIDTH,
-};
+use wake_core::wrapped::{self, CardWords, Look, Numbers, YearReview};
 
 /// 弹窗宽(设计稿像素,`open_closable_dialog` 按缩放放大)
 const DIALOG_W: f32 = 752.;
@@ -410,41 +407,23 @@ impl Workbench {
     }
 }
 
-/// 弹窗里能选的四种样式,顺序就是缩略图的顺序(用户点名横版卡片放最后)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Look {
-    Sunburst,
-    Orbit,
-    Flow,
-    /// 横版卡片(`wrapped::render_card`)
-    Heatmap,
+/// 样式(`wrapped::Look`)在弹窗里的样子
+trait LookUi: Sized {
+    fn saved(slug: &str) -> Option<Self>;
+    fn label(self) -> &'static str;
+    fn preview_size(self) -> (f32, f32);
+    fn thumb_w(self, h: f32) -> f32;
 }
 
-impl Look {
-    const ALL: [Look; 4] = [Look::Sunburst, Look::Orbit, Look::Flow, Look::Heatmap];
-
-    /// 记在 prefs 里的名字(海报同 `Poster::slug`)
-    fn slug(self) -> &'static str {
-        self.poster().map_or("heatmap", Poster::slug)
-    }
-
+impl LookUi for Look {
     /// prefs 里记的名字认回样式。0.11.0 与 0.11.1 记的是改名前的旧名,照样认;再选一次就记成新名
-    fn from_slug(slug: &str) -> Option<Self> {
+    fn saved(slug: &str) -> Option<Self> {
         match slug {
             "ring" => Some(Look::Sunburst),
             "wake" => Some(Look::Orbit),
             "stream" => Some(Look::Flow),
             "card" => Some(Look::Heatmap),
-            _ => Self::ALL.into_iter().find(|look| look.slug() == slug),
-        }
-    }
-
-    fn poster(self) -> Option<Poster> {
-        match self {
-            Look::Sunburst => Some(Poster::Sunburst),
-            Look::Orbit => Some(Poster::Orbit),
-            Look::Flow => Some(Poster::Flow),
-            Look::Heatmap => None,
+            _ => Look::from_slug(slug),
         }
     }
 
@@ -467,19 +446,8 @@ impl Look {
 
     /// 缩略图高 `h` 时的宽
     fn thumb_w(self, h: f32) -> f32 {
-        let (width, height) = match self.poster() {
-            Some(_) => (POSTER_WIDTH, POSTER_HEIGHT),
-            None => (CARD_WIDTH, CARD_HEIGHT),
-        };
+        let (width, height) = self.size();
         h * width as f32 / height as f32
-    }
-
-    /// 要分享的那张多宽
-    fn full_w(self) -> u32 {
-        match self.poster() {
-            Some(_) => POSTER_WIDTH,
-            None => CARD_WIDTH,
-        }
     }
 }
 
@@ -516,11 +484,7 @@ impl Shot {
     }
 
     fn draw(self, review: &YearReview) -> anyhow::Result<Vec<u8>> {
-        let words = LocalWords::new();
-        match self.look.poster() {
-            Some(poster) => wrapped::render_poster(review, poster, &words, self.width),
-            None => wrapped::render_card(review, &words, self.width),
-        }
+        self.look.render(review, &LocalWords::new(), self.width)
     }
 }
 
@@ -553,8 +517,8 @@ impl YearReviewDialog {
     ) -> Self {
         let chosen = store
             .pref_get(STYLE_KEY)
-            .and_then(|slug| Look::from_slug(&slug))
-            .unwrap_or(Look::Sunburst);
+            .and_then(|slug| Look::saved(&slug))
+            .unwrap_or_default();
         let mut this = Self {
             year,
             store: store.clone(),
@@ -593,10 +557,9 @@ impl YearReviewDialog {
 
     /// 实际显示的样式:天数不够时只有卡片
     fn look(&self) -> Look {
-        match self.posters() {
-            true => self.chosen,
-            false => Look::Heatmap,
-        }
+        self.review
+            .as_ref()
+            .map_or(Look::Heatmap, |r| r.look(self.chosen))
     }
 
     fn preview(look: Look) -> Shot {
@@ -609,7 +572,7 @@ impl YearReviewDialog {
 
     fn full(&self) -> Shot {
         let look = self.look();
-        Shot::new(look, look.full_w())
+        Shot::new(look, look.size().0)
     }
 
     /// 要画的图,先要的在前
@@ -716,7 +679,7 @@ impl YearReviewDialog {
         let Some(image) = self.images.get(&self.full()).cloned() else {
             return;
         };
-        let name = wrapped::file_name(self.year, self.look().poster());
+        let name = wrapped::file_name(self.year, self.look());
         save_as(
             window,
             cx,
@@ -970,10 +933,10 @@ impl CardWords for LocalWords {
 #[cfg(test)]
 mod tests {
     use super::{
-        post_url, thumb_row_h, Look, ROW_ITEM_GAP, ROW_SPLIT_MIN, THUMB_ROW_H, THUMB_ROW_SMALL_H,
+        post_url, thumb_row_h, Look, LookUi, ROW_ITEM_GAP, ROW_SPLIT_MIN, THUMB_ROW_H,
+        THUMB_ROW_SMALL_H,
     };
     use std::collections::HashMap;
-    use wake_core::wrapped::file_name;
 
     const INTENT: &str = "https://x.com/intent/post?text=";
     const LINK: &str = "%0A%0Ahttps%3A%2F%2Fwake.cool";
@@ -995,13 +958,13 @@ mod tests {
     #[test]
     fn a_style_saved_under_its_old_name_is_still_found() {
         // 0.11.0 与 0.11.1 记在 prefs 里的名字
-        let old = ["ring", "wake", "stream", "card"].map(Look::from_slug);
+        let old = ["ring", "wake", "stream", "card"].map(Look::saved);
         assert_eq!(old, Look::ALL.map(Some));
         // 现在记的名字存得进、认得回,界面上的顺序也钉在这里
         let now = Look::ALL.map(Look::slug);
         assert_eq!(now, ["sunburst", "orbit", "flow", "heatmap"]);
-        assert_eq!(now.map(Look::from_slug), Look::ALL.map(Some));
-        assert_eq!(Look::from_slug("poster"), None);
+        assert_eq!(now.map(Look::saved), Look::ALL.map(Some));
+        assert_eq!(Look::saved("poster"), None);
     }
 
     /// 150% 缩放下弹窗内宽:窗口 940 宽(最小)时约 547、1000 时约 587,1200 起与 100% 一样是 720;
@@ -1029,25 +992,16 @@ mod tests {
     }
 
     #[test]
-    fn saved_images_are_named_after_the_style() {
-        // 横版卡片不带样式名:`wake-cli wrapped` 写的也是它
-        assert_eq!(
-            Look::ALL.map(|look| file_name(2026, look.poster())),
-            [
-                "wake-2026-sunburst.png",
-                "wake-2026-orbit.png",
-                "wake-2026-flow.png",
-                "wake-2026.png",
-            ]
-        );
-    }
-
-    #[test]
     fn post_on_x_fills_in_the_sentence_and_the_link() {
         assert_eq!(
             post_url(&sentence(false, 2026)),
             format!("{INTENT}My%202026%20AI%20Wrapped%2C%20made%20with%20Wake.{LINK}"),
         );
+        // `npx wake-wrapped` 打印的链接是同一句
+        let launcher = include_str!("../../../../npm/wake-wrapped/bin/wake-wrapped.mjs");
+        let same = sentence(false, 2026).replace("2026", "${year}");
+        assert!(launcher.contains(&format!("{same}\\n\\n${{SITE}}")));
+        assert!(launcher.contains(INTENT));
         // 中文:每个字按 UTF-8 编码,全角逗号句号也是;年份跟着弹窗那一年
         assert_eq!(
             post_url(&sentence(true, 2025)),
