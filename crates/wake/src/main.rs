@@ -30,7 +30,8 @@ use main_window::MainWindow;
 use wake_core::links::WakeRef;
 use workbench::{
     OpenAbout, OpenSettings, OpenUpdates, PaletteDown, PaletteNextTab, PalettePrevTab, PaletteUp,
-    RefreshSessions, ToggleSearch, Workbench, KEY_CONTEXT, PALETTE_CONTEXT,
+    RefreshSessions, ShowInsights, ShowMemory, ShowSessions, ShowSkills, ToggleRail, ToggleSearch,
+    ToggleSide, Workbench, KEY_CONTEXT, PALETTE_CONTEXT,
 };
 
 actions!(
@@ -227,8 +228,12 @@ fn key_bindings() -> Vec<KeyBinding> {
     // Linux/Windows 上 ctrl-h/ctrl-m 另有含义,不绑
     let mut keys = vec![
         KeyBinding::new(ui::SEARCH_KEYSTROKE, ToggleSearch, Some(KEY_CONTEXT)),
-        KeyBinding::new("secondary-r", RefreshSessions, Some(KEY_CONTEXT)),
-        KeyBinding::new("secondary-,", OpenSettings, None),
+        KeyBinding::new(
+            workbench::REFRESH_KEYSTROKE,
+            RefreshSessions,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(workbench::SETTINGS_KEYSTROKE, OpenSettings, None),
         KeyBinding::new("secondary-q", Quit, None),
         KeyBinding::new("secondary-w", CloseWindow, None),
         // ⌘K 面板:焦点在搜索输入框,↑↓ 冒泡到面板容器挪选中
@@ -238,6 +243,38 @@ fn key_bindings() -> Vec<KeyBinding> {
         // 的 tab 绑定深一层,在面板里先到
         KeyBinding::new("tab", PaletteNextTab, Some(PALETTE_CONTEXT)),
         KeyBinding::new("shift-tab", PalettePrevTab, Some(PALETTE_CONTEXT)),
+        // 窄栏的四个目的地与折叠(键位串与窄栏 tooltip 同源,见 workbench/shell.rs)
+        KeyBinding::new(
+            workbench::SHOW_SESSIONS_KEYSTROKE,
+            ShowSessions,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            workbench::SHOW_MEMORY_KEYSTROKE,
+            ShowMemory,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            workbench::SHOW_SKILLS_KEYSTROKE,
+            ShowSkills,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            workbench::SHOW_INSIGHTS_KEYSTROKE,
+            ShowInsights,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            workbench::TOGGLE_RAIL_KEYSTROKE,
+            ToggleRail,
+            Some(KEY_CONTEXT),
+        ),
+        // 阅读区右边栏(键位串与开关 tooltip 同源,见 workbench/side.rs)
+        KeyBinding::new(
+            workbench::TOGGLE_SIDE_KEYSTROKE,
+            ToggleSide,
+            Some(KEY_CONTEXT),
+        ),
     ];
     // 界面缩放(全局,键位表在 ui_zoom,与设置页的提示同源)
     keys.extend(ui_zoom::key_bindings());

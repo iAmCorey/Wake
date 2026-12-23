@@ -124,10 +124,10 @@ impl KimiAdapter {
             },
             (None, None) => KimiState::default(),
         };
-        let (messages, unknown) = parse_kimi_wire(path, decode_images)?;
+        let (messages, unknown, source) = parse_kimi_wire(path, decode_images)?;
         // 子代理的工作目录跟着所在会话(索引按会话记)
         let session = subagent_session_id(path).unwrap_or_else(|| r.native_id.clone());
-        let mut meta = build_meta(r, &state, &self.cwd_for(&session), &messages);
+        let mut meta = build_meta(r, &state, &self.cwd_for(&session), &messages, source);
         if subagent.is_some() {
             // 时间按它自己的消息算
             meta.spawned = true;
@@ -414,6 +414,15 @@ struct WireReader {
     /// 读的是子代理的转录(`subagent_of`):派它的 Agent 调用写的任务(`system_trigger` /
     /// `subagent`)是它的"用户"那句
     subagent: bool,
+    /// 会话来自哪一端(来源徽章),第一条分得清两端的记录说了算:桌面端(0.4x)的助手回复写在
+    /// `agent.message.appended`,命令行按步写在 `context.append_loop_event`(0.29 的程序里根本没有
+    /// 前一种记录)。桌面端的工具结果偶尔也走后者,`tool.result` 两端都写、不算。命令行开、后来在
+    /// 桌面端续的仍是 CLI(Claude、Codex 同样看起头那一端)。还没有助手回复的、从旧版 Python
+    /// kimi-cli 迁移来的(回复在 context.append_message 里)分不出,不挂
+    surface: Option<&'static str>,
+    /// 最后一个 `forked` 之前(从父会话复制来的那段)判出的来源:分叉看自己的记录,自己的分不出
+    /// 才退回它
+    copied_surface: Option<&'static str>,
 }
 
 impl WireReader {
@@ -435,12 +444,22 @@ impl WireReader {
                 None => self.unknown += 1,
             },
             "context.append_loop_event" => match row.get("event") {
-                Some(event) => self.loop_event(event, ts),
+                Some(event) => {
+                    // 按步写的这几种只有命令行写;tool.result 两端都写,认不出的也不算
+                    if matches!(
+                        event.get("type").and_then(Value::as_str),
+                        Some("step.begin" | "step.end" | "content.part" | "tool.call")
+                    ) {
+                        self.surface.get_or_insert("CLI");
+                    }
+                    self.loop_event(event, ts);
+                }
                 None => self.unknown += 1,
             },
             // 桌面端 0.4x:包装层 `{message, meta}`。user 与 turn.prompt / turn.steer 重复,
             // notify 是界面通知;不认识的角色计未知行
             "agent.message.appended" => {
+                self.surface.get_or_insert("Desktop");
                 let Some(message) = row.get("message").and_then(|w| w.get("message")) else {
                     self.unknown += 1;
                     return;
@@ -466,6 +485,8 @@ impl WireReader {
                 self.reply_open = false;
                 self.pending_echo = 0;
                 self.tool_slots.clear();
+                // 之前的都是复制来的:来源从分叉处重新判断,复制来的那段留着兜底(取最早的)
+                self.copied_surface = self.copied_surface.or(self.surface.take());
             }
             k if k.starts_with("turn.") => self.reply_open &= k.starts_with("turn.step."),
             k if KNOWN_RECORDS.contains(&k) => {}
@@ -615,14 +636,18 @@ impl WireReader {
         }
     }
 
-    fn finish(mut self) -> (Vec<TranscriptMessage>, u32) {
+    fn finish(mut self) -> (Vec<TranscriptMessage>, u32, Option<String>) {
         collapse_inherited(&mut self.messages, self.inherited, "session");
         assign_seq(&mut self.messages);
-        (self.messages, self.unknown)
+        let source = self.surface.or(self.copied_surface).map(String::from);
+        (self.messages, self.unknown, source)
     }
 }
 
-fn parse_kimi_wire(path: &Path, decode_images: bool) -> Result<(Vec<TranscriptMessage>, u32)> {
+fn parse_kimi_wire(
+    path: &Path,
+    decode_images: bool,
+) -> Result<(Vec<TranscriptMessage>, u32, Option<String>)> {
     let _image_budget = transcript_image_decode_budget(decode_images);
     let reader = BufReader::with_capacity(1 << 20, fs::File::open(path)?);
     let mut wire = WireReader {
@@ -694,6 +719,7 @@ fn build_meta(
     state: &KimiState,
     cwd: &str,
     messages: &[TranscriptMessage],
+    source: Option<String>,
 ) -> SessionMeta {
     let title = session_title(&state.title, false, messages);
     // Kimi 在 Windows 上把 workDir 记成 `C:/…`,别家记 `C:\…`:换成同一种写法才归到同一个项目
@@ -726,7 +752,7 @@ fn build_meta(
         model: None,
         tokens_used: None,
         archived: state.archived,
-        source: None,
+        source,
         spawned: false,
         favorite: false,
         pinned: false,
@@ -778,10 +804,7 @@ impl AgentAdapter for KimiAdapter {
         let mut r = default_file_ref(self.agent(), &wire)?;
         // 会话目录名即 native_id(与 session_index.jsonl 的 sessionId 同形,resume 直接可用)
         r.native_id = dir.file_name()?.to_string_lossy().to_string();
-        if let Ok(state) = fs::metadata(dir.join(STATE_FILE)) {
-            r.mtime_ms = r.mtime_ms.max(mtime_ms(&state));
-            r.size += state.len() as i64;
-        }
+        fold_stamp(&mut r, &dir.join(STATE_FILE));
         Some(r)
     }
 
@@ -1074,5 +1097,48 @@ mod tests {
                 base.join(INDEX_FILE)
             );
         }
+    }
+
+    /// 来源徽章看第一条分得清两端的记录:命令行开、后来在桌面端续的仍是 CLI,两端都写的
+    /// tool.result 不算;分叉从分叉处重新判断,自己的记录分不出才退回复制来的那段
+    #[test]
+    fn the_badge_names_where_the_session_started() {
+        let surface = |rows: &[&Value]| {
+            let mut wire = WireReader::default();
+            for row in rows {
+                wire.record(row);
+            }
+            wire.finish().2
+        };
+        let step =
+            |kind: &str| json!({"type": "context.append_loop_event", "event": {"type": kind}});
+        let (cli, tool_result) = (step("step.begin"), step("tool.result"));
+        let desktop =
+            json!({"type": "agent.message.appended", "message": {"message": {"role": "user"}}});
+        let forked = json!({"type": "forked"});
+
+        assert_eq!(surface(&[&cli, &desktop]).as_deref(), Some("CLI"));
+        assert_eq!(surface(&[&desktop, &cli]).as_deref(), Some("Desktop"));
+        assert_eq!(
+            surface(&[&tool_result, &desktop]).as_deref(),
+            Some("Desktop"),
+            "tool.result 两端都写"
+        );
+        assert_eq!(surface(&[&tool_result, &step("wibble")]), None);
+        assert_eq!(
+            surface(&[&desktop, &forked, &cli]).as_deref(),
+            Some("CLI"),
+            "分叉看自己的记录"
+        );
+        assert_eq!(
+            surface(&[&desktop, &forked, &tool_result]).as_deref(),
+            Some("Desktop"),
+            "自己的记录分不出,退回复制来的那段"
+        );
+        assert_eq!(
+            surface(&[&desktop, &forked, &cli, &forked]).as_deref(),
+            Some("Desktop"),
+            "复制来的那段取最早的"
+        );
     }
 }

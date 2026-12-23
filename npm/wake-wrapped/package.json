@@ -1,0 +1,23 @@
+{
+  "name": "wake-wrapped",
+  "version": "0.11.2",
+  "description": "Your year with coding agents, drawn as one image. One command, nothing to install, nothing uploaded.",
+  "keywords": ["wrapped", "year in review", "claude code", "codex", "cursor", "coding agents", "cli"],
+  "homepage": "https://wake.cool",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iAmCorey/Wake.git",
+    "directory": "npm/wake-wrapped"
+  },
+  "bugs": "https://github.com/iAmCorey/Wake/issues",
+  "license": "MIT",
+  "author": "Corey Chiu",
+  "type": "module",
+  "bin": "bin/wake-wrapped.mjs",
+  "files": ["bin", "lib", "checksums.json", "OFL.txt"],
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "prepack": "node scripts/prepack.mjs",
+    "test": "node --test"
+  }
+}

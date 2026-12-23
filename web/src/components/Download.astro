@@ -17,6 +17,7 @@ const file = (url: string) => url.split('/').pop();
 
 <section class="download" id="download">
   <div class="wrap">
+    <img class="download-icon" src="/favicon.svg" alt="" width="88" height="88" />
     <h2>{t.title}</h2>
     <p class="rel">
       {(date ? t.released.replace('{date}', date) : t.version).replace('{v}', r.version)} <a href={r.url}>{t.notes}</a>
@@ -59,7 +60,7 @@ const file = (url: string) => url.split('/').pop();
     width: 26px;
     height: 26px;
     margin-bottom: 12px;
-    color: var(--gold);
+    color: var(--muted);
   }
 </style>
 

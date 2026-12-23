@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "1.0.0",
+  "dataModelVersion": 1,
+  "id": "sess_55555555-aaaa-bbbb-cccc-000000000005",
+  "title": "Kiro v3 QR session",
+  "agentMode": "vibe",
+  "workspacePaths": [
+    "/Users/tester/Github/wakefx"
+  ],
+  "rootPaths": [
+    "/Users/tester/Github/wakefx"
+  ],
+  "createdAt": "2026-12-01T08:00:00.000Z",
+  "lastModifiedAt": "2026-12-01T08:30:00.000Z",
+  "modelId": "claude-sonnet-4",
+  "status": "idle"
+}

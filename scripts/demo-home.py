@@ -3,6 +3,7 @@
 
 用法:
     python3 scripts/demo-home.py                 # 生成到 /tmp/wake-demo-home
+    python3 scripts/demo-home.py --curated DIR   # 只要 README 截图那二十来条(不要成批的历史与各家样例)
     HOME=/tmp/wake-demo-home dist/Wake.app/Contents/MacOS/Wake
 
 app 的索引库与十六家 agent 扫描目录全部落在假 HOME 内,真实数据不显示也不被读。
@@ -17,7 +18,9 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-HOME = sys.argv[1] if len(sys.argv) > 1 else "/tmp/wake-demo-home"
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+CURATED = "--curated" in sys.argv[1:]
+HOME = ARGS[0] if ARGS else "/tmp/wake-demo-home"
 NOW = datetime.now(timezone.utc)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(REPO, "crates", "wake-core", "tests", "fixtures")
@@ -46,7 +49,8 @@ def claude_session(proj, title_msg, turns, age_min, model="claude-fable-5"):
 
     def push(obj):
         nonlocal prev, step
-        u = f"u-{step}"
+        # 每条消息的 uuid 全局唯一:各会话共用 u-0、u-1 时,app 会按共有的消息把它们认成分支
+        u = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{s}/{step}"))
         obj.update({"parentUuid": prev, "isSidechain": False, "cwd": proj,
                     "gitBranch": "main", "sessionId": s, "uuid": u,
                     "timestamp": iso(age_min, step * 20)})
@@ -481,6 +485,11 @@ def main():
     with open(os.path.join(HOME, ".gemini", "projects.json"), "w") as f:
         json.dump({"projects": {f"{g}/blog-engine": "demo-gem"}}, f)
 
+
+    if CURATED:
+        build_sqlite_agents()
+        print(f"demo home ready: {HOME} (curated set only)")
+        return
 
     # hermes:全明文 SQLite(cli + telegram 两条,含工具调用与 reasoning)
     hermes_dir = os.path.join(HOME, ".hermes")

@@ -1,0 +1,29 @@
+---
+// The year in review (DESIGN.md "年度总结"): Wake can draw your year as a picture to share.
+// The Sunburst poster here is the app's own rendering of made-up data, in the visitor's language.
+import { COPY, type Lang } from '../lib/copy';
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = COPY[lang].year;
+---
+
+<section class="section" id="year">
+  <div class="wrap split">
+    <div class="section-head">
+      <h2>{t.title}</h2>
+      <p>{t.lede}</p>
+    </div>
+    <img
+      class="yr-poster"
+      src={lang === 'zh' ? '/year/ring-zh.webp' : '/year/ring.webp'}
+      width="800"
+      height="1000"
+      alt={t.alt}
+      loading="lazy"
+      decoding="async"
+    />
+  </div>
+</section>

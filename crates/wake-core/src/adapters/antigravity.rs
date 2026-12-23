@@ -279,9 +279,17 @@ fn first_title(candidates: &[&str]) -> String {
         .unwrap_or_else(|| UNTITLED.to_string())
 }
 
-/// 会话来自哪一端:IDE 挂 via 徽章;桌面端 / CLI 是默认形态,不挂
+/// 会话来自哪一端(来源徽章):会话所在的 app 数据目录就是那一端——CLI `antigravity-cli`、
+/// 桌面端 `antigravity`、IDE `antigravity-ide`。老库没有 `app_data_dir` 这一列、认不出的目录名
+/// 不挂。2025 年还只有一个 app 时的会话也记在 `antigravity` 下,如今归桌面端,一并算 Desktop
 fn surface(app_dir: &str) -> Option<String> {
-    (app_dir == "antigravity-ide").then(|| "IDE".to_string())
+    let surface = match app_dir {
+        "antigravity-cli" => "CLI",
+        "antigravity" => "Desktop",
+        "antigravity-ide" => "IDE",
+        _ => return None,
+    };
+    Some(surface.to_string())
 }
 
 fn transcript_rank(path: &Path) -> Option<u8> {

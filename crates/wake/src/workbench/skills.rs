@@ -47,7 +47,7 @@ pub(super) struct SkillsState {
     selected: Option<usize>,
     shown: usize,
     loaded: Option<LoadedSkill>,
-    scanning: bool,
+    pub(super) scanning: bool,
     cache: Arc<SkillCache>,
     scan_task: Option<Task<()>>,
     body_task: Option<Task<()>>,
@@ -159,11 +159,17 @@ impl Workbench {
 
     /// ⌘K 打开一条 skill 命中:落到 Skills 页的 All Skills,选中它、显示命中的那一处(`dir`),
     /// 把它那一行滚到顶上(会话命中也是钉顶)
-    pub(super) fn reveal_skill(&mut self, name: &str, dir: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn reveal_skill(
+        &mut self,
+        name: &str,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.page == Page::Skills {
             self.set_skill_scope(SkillNav::All, cx);
         } else {
-            self.show_page(Page::Skills, cx);
+            self.show_page(Page::Skills, window, cx);
         }
         let Some(ix) = self.skills.scan.index_of(name) else {
             return;
@@ -188,18 +194,8 @@ impl Workbench {
         self.apply_skill_rows(true, None, cx);
     }
 
-    /// 侧栏 Starred 式的行:点当前项回到 All,否则切到它
-    fn toggle_skill_scope(&mut self, nav: SkillNav, cx: &mut Context<Self>) {
-        let next = if self.skills.nav == nav {
-            SkillNav::All
-        } else {
-            nav
-        };
-        self.set_skill_scope(next, cx);
-    }
-
     /// 页头的 Refresh:只重扫 skill(各刷各的,与 Memory 页同规矩),跑完弹 "Skills refreshed"
-    fn refresh_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_skill_scan(
             Some((
                 window.window_handle(),
@@ -366,17 +362,33 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 与 Memory 页同一形制:左列 = 列内页头 + 列表,右侧 = 阅读面
-    pub(super) fn render_skills(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 技能页的列表列:筛选条 + 读不出的位置提示 + 列表
+    pub(super) fn render_skills_column(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let count = self.skills.rows.len();
-        let subtitle: SharedString = crate::tp!("{} skill", "{} skills", count).into();
-        let column: AnyElement = if self.skills.rows.is_empty() {
+        let body: AnyElement = if self.skills.rows.is_empty() {
             div().flex_1().into_any_element()
         } else {
             library_list(&self.skills.list, Self::render_skill_row, cx)
         };
-        let pane: AnyElement = match self.skills.selected_skill() {
+        v_flex()
+            // 宽度由外层面板给(窄栏 + 列表 = 左列宽,面板左边那条线占 1px)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_skill_filters(cx))
+            .children(self.render_skill_errors(&theme))
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 技能页的阅读面
+    pub(super) fn render_skills_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_selected_skill(cx)
+    }
+
+    /// 选中的那个 skill 的阅读面,没有就给空态
+    pub(super) fn render_selected_skill(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.skills.selected_skill() {
             Some(skill) => self.render_skill_reader(skill, cx),
             None => reader_placeholder(
                 self.skills.scanning,
@@ -385,39 +397,128 @@ impl Workbench {
                 t("Skills are folders with a SKILL.md that agents load when a task calls for them, like ~/.claude/skills or ~/.agents/skills. They show up here once installed."),
                 cx,
             ),
-        };
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                v_flex()
-                    .w(self.columns().1)
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(theme.colors.list)
-                    .child(library_header(
-                        "skills-header",
-                        self.skill_context_title(),
-                        subtitle,
-                        SPACE_LG,
-                        Some(self.refresh_button(self.skills.scanning, Self::refresh_skills, cx)),
-                        cx,
-                    ))
-                    .children(self.render_skill_errors(&theme))
-                    .child(column),
-            )
-            .child(pane)
-            .into_any_element()
+        }
     }
 
-    /// 左列页头的标题 = 当前侧栏筛选
-    fn skill_context_title(&self) -> String {
-        match &self.skills.nav {
-            SkillNav::All => t("All Skills").to_string(),
-            SkillNav::Duplicated => t("Duplicated").to_string(),
-            SkillNav::Owner(owner) => owner_label(*owner).to_string(),
-            SkillNav::Project(root) => core_skills::project_name(root),
+    /// 技能页列表上方的筛选栏:Skills + 当前列表里的 skill 数,右端只有筛选钮。仍是单选互斥,
+    /// 与记忆页同
+    fn render_skill_filters(&self, cx: &Context<Self>) -> AnyElement {
+        self.render_filter_bar(
+            filter_bar::BarPage::Skills,
+            t("Skills"),
+            i64::try_from(self.skills.rows.len()).unwrap_or(i64::MAX),
+            Vec::new(),
+            cx,
+        )
+    }
+
+    /// 技能页的标签:Duplicated(拷贝图标)、项目(文件夹)或 agent / Shared(各自的图标);
+    /// 叉回到全部
+    pub(super) fn skill_filter_tags(&self, cx: &App) -> Vec<filter_bar::FilterTag> {
+        use filter_bar::{FilterKind, FilterTag, TAG_BRAND, TAG_ICON};
+        let clear: Rc<dyn Fn(&mut Self, &mut Context<Self>)> =
+            Rc::new(|this, cx| this.set_skill_scope(SkillNav::All, cx));
+        let tag = match &self.skills.nav {
+            SkillNav::All => return Vec::new(),
+            SkillNav::Duplicated => FilterTag {
+                kind: FilterKind::Project,
+                lead: filter_bar::muted_icon("icons/copy.svg", TAG_ICON.get(), cx),
+                label: t("Duplicated").into(),
+                shrinks: false,
+                on_remove: clear,
+            },
+            SkillNav::Project(root) => FilterTag {
+                kind: FilterKind::Project,
+                lead: filter_bar::folder_icon(TAG_ICON.get(), cx),
+                label: core_skills::project_name(root).into(),
+                shrinks: true,
+                on_remove: clear,
+            },
+            SkillNav::Owner(owner) => FilterTag {
+                kind: FilterKind::Agent,
+                lead: owner_icon(*owner, TAG_BRAND.get(), cx.theme().mode.is_dark()),
+                label: owner_label(*owner).into(),
+                shrinks: false,
+                on_remove: clear,
+            },
+        };
+        vec![tag]
+    }
+
+    /// 面板的选项。Projects 页:Duplicated 一行、分隔线、各项目;Agents 页:各家按显示名字母序,
+    /// 共享目录(Shared,不是哪一家)排最后、前面不加分隔线。没有 All skills 一行——点已选中的
+    /// 行或标签上的叉回到全部
+    pub(super) fn skill_filter_options(
+        &self,
+        kind: filter_bar::FilterKind,
+        cx: &App,
+    ) -> Vec<Vec<filter_bar::FilterOption>> {
+        use filter_bar::{FilterKind, FilterOption, ROW_ICON};
+        let counts = &self.skills.counts;
+        let current = &self.skills.nav;
+        let dark = cx.theme().mode.is_dark();
+        let to_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let option = |lead: AnyElement, label: SharedString, count: usize, nav: SkillNav| {
+            let active = *current == nav;
+            FilterOption {
+                lead,
+                label,
+                tip: match &nav {
+                    SkillNav::Project(path) => Some(path.to_string_lossy().into_owned().into()),
+                    _ => None,
+                },
+                count: Some(to_i64(count)),
+                active,
+                on_pick: Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                    let next = if active { SkillNav::All } else { nav.clone() };
+                    this.set_skill_scope(next, cx)
+                }),
+            }
+        };
+        match kind {
+            FilterKind::Project => {
+                let duplicated = option(
+                    filter_bar::muted_icon("icons/copy.svg", ROW_ICON.get(), cx),
+                    t("Duplicated").into(),
+                    counts.duplicated,
+                    SkillNav::Duplicated,
+                );
+                let projects = counts
+                    .projects
+                    .iter()
+                    .map(|(root, n)| {
+                        option(
+                            filter_bar::folder_icon(ROW_ICON.get(), cx),
+                            core_skills::project_name(root).into(),
+                            *n,
+                            SkillNav::Project(root.clone()),
+                        )
+                    })
+                    .collect();
+                vec![vec![duplicated], projects]
+            }
+            FilterKind::Agent => {
+                // 与会话页同一个排法:agent 按显示名字母序,共享目录排最后
+                let mut sorted: Vec<_> = counts.owners.iter().collect();
+                sorted.sort_by_cached_key(|(owner, _)| {
+                    (
+                        matches!(owner, SkillOwner::Shared),
+                        owner_label(*owner).to_lowercase(),
+                    )
+                });
+                let owners = sorted
+                    .into_iter()
+                    .map(|&(owner, n)| {
+                        option(
+                            owner_icon(owner, ROW_ICON.get(), dark),
+                            owner_label(owner).into(),
+                            n,
+                            SkillNav::Owner(owner),
+                        )
+                    })
+                    .collect();
+                vec![owners]
+            }
         }
     }
 
@@ -459,7 +560,11 @@ impl Workbench {
                         .with_size(zpx(12.))
                         .flex_shrink_0(),
                 )
-                .child(div().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncated_text(label, FONT_LABEL, super::shell::LIST_WIDTH),
+                )
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
                 })
@@ -467,8 +572,8 @@ impl Workbench {
         )
     }
 
-    /// 一行(记忆行同一个行盒):Body 14 medium 名字;Caption 的说明一行(没有就不占);Label
-    /// 的归属图标 + 拷贝 / 链接 / 分叉徽章 + 右对齐更新时间
+    /// 一行(三页共用的行件):13 medium 名字;12 muted 的说明一行(没有就不占);11 muted 的归属
+    /// 图标 + 拷贝 / 链接 / 分叉的纯文字 + 右对齐更新时间
     fn render_skill_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let dark = theme.mode.is_dark();
@@ -484,33 +589,44 @@ impl Workbench {
         const MAX_OWNER_ICONS: usize = 5;
         let more = skill.owners.len().saturating_sub(MAX_OWNER_ICONS);
         let description = skill.description();
-        let meta = h_flex()
-            .gap(ICON_TEXT_GAP)
-            .text_size(FONT_LABEL)
-            .text_color(theme.muted_foreground)
+        // 元信息行与会话行同一套(用户 2026-12-19):归属图标后面的附加信息都是纯文字;列表按
+        // 名字排、不按日期分组,时间照旧
+        let meta = row_meta(&theme)
             .children(
                 skill
                     .owners
                     .iter()
                     .take(MAX_OWNER_ICONS)
-                    .map(|&o| owner_icon(o, zpx(15.), dark)),
+                    .map(|&o| owner_icon(o, ROW_BRAND.get(), dark)),
             )
-            .when(more > 0, |row| {
-                row.child(div().flex_shrink_0().child(format!("+{more}")))
-            })
-            .children(skill_badges(skill, &theme))
+            .when(more > 0, |row| row.child(row_meta_tag(format!("+{more}"))))
+            .children(skill_tags(skill, &theme))
             .child(div().flex_1())
-            .child(library_row_time(("skill-time", ix), skill.updated_at()));
-        let mut children = vec![library_row_title(("skill-title", ix), &skill.name, &theme)];
+            .child(row_time(
+                ("skill-time", ix),
+                skill.updated_at(),
+                smart_time(skill.updated_at()),
+            ));
+        let mut children = vec![row_title(
+            ("skill-title", ix),
+            &skill.name,
+            super::shell::LIST_WIDTH,
+            &theme,
+        )
+        .w_full()
+        .into_any_element()];
         if !description.is_empty() {
             children.push(
                 div()
                     .w_full()
                     .min_w_0()
-                    .truncate()
                     .text_size(FONT_CAPTION)
                     .text_color(theme.muted_foreground)
-                    .child(description.to_string())
+                    .truncated_text(
+                        description.to_string(),
+                        FONT_CAPTION,
+                        super::shell::LIST_WIDTH,
+                    )
                     .into_any_element(),
             );
         }
@@ -524,8 +640,8 @@ impl Workbench {
         )
     }
 
-    /// 阅读面:详情页同款头部(显示的那处安装:归属 + 层级、Reveal / Copy path、SKILL.md
-    /// 路径与更新时间),正文先是位置表,再是去掉 frontmatter 的 SKILL.md
+    /// 阅读面:详情页同款头部(显示的那处安装:归属图标 + skill 名 + "更多",右端信息区开关;归属、
+    /// 层级、SKILL.md 路径与更新时间进右边栏),正文先是位置表,再是去掉 frontmatter 的 SKILL.md
     fn render_skill_reader(&self, skill: &Skill, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let dark = theme.mode.is_dark();
@@ -534,37 +650,36 @@ impl Workbench {
             return div().flex_1().into_any_element();
         };
         let md_path = install.skill_md().to_string_lossy().into_owned();
-        let mut lead: Vec<AnyElement> = vec![
+        let (more, file_rows) = file_reader_parts(&md_path, install.updated_at);
+        // 归属、层级、SKILL.md 路径与更新时间进右边栏(2026-12-17)
+        let mut details = vec![side::SideRow::lead(
             owner_icon(install.owner, zpx(15.), dark),
-            div()
-                .flex_shrink_0()
-                .child(owner_label(install.owner))
-                .into_any_element(),
-        ];
-        match &install.scope {
-            SkillScope::User => {}
-            SkillScope::Project { root } => lead.push(project_badge(
-                "skill-project",
-                &root.to_string_lossy(),
-                core_skills::project_name(root),
-                &theme,
-            )),
-            SkillScope::Plugin { .. } => lead.push(
-                badge(
-                    scope_label(&install.scope),
-                    theme.muted,
-                    theme.muted_foreground,
-                )
-                .into_any_element(),
-            ),
-        }
-        let (actions, meta_rows) = file_reader_parts(&md_path, install.updated_at);
+            owner_label(install.owner),
+        )];
+        details.push(match &install.scope {
+            SkillScope::Project { root } => {
+                let name = core_skills::project_name(root);
+                let root = root.to_string_lossy().into_owned();
+                side::SideRow::icon("icons/folder.svg", name)
+                    .sub(tilde_path(&root))
+                    .tooltip(show_in_fm())
+                    .copy(root.clone())
+                    .action(side::SideAction::Reveal {
+                        path: root,
+                        select: false,
+                    })
+            }
+            scope => side::SideRow::icon("icons/layers.svg", scope_label(scope)),
+        });
+        details.extend(file_rows);
+        // 头部与会话同形:标题后紧跟"更多"(拷贝路径、在 Finder 中显示),右端信息区开关
         let header = detail_header_frame(
             "skill-detail-header",
-            lead,
-            actions,
+            owner_icon(install.owner, zpx(16.), dark),
             skill.name.clone().into(),
-            meta_rows,
+            Some(more),
+            vec![self.side_toggle_button(cx)],
+            self.header_width(),
             &theme,
         );
         let body: AnyElement = match &self.skills.loaded {
@@ -575,7 +690,7 @@ impl Workbench {
                 // 相对链接(references/ 一类)按这一份 skill 的目录解析
                 &install.path.to_string_lossy(),
                 FONT_MSG_BODY,
-                gpui::rems(0.5),
+                spacing::paragraph_gap(),
                 dark,
                 cx,
             )
@@ -596,7 +711,12 @@ impl Workbench {
             .child(self.render_skill_locations(skill, shown, cx))
             .child(div().h(px(1.)).w_full().bg(theme.border))
             .child(body);
-        reader_pane("skill-reader", header, content, &theme)
+        self.reader_frame(
+            header,
+            reader_body("skill-reader", content, &theme),
+            vec![side::SideSection::new(t("Details"), details)],
+            cx,
+        )
     }
 
     /// 位置表:这个 skill 装在哪些地方。一行一处:归属图标 + 名字、层级、路径,右端标出
@@ -669,18 +789,20 @@ impl Workbench {
                         div()
                             .min_w_0()
                             .max_w(zpx(160.))
-                            .truncate()
                             .text_color(theme.muted_foreground)
-                            .child(scope_label(&install.scope)),
+                            .truncated_text(scope_label(&install.scope), FONT_CAPTION, Zpx(160.)),
                     )
                     .child(
                         div()
                             .id(("skill-location-path", ix))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_color(theme.muted_foreground)
-                            .child(tilde_path(&path))
+                            .truncated_text(
+                                tilde_path(&path),
+                                FONT_CAPTION,
+                                super::READER_MAX_WIDTH,
+                            )
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(full_path.clone())
                                     .build(window, cx)
@@ -718,131 +840,30 @@ impl Workbench {
                 )
             })
     }
-
-    /// Skills 页的侧栏导航,替换会话导航:All Skills / Duplicated 两行,再接 Agents(共享
-    /// 目录排第一)/ Projects 两组(`sidebar_groups`,与会话、记忆侧栏同一套组件与单选模型),
-    /// 计数是 skill 数
-    pub(super) fn render_skills_nav(&self, cx: &Context<Self>) -> AnyElement {
-        let counts = &self.skills.counts;
-        let nav = &self.skills.nav;
-        let to_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        let shared_row = counts
-            .owners
-            .iter()
-            .find(|(o, _)| *o == SkillOwner::Shared)
-            .map(|&(_, n)| {
-                let active = *nav == SkillNav::Owner(SkillOwner::Shared);
-                let path: SharedString = format!("~/{}", core_skills::SHARED_DIR).into();
-                sidebar_row(
-                    "skills-shared",
-                    RowLead::Icon(icon("icons/layers.svg")),
-                    t("Shared"),
-                    Some(to_i64(n)),
-                    active,
-                    RowLevel::Sub,
-                    cx.listener(|this, _, _window, cx| {
-                        this.toggle_skill_scope(SkillNav::Owner(SkillOwner::Shared), cx);
-                    }),
-                    cx,
-                )
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
-                })
-                .into_any_element()
-            });
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .px(SIDEBAR_EDGE)
-                    .pb(SPACE_XS)
-                    .gap(SPACE_XS)
-                    .child(sidebar_row(
-                        "skills-all",
-                        RowLead::Icon(icon("icons/puzzle.svg")),
-                        t("All Skills"),
-                        Some(to_i64(counts.total)),
-                        *nav == SkillNav::All,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, _window, cx| {
-                            this.set_skill_scope(SkillNav::All, cx);
-                        }),
-                        cx,
-                    ))
-                    // 会话侧栏 Starred 的同位:再点一次回到全部,计数为零不挂徽章
-                    .child(sidebar_row(
-                        "skills-duplicated",
-                        RowLead::Icon(icon("icons/copy.svg")),
-                        t("Duplicated"),
-                        (counts.duplicated > 0).then(|| to_i64(counts.duplicated)),
-                        *nav == SkillNav::Duplicated,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, _window, cx| {
-                            this.toggle_skill_scope(SkillNav::Duplicated, cx);
-                        }),
-                        cx,
-                    )),
-            )
-            .child(self.sidebar_groups(
-                "skills-sidebar-scroll",
-                shared_row,
-                counts.owners.iter().filter_map(|&(owner, n)| match owner {
-                    SkillOwner::Agent(agent) => {
-                        Some((agent, to_i64(n), *nav == SkillNav::Owner(owner)))
-                    }
-                    SkillOwner::Shared => None,
-                }),
-                counts.projects.iter().map(|(root, n)| {
-                    let path = root.to_string_lossy().into_owned();
-                    let label: SharedString = core_skills::project_name(root).into();
-                    let active = matches!(nav, SkillNav::Project(sel) if sel == root);
-                    (path, label, to_i64(*n), active)
-                }),
-                |this, next, cx| {
-                    this.set_skill_scope(
-                        next.map_or(SkillNav::All, |a| SkillNav::Owner(SkillOwner::Agent(a))),
-                        cx,
-                    )
-                },
-                |this, next, cx| {
-                    this.set_skill_scope(
-                        next.map_or(SkillNav::All, |p| SkillNav::Project(PathBuf::from(p))),
-                        cx,
-                    )
-                },
-                cx,
-            ))
-            .into_any_element()
-    }
 }
 
-/// 列表行的徽章:插件自带、几份拷贝(两份及以上)、有链接、内容分叉。插件自带的只挂徽章、
-/// 不单设侧栏入口——插件是一个包(skill 之外还有命令、子 agent、钩子、MCP),在 Skills 页的
-/// 侧栏放 "Plugins" 读起来像插件是 skill 的一种(用户 2026-10-23 定)
-fn skill_badges(skill: &Skill, theme: &gpui_component::Theme) -> Vec<AnyElement> {
+/// 技能行元信息里的附加信息,都是纯文字(用户 2026-12-19 去掉了胶囊底):plugin(插件带的,
+/// 保留它的紫色字——那是用户 2026-10-23 要的"跟其他不一样",与 differs 保留字色同一个道理)、
+/// 拷贝数、linked、differs。插件自带的只在行上标、不单设筛选入口——插件是一个包(skill 之外还有
+/// 命令、子 agent、钩子、MCP),单列 "Plugins" 读起来像插件是 skill 的一种(用户 2026-10-23 定)
+fn skill_tags(skill: &Skill, theme: &gpui_component::Theme) -> Vec<Div> {
     let mut out = Vec::with_capacity(4);
-    // 比灰胶囊亮一档、又不和别的徽章撞色(用户 2026-10-23):专用的紫,淡底 + 同色字
     if skill.plugin {
         let color = crate::theme::plugin_badge_color(theme.mode.is_dark());
-        out.push(badge(t("plugin"), color.opacity(0.14), color).into_any_element());
+        out.push(row_meta_tag(t("plugin")).text_color(color));
     }
     if skill.copies > 1 {
-        out.push(
-            badge(
-                crate::tp!("{} copy", "{} copies", skill.copies),
-                theme.muted,
-                theme.muted_foreground,
-            )
-            .into_any_element(),
-        );
+        out.push(row_meta_tag(crate::tp!(
+            "{} copy",
+            "{} copies",
+            skill.copies
+        )));
     }
     if skill.linked {
-        out.push(badge(t("linked"), theme.muted, theme.muted_foreground).into_any_element());
+        out.push(row_meta_tag(t("linked")));
     }
     if skill.differs {
-        out.push(outline_badge(t("differs"), theme.muted_foreground).into_any_element());
+        out.push(row_meta_tag(t("differs")));
     }
     out
 }

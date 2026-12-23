@@ -24,6 +24,9 @@ cp "$TARGET_DIR/release/wake-mcp" "$STAGE/wake-mcp"
 # 会话查询 CLI,同样并排
 cp "$TARGET_DIR/release/wake-cli" "$STAGE/wake-cli"
 cp "$ASSETS/icon.svg" "$STAGE/wake.svg"
+# 年度总结的图用的字(WakeCard,由 Mona Sans 切出,编进了二进制)按 SIL OFL 1.1 分发,
+# 许可证要跟着发行包走
+cp crates/wake-core/assets/fonts/OFL.txt "$STAGE/OFL.txt"
 
 # 2. .desktop(StartupWMClass 对齐 main.rs 的 app_id = "wake")。MimeType 把 wake:// 链接
 # 登记给 Wake(#82),系统打开链接时以 `wake <链接>` 起它(%u),已在跑就由它转给那个窗口
@@ -53,6 +56,7 @@ install -Dm755 wake-cli "$HOME/.local/bin/wake-cli"
 sed "s|^Exec=wake %u$|Exec=\"$HOME/.local/bin/wake\" %u|" wake.desktop \
   | install -Dm644 /dev/stdin "$HOME/.local/share/applications/wake.desktop"
 install -Dm644 wake.svg "$HOME/.local/share/icons/hicolor/scalable/apps/wake.svg"
+install -Dm644 OFL.txt "$HOME/.local/share/doc/wake/OFL.txt"
 command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" || true
 # wake:// 链接交给 Wake(deb 装的由系统按 .desktop 的 MimeType 自己认)
 command -v xdg-mime >/dev/null && xdg-mime default wake.desktop x-scheme-handler/wake || true
@@ -74,6 +78,7 @@ if command -v dpkg-deb >/dev/null; then
   install -Dm755 "$STAGE/wake-cli"     "$DEB/usr/bin/wake-cli"
   install -Dm644 "$STAGE/wake.desktop" "$DEB/usr/share/applications/wake.desktop"
   install -Dm644 "$STAGE/wake.svg"     "$DEB/usr/share/icons/hicolor/scalable/apps/wake.svg"
+  install -Dm644 "$STAGE/OFL.txt"      "$DEB/usr/share/doc/wake/OFL.txt"
   cat > "$DEB/DEBIAN/control" <<CONTROL
 Package: wake
 Version: ${VERSION}

@@ -1,4 +1,5 @@
 use crate::i18n::t;
+use crate::ui::TruncateCjk as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -444,10 +445,9 @@ impl SettingsView {
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
                     .text_size(FONT_BODY)
                     .font_medium()
-                    .child(label),
+                    .truncated_text(label, FONT_BODY, SETTINGS_SIDEBAR_W),
             )
             .into_any_element()
     }
@@ -828,10 +828,13 @@ impl SettingsView {
         let details = vec![
             div()
                 .w_full()
-                .truncate()
                 .text_size(FONT_CAPTION)
                 .text_color(theme.muted_foreground)
-                .child(snapshot.display_path)
+                .truncated_text(
+                    snapshot.display_path,
+                    FONT_CAPTION,
+                    crate::ui::WIDE_LINE_MAX,
+                )
                 .into_any_element(),
             div()
                 .text_size(FONT_CAPTION)
@@ -952,18 +955,24 @@ impl SettingsView {
                             .child(
                                 div()
                                     .w_full()
-                                    .truncate()
                                     .text_size(FONT_BODY)
                                     .text_color(theme.foreground)
-                                    .child(head.title.clone()),
+                                    .truncated_text(
+                                        head.title.clone(),
+                                        FONT_BODY,
+                                        crate::ui::WIDE_LINE_MAX,
+                                    ),
                             )
                             .child(
                                 div()
                                     .w_full()
-                                    .truncate()
                                     .text_size(FONT_CAPTION)
                                     .text_color(theme.muted_foreground)
-                                    .child(caption.join(" · ")),
+                                    .truncated_text(
+                                        caption.join(" · "),
+                                        FONT_CAPTION,
+                                        crate::ui::WIDE_LINE_MAX,
+                                    ),
                             ),
                     ),
             )
@@ -1151,11 +1160,10 @@ impl SettingsView {
         let mono_details = |display: SharedString, exists: bool| {
             let mut out = vec![div()
                 .w_full()
-                .truncate()
                 .text_size(FONT_CAPTION)
                 .font_family(mono.clone())
                 .text_color(theme.muted_foreground)
-                .child(display)
+                .truncated_text(display, FONT_CAPTION, crate::ui::WIDE_LINE_MAX)
                 .into_any_element()];
             if !exists {
                 out.push(
@@ -1645,14 +1653,13 @@ impl SettingsView {
                     .child(
                         div()
                             .w_full()
-                            .truncate()
                             .text_size(FONT_BODY)
                             .text_color(if enabled {
                                 theme.foreground
                             } else {
                                 theme.muted_foreground
                             })
-                            .child(display),
+                            .truncated_text(display, FONT_BODY, crate::ui::WIDE_LINE_MAX),
                     )
                     .child(
                         div()
@@ -2004,26 +2011,32 @@ impl SettingsView {
                                     .child(
                                         div()
                                             .w_full()
-                                            .truncate()
                                             .text_size(FONT_BODY)
                                             .text_color(if enabled {
                                                 theme.foreground
                                             } else {
                                                 theme.muted_foreground
                                             })
-                                            .child(row.name.clone()),
+                                            .truncated_text(
+                                                row.name.clone(),
+                                                FONT_BODY,
+                                                crate::ui::WIDE_LINE_MAX,
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .w_full()
-                                            .truncate()
                                             .text_size(FONT_CAPTION)
                                             .text_color(if row.failed && enabled {
                                                 theme.danger
                                             } else {
                                                 theme.muted_foreground
                                             })
-                                            .child(row.status.clone()),
+                                            .truncated_text(
+                                                row.status.clone(),
+                                                FONT_CAPTION,
+                                                crate::ui::WIDE_LINE_MAX,
+                                            ),
                                     ),
                             )
                             .child(menu)

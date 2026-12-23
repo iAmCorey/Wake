@@ -108,6 +108,10 @@ pub(super) struct ComposerFacts {
     pub name: Option<String>,
 }
 
+/// 有 composer 的会话(IDE 起的)的来源徽章。本库这一路、转录那一路的解析与每轮扫描的侧档
+/// 刷新都写它,三处得一致
+pub(super) const IDE_SURFACE: &str = "IDE";
+
 /// 批量读,一次连接、一条缓存的语句(转录解析读一个,每轮扫描的侧档刷新读全部)。库打不开
 /// 给 None;库里没有的 id(纯 CLI 会话)不出现在结果里
 pub(super) fn composer_facts<'a>(
@@ -335,7 +339,7 @@ impl CursorIdeAdapter {
             model: usage.model,
             tokens_used: usage.tokens,
             archived: false,
-            source: None,
+            source: Some(IDE_SURFACE.to_string()),
             spawned: row.subagent,
             favorite: false,
             pinned: false,

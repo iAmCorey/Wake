@@ -182,6 +182,19 @@ pub fn build_index(path: &Path, events: &dyn ScanEvents) -> Result<Outcome> {
     Ok(Outcome::Done(tally))
 }
 
+/// 在 `path` 现建一份只为数一遍的索引:默认 roster、与首扫同一条全量扫描,只是不存正文、不收记忆。
+/// `path` 要在只有自己用的目录里——不拿锁、不占位(`temp_index::TempIndex`)。交回扫描用的库与
+/// roster:调用方接着拿它们数,不另开一遍(roster 只建一次,不变量 8)
+pub(crate) fn scan_once(
+    path: &Path,
+    events: &dyn ScanEvents,
+) -> Result<(Arc<Store>, Vec<Box<dyn AgentAdapter>>)> {
+    let store = Arc::new(Store::create_counts_only(path)?);
+    let adapters = crate::adapters::create_adapters_for(&store);
+    run_scan(&adapters, &store, events, true)?;
+    Ok((store, adapters))
+}
+
 /// 增量刷新一份**已有**的索引(`wake-cli refresh`):给"app 不开、靠 MCP / CLI 用 Wake"
 /// 的人用 launch agent / systemd timer 定时跑(issue #43)。做的正是 GUI 启动与 ⌘R
 /// 那一轮——增量 `run_scan`,收尾同步记忆,升级后的 FTS 回填旗子照常生效——只少远程
@@ -661,6 +674,7 @@ fn run_scan_inner(
                     &parsed.wake_lookups,
                     &rank_of(adapters, meta.agent),
                     None,
+                    copy_key(item.adapter, &parsed.copy_of).as_deref(),
                 ) {
                     Ok(written) => item_written = written,
                     Err(e) => eprintln!("[scanner] write failed {}: {e}", item.r.file_path),
@@ -697,6 +711,7 @@ fn run_scan_inner(
                                 &parsed.wake_lookups,
                                 &rank_of(adapters, meta.agent),
                                 Some((item.r.file_path.as_str(), item.r.mtime_ms)),
+                                copy_key(fb_adapter.as_ref(), &parsed.copy_of).as_deref(),
                             ) {
                                 Ok(written) => item_written = written,
                                 Err(e) => eprintln!(
@@ -727,7 +742,14 @@ fn run_scan_inner(
     if sync_parent_links(adapters, store, None)? {
         events.on_sessions_changed();
     }
-    if sync_memories(adapters, store) {
+    // 引擎认出的副本按原件再对一次账:冷启动时原件(Alma 的线程,排在 roster 末尾)比副本后入库,
+    // 这一轮删掉的原件也在这里放开认领(副本下一轮扫描回来)
+    if store.sync_linked_claims()? {
+        events.on_sessions_changed();
+    }
+    // 只数会话的那份不收记忆,两个缘由:记忆的正文(CLAUDE.md 等)不该落进临时目录——`replace_memories`
+    // 不看 counts_only,挡在这里;要翻每个项目的目录,放在"文稿""桌面"里的,macOS 会弹框问要不要给权限
+    if !store.counts_only() && sync_memories(adapters, store) {
         events.on_sessions_changed();
     }
     if force_grok_backfill && grok_backfill_succeeded {
@@ -993,10 +1015,27 @@ fn sync_parent_links(
         }
 
         // 各 location 只能看见自己的直接/局部链；合并后再走到全局 root。转录放在父会话
-        // 目录里的子代理停在那个会话上(见 flattened_parent)
+        // 目录里的子代理、分支派出去的子会话停在各自的父会话上(见 flattened_parent)
+        let outlives = |key: &str| {
+            owner_by_key
+                .get(key)
+                .zip(source_by_key.get(key))
+                .is_some_and(|(&ix, path)| adapters[ix].child_outlives_parent(path))
+        };
+        // 是分支、自己又挂着子会话的那几条(只问这些,别的子会话不用读)
+        let parents: std::collections::HashSet<&str> =
+            direct.values().map(String::as_str).collect();
+        let branches: std::collections::HashSet<&str> = direct
+            .keys()
+            .map(String::as_str)
+            .filter(|key| parents.contains(key) && outlives(key))
+            .collect();
         let mut desired_map = std::collections::HashMap::new();
         for child in direct.keys() {
-            if let Some(parent) = flattened_parent(child, &direct, |key| pinned.contains(key)) {
+            let stop = |current: &str, parent: &str| {
+                pinned.contains(current) || (branches.contains(parent) && !outlives(current))
+            };
+            if let Some(parent) = flattened_parent(child, &direct, stop) {
                 desired_map.insert(child.clone(), parent);
             }
         }
@@ -1106,7 +1145,17 @@ fn sync_claims(adapters: &[Box<dyn AgentAdapter>], store: &Arc<Store>) -> Result
             changed |= store.replace_claims(claimant, &keys)?;
         }
     }
+    // 引擎认出的副本按原件在不在对账
+    changed |= store.sync_linked_claims()?;
     Ok(changed)
+}
+
+/// 引擎认出的副本(`ParsedSession::copy_of`)的原件 key:按报它的实例的 host 拼——原件与副本在
+/// 同一台机器上(远程镜像来的副本,原件也该是那台机器的)
+fn copy_key(adapter: &dyn AgentAdapter, copy_of: &Option<(AgentId, String)>) -> Option<String> {
+    copy_of
+        .as_ref()
+        .map(|(agent, id)| session_key(*agent, adapter.host(), id))
 }
 
 /// 对账认领并通知列表;全量扫描开头与 watcher(认领方的快照事件,写库之前)共用。
@@ -1150,15 +1199,21 @@ pub fn refresh_parent_links(
     }
 }
 
-/// 沿直接关系往上走到根。`pinned` 的会话(父会话写在路径里的子代理,`parent_in_path`)
-/// 停在直接父会话上、不再往上走:它的转录在那个会话的目录里,删那个会话时连目录一起进
-/// 废纸篓,树得与目录一致——压到更上一层,删分支 / 分叉时它的墓碑就漏了,另一个 location
-/// 里的副本会再冒出来(Codex review 2026-10-12)。这种子代理的目录里不再套会话,也没有哪家
-/// 从子代理分叉,所以树最多两层:根 → 分支或分叉 → 它派的子代理(db 的 ROOT_* 汇总按两层算)
+/// 沿直接关系往上走到根,`stop(当前, 它的父会话)` 为真就停在那个父会话上。两种会话停在直接
+/// 父会话上、不再往上走:
+/// - 父会话写在路径里的子代理(`parent_in_path`):它的转录在那个会话的目录里,删那个会话时连
+///   目录一起进废纸篓,树得与目录一致——压到更上一层,删分支 / 分叉时它的墓碑就漏了,另一个
+///   location 里的副本会再冒出来(Codex review 2026-10-12);
+/// - 分支(`child_outlives_parent`)下面随父会话删的子会话:删原会话时分支留下,它派的子代理得
+///   跟着它留下,压到原会话上就会被一起删掉,删分支时反而留下(Droid 的 fork 派的 Task、Alma
+///   分支派的后台运行;Codex review 2026-12-16)。子代理再派的子代理也停在这个分支上。
+///
+/// 分支本身照常压到根,子代理的目录里不再套会话,也没有哪家从子代理分叉,所以树最多两层:
+/// 根 → 分支或分叉 → 它派的子会话(db 的 ROOT_* 汇总按两层算)
 fn flattened_parent(
     child: &str,
     direct: &std::collections::HashMap<String, String>,
-    pinned: impl Fn(&str) -> bool,
+    stop: impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let mut current = child;
     let mut seen = std::collections::HashSet::from([child]);
@@ -1167,7 +1222,7 @@ fn flattened_parent(
         if !seen.insert(parent.as_str()) {
             return None;
         }
-        if pinned(current) || !direct.contains_key(parent) {
+        if stop(current, parent) || !direct.contains_key(parent) {
             return Some(parent.clone());
         }
         current = parent;
@@ -1222,6 +1277,7 @@ fn reparse_for_parent_change(
         &parsed.wake_lookups,
         &rank_of(adapters, agent),
         None,
+        copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),
     ) {
         Ok(written) => written,
         Err(error) => {
@@ -1309,6 +1365,7 @@ pub fn scan_files(
                             &parsed.wake_lookups,
                             &rank_of(adapters, meta.agent),
                             None,
+                            copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),
                         )
                         .unwrap_or(false)
                     {

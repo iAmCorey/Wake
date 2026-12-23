@@ -1,0 +1,5 @@
+# Written by scripts/prepack.mjs when the package is packed or published
+/checksums.json
+/LICENSE
+/OFL.txt
+*.tgz

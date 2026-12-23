@@ -1,5 +1,5 @@
 //! Wake 的双模式主题:Things / Bear 基准的 macOS 原生质感。
-//! 浅色 = 纸感白 + 暖灰侧栏;深色 = 暖黑 + 柔和层次。accent 取系统蓝。
+//! 三档底色(2026-12-17):窄栏 + 横带最灰、列表面板次之、阅读区最亮;灰都中性略偏冷。accent 取系统蓝。
 use gpui::{App, Hsla, Rgba, Window};
 use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
 
@@ -71,12 +71,16 @@ fn c(hex: u32) -> Hsla {
     .into()
 }
 
-/// Claude 品牌橙:model badge、趋势图 Claude 层、模型色板第二档共用
-const CLAUDE_ORANGE: u32 = 0xD97757;
-
-/// 详情页 model badge 色——用户指定的 Claude 橙(非 agent 语义,纯配色选择);
-/// outline badge 形态,两模式通用
-pub const MODEL_BADGE_BG: u32 = CLAUDE_ORANGE;
+/// 阅读区底色(浅 #FFFFFF / 深 #28282D)上的悬停灰——筛选面板的行、会话页空白处"本周的项目"
+/// 的行:浅色用窄栏那档灰(`sidebar`),深色比阅读区底亮一档 #313137(深色的窄栏灰 #17171A 比
+/// 阅读区还深、像凹进去一块,用户 2026-12-19)
+pub fn reader_hover(theme: &gpui_component::Theme) -> Hsla {
+    if theme.mode.is_dark() {
+        c(0x313137)
+    } else {
+        theme.sidebar
+    }
+}
 
 /// 收藏星选中色——macOS systemYellow(Finder/Mail 星标惯例),两模式通用
 pub const STAR_YELLOW: u32 = 0xFFCC00;
@@ -88,53 +92,116 @@ pub fn plugin_badge_color(dark: bool) -> Hsla {
     c(if dark { 0xB794F6 } else { 0x7C3AED })
 }
 
-/// Insights 趋势图的 agent 序列色:有彩色品牌的家取品牌色(从内嵌 PNG 取主色,
-/// 与侧栏图标同调),单色字形的家(Copilot/Cursor/OpenCode/Pi/Grok/Kimi)
-/// 给固定备选色——同一家在任何机器上颜色都不变,相邻常见组合(Claude/Codex/
-/// Cursor/Copilot)互不撞色。两模式共用(用户 2026-09-03:单色阶梯分不清)
-pub fn agent_series_color(agent: wake_core::models::AgentId) -> u32 {
-    use wake_core::models::AgentId::*;
-    match agent {
-        ClaudeCode => CLAUDE_ORANGE,
-        Codex => 0x7A8DFF,
-        Grok => 0x8A7F73,
-        Dsh => 0x4D6BFE,
-        Cursor => 0x2DB6C8,
-        Opencode => 0xC98A2E,
-        Pi => 0x3AAE8C,
-        Omp => 0xB05CE6,
-        Kiro => 0x9148FF,
-        Kimi => 0xE4739E,
-        Gemini => 0x3B8BD9,
-        Copilot => 0x6E9C3F,
-        Antigravity => 0x648AB5,
-        Qoder => 0x2BB454,
-        Hermes => 0xE0B040,
-        Openclaw => 0xE04A4A,
-        Codebuddy => 0x6C4DFF,
-        Workbuddy => 0x0EC8A9,
-        // 品牌是黑白的,趋势图里给一档中性石板灰
-        Zcode => 0x8B95A5,
-        // app 图标像素 "C" 的紫(取自内嵌 PNG),比 Kiro 的电光紫灰、暗
-        CraftAgents => 0x9570BE,
-        // 标志是单色的,给一档天蓝(Devin Desktop 的主色系),蓝色家族里离 Gemini、
-        // Cursor 都最远的一档
-        Devin => 0x3BB3F1,
-        // 品牌柠檬黄 #F7F569 在白底上几乎看不见(对比 1.15),压深一档;离 Hermes 的
-        // 金色 ΔE00 11.9(色板里最近的一对只有 5.4)
-        Kilo => 0xC8C035,
-        // 品牌是黑白的,色板里已有两档灰(Grok Build、ZCode),再加一档分不出来;给离全部现有
-        // 颜色最远的一档深莓红(最近的 Kimi 粉 ΔE00 19.9)
-        GrokBot => 0xAC396D,
-        // 标志是单色字标,MiMo Code 的横幅把 "MIMO" 涂成橙色:取小米标准橙,离 Claude 橙 ΔE00
-        // 11.7(Kilo 那档离 Hermes 11.9),比横幅原色(离 Claude 8.7)分得开
-        MimoCode => 0xFF6900,
-        // 标志的蓝、青、紫三色在色板里都有近邻(CodeBuddy 8.6、WorkBuddy 6.2、Oh My Pi 5.4);
-        // 取标志的青色压深一档,离最近的 Cursor ΔE00 20.0
-        DoubaoWork => 0x367B7D,
-        // app 图标的品牌绿 #00CB5E 离 Qoder 绿只有 ΔE00 6.1,压深一档:最近的 Qoder、Copilot
-        // 都是 14.1
-        QwenWork => 0x0B8A4C,
+/// gpui-component Theme 里没有对应槽位的几种颜色(2026-12-17 改版)。只在 theme.rs 定值,
+/// 别处经 `accents(dark)` 取
+#[derive(Clone, Copy)]
+pub struct Accents {
+    /// 横带搜索框的底与描边
+    pub field: Hsla,
+    pub field_border: Hsla,
+    /// Resume 按钮:深浅两种模式都是浅底深字(用户 2026-12-17:石墨底看不清里面终端的应用
+    /// 图标)。浅色白底 + 搜索框同色的边,深色 #F2F2F5 底、边与底同色(看不出边)
+    pub resume: Hsla,
+    pub resume_border: Hsla,
+    pub resume_hover: Hsla,
+    pub resume_fg: Hsla,
+    pub resume_chevron: Hsla,
+    /// 应用图标与 chevron 之间那条细分隔线
+    pub resume_divider: Hsla,
+    /// 工具详情(命令输出、差异)的代码底
+    pub code: Hsla,
+    /// 窄栏钮悬停的底(窄栏这一档上看得出、又比选中 sidebar_accent 浅)
+    pub rail_hover: Hsla,
+    /// 阅读头 My prompts 两段切换:轨道底与选中段的底(浅色选中段另加极轻阴影)
+    pub segment_track: Hsla,
+    pub segment_on: Hsla,
+    /// 中性的深色实底与它上面的字(清理页:勾上的勾选框、开着的 Exclude 开关、筛选面板的 Done;
+    /// 2026-12-19 用户定不用蓝)。深色模式取反色:浅底深字
+    pub ink: Hsla,
+    pub on_ink: Hsla,
+    /// 没勾上的勾选框边线
+    pub check_border: Hsla,
+    /// 会话页空白处年度总结那张卡片的底(浅色同示意稿 #FAFAFB,深色比阅读区底亮一档);悬停换
+    /// `reader_hover`
+    pub card: Hsla,
+    /// 年度总结弹窗的预览区底(浅色同示意稿 #ECECF0;深色示意稿没画,取比弹窗底暗一档,同浅色
+    /// "比弹窗底暗"的关系)
+    pub stage: Hsla,
+    /// 过程行(工具段、思考、隐藏内容)的灰:专给这几行的 token,不复用 muted_foreground、不叠
+    /// 透明度。浅 #74747D 对白底 4.63:1,深 #93939D 对 #28282D 阅读底 4.82:1,都刚过 4.5
+    pub process: Hsla,
+    /// 差异的加 / 减:字色(增减行数)与整行底色。取自稿子 app.css 的 --add / --del / --addb /
+    /// --delb;浅色的绿从 #1E8E4E 压深到 #1A8447,12px 字在白底上才过 4.5:1(实测 4.73,
+    /// 展开行的 list 底上 4.54),其余几对都在 5 以上
+    pub diff_add: Hsla,
+    pub diff_del: Hsla,
+    pub diff_add_bg: Hsla,
+    pub diff_del_bg: Hsla,
+}
+
+pub fn accents(dark: bool) -> Accents {
+    // 每帧几十处调用:两套各算一次(RGB → HSLA)记住,之后只拷贝
+    use std::sync::LazyLock;
+    static DARK: LazyLock<Accents> = LazyLock::new(|| build_accents(true));
+    static LIGHT: LazyLock<Accents> = LazyLock::new(|| build_accents(false));
+    if dark {
+        *DARK
+    } else {
+        *LIGHT
+    }
+}
+
+fn build_accents(dark: bool) -> Accents {
+    if dark {
+        Accents {
+            field: c(0x2B2B30),
+            field_border: c(0x3D3D44),
+            resume: c(0xF2F2F5),
+            resume_border: c(0xF2F2F5),
+            resume_hover: c(0xFFFFFF),
+            resume_fg: c(0x1C1C20),
+            resume_chevron: c(0x5A5A63),
+            resume_divider: c(0xD4D4DA),
+            code: c(0x1F1F23),
+            process: c(0x93939D),
+            rail_hover: c(0x222226),
+            segment_track: c(0x1A1A1E),
+            segment_on: c(0x3F3F47),
+            ink: c(0xEDEDF0),
+            on_ink: c(0x1F1F23),
+            check_border: c(0x5A5A63),
+            card: c(0x2D2D32),
+            stage: c(0x1E1E22),
+            diff_add: c(0x5CC98A),
+            diff_del: c(0xF08A84),
+            diff_add_bg: c(0x1F3A2B),
+            diff_del_bg: c(0x42282A),
+        }
+    } else {
+        Accents {
+            field: c(0xFFFFFF),
+            field_border: c(0xDEDEE4),
+            resume: c(0xFFFFFF),
+            resume_border: c(0xDEDEE4),
+            resume_hover: c(0xF5F5F7),
+            resume_fg: c(0x1C1C20),
+            resume_chevron: c(0x5A5A63),
+            resume_divider: c(0xE2E2E8),
+            code: c(0xF5F5F7),
+            process: c(0x74747D),
+            rail_hover: c(0xECECEF),
+            segment_track: c(0xF3F3F5),
+            segment_on: c(0xFFFFFF),
+            ink: c(0x26262B),
+            on_ink: c(0xFFFFFF),
+            check_border: c(0xC9C9D0),
+            card: c(0xFAFAFB),
+            stage: c(0xECECF0),
+            diff_add: c(0x1A8447),
+            diff_del: c(0xC93C37),
+            diff_add_bg: c(0xE9F7EF),
+            diff_del_bg: c(0xFCEDEC),
+        }
     }
 }
 
@@ -148,126 +215,136 @@ pub fn apply_wake_theme(cx: &mut App) {
     let theme = Theme::global_mut(cx);
 
     if dark {
-        // ---- 深色：石墨材质，层级从侧栏向阅读面逐步提亮 ----
-        theme.background = c(0x242422);
-        theme.foreground = c(0xF0EFED);
-        theme.border = c(0x353431);
-        theme.ring = c(0x4C8DFF);
+        // ---- 深色:三档底色(用户 2026-12-17 定):窄栏 + 横带最深 #17171A,列表面板 #1F1F23,
+        // 阅读区 #28282D;灰都中性略偏冷(蓝 ≥ 红) ----
+        theme.background = c(0x28282D);
+        theme.foreground = c(0xEFEFF2);
+        theme.border = c(0x36363C);
+        theme.ring = c(0x5B9BFF);
 
-        theme.sidebar = c(0x1B1B1A);
-        theme.sidebar_foreground = c(0xD3D2CE);
-        theme.sidebar_border = c(0x292927);
-        theme.sidebar_accent = c(0x343432);
-        theme.sidebar_accent_foreground = c(0xF5F4F1);
-        theme.sidebar_primary = c(0x4C8DFF);
+        // 窄栏、横带、设置窗侧栏;选中钮 #313137
+        theme.sidebar = c(0x17171A);
+        theme.sidebar_foreground = c(0xD6D6DC);
+        theme.sidebar_border = c(0x36363C);
+        theme.sidebar_accent = c(0x313137);
+        theme.sidebar_accent_foreground = c(0xF4F4F6);
+        theme.sidebar_primary = c(0x5B9BFF);
         theme.sidebar_primary_foreground = c(0xFFFFFF);
 
-        theme.colors.list = c(0x20201F);
-        theme.list_hover = c(0x2A2A28);
-        theme.list_active = c(0x303B4C);
-        theme.list_active_border = c(0x303B4C);
-        theme.list_even = c(0x20201F);
-        theme.list_head = c(0x20201F);
+        // 列表面板;选中行 #35353C,悬停 #29292E(看得出又不抢选中)
+        theme.colors.list = c(0x1F1F23);
+        theme.list_hover = c(0x29292E);
+        theme.list_active = c(0x35353C);
+        theme.list_active_border = c(0x35353C);
+        theme.list_even = c(0x1F1F23);
+        theme.list_head = c(0x1F1F23);
 
-        theme.muted = c(0x323230);
-        theme.muted_foreground = c(0xA9A8A2);
-        theme.accent = c(0x383836);
-        theme.accent_foreground = c(0xF4F3F0);
+        theme.muted = c(0x34343A);
+        theme.muted_foreground = c(0xA3A3AD);
+        theme.accent = c(0x34343A);
+        theme.accent_foreground = c(0xF4F4F6);
 
-        theme.primary = c(0x4C8DFF);
-        theme.primary_hover = c(0x5E99FF);
-        theme.primary_active = c(0x3D7EF0);
+        theme.primary = c(0x5B9BFF);
+        theme.primary_hover = c(0x6EA8FF);
+        theme.primary_active = c(0x4A8BF0);
         theme.primary_foreground = c(0xFFFFFF);
 
-        theme.secondary = c(0x30302E);
-        theme.secondary_hover = c(0x3A3A37);
-        theme.secondary_active = c(0x41413D);
-        theme.secondary_foreground = c(0xECEBE8);
+        theme.secondary = c(0x303036);
+        theme.secondary_hover = c(0x38383F);
+        theme.secondary_active = c(0x404047);
+        theme.secondary_foreground = c(0xECECF0);
 
-        theme.popover = c(0x2C2C2A);
-        theme.popover_foreground = c(0xF0EFED);
-        theme.group_box = c(0x2C2C2A);
-        theme.group_box_foreground = c(0xF0EFED);
-        theme.input = c(0x44423E);
-        theme.selection = ca(0x4C8DFF, 0.32);
-        theme.caret = c(0x4C8DFF);
+        theme.popover = c(0x2D2D32);
+        theme.popover_foreground = c(0xEFEFF2);
+        theme.group_box = c(0x2D2D32);
+        theme.group_box_foreground = c(0xEFEFF2);
+        theme.input = c(0x3D3D44);
+        theme.selection = ca(0x5B9BFF, 0.32);
+        theme.caret = c(0x5B9BFF);
 
-        theme.title_bar = c(0x1B1B1A);
-        theme.title_bar_border = c(0x1B1B1A);
+        theme.title_bar = c(0x17171A);
+        theme.title_bar_border = c(0x17171A);
 
-        theme.scrollbar_thumb = c(0x3E3E3B);
-        theme.scrollbar_thumb_hover = c(0x4A4A47);
+        theme.scrollbar_thumb = c(0x45454C);
+        theme.scrollbar_thumb_hover = c(0x52525A);
 
-        theme.link = c(0x6EA3FF);
+        theme.link = c(0x7AAEFF);
         theme.danger = c(0xFF6B60);
         theme.danger_hover = c(0xFF7B72);
         theme.danger_active = c(0xEE5D54);
         theme.danger_foreground = c(0xFFFFFF);
         theme.success = c(0x56C789);
         theme.success_foreground = c(0x10271B);
-        // 琥珀(侧栏 "Live updates off" 状态点用)
+        // 琥珀(窄栏 "Live updates off" 状态点用)
         theme.warning = c(0xD9A741);
         theme.warning_foreground = c(0x2A2105);
         theme.overlay = gpui::hsla(0., 0., 0., 0.45);
     } else {
-        // ---- 浅色：银白材质，阅读卡悬在分区背景之上 ----
-        theme.background = c(0xF1F1EF);
-        theme.foreground = c(0x1D1D1F);
-        theme.border = c(0xE3E3DF);
-        theme.ring = c(0x0A84FF);
+        // ---- 浅色:三档底色(用户 2026-12-17 定,同日又调淡一轮):窄栏 + 横带 #F3F3F5,列表面板
+        // #FAFAFB,阅读区白;三档差得很小,靠分隔线与圆角撑住边界,线不能再淡。灰都中性略偏冷
+        // (蓝 ≥ 红,用户反馈过旧版发黄) ----
+        theme.background = c(0xFFFFFF);
+        theme.foreground = c(0x1C1C20);
+        theme.border = c(0xE8E8EB);
+        theme.ring = c(0x0A7AFF);
 
-        theme.sidebar = c(0xEDEDEA);
-        theme.sidebar_foreground = c(0x41413D);
-        theme.sidebar_border = c(0xE1E1DD);
-        theme.sidebar_accent = c(0xDEDEDA);
-        theme.sidebar_accent_foreground = c(0x1D1D1F);
-        theme.sidebar_primary = c(0x0A84FF);
+        // 窄栏、横带、设置窗侧栏;选中钮 #E5E5E9
+        theme.sidebar = c(0xF3F3F5);
+        theme.sidebar_foreground = c(0x3A3A40);
+        theme.sidebar_border = c(0xE8E8EB);
+        theme.sidebar_accent = c(0xE5E5E9);
+        theme.sidebar_accent_foreground = c(0x1C1C20);
+        theme.sidebar_primary = c(0x0A7AFF);
         theme.sidebar_primary_foreground = c(0xFFFFFF);
 
-        theme.colors.list = c(0xF7F7F5);
-        theme.list_hover = c(0xEDEDEA);
-        theme.list_active = c(0xE3EBF6);
-        theme.list_active_border = c(0xE3EBF6);
-        theme.list_even = c(0xF7F7F5);
-        theme.list_head = c(0xF7F7F5);
+        // 列表面板;选中行 #EDEDF0,悬停 #F4F4F6(比选中浅)
+        theme.colors.list = c(0xFAFAFB);
+        theme.list_hover = c(0xF4F4F6);
+        theme.list_active = c(0xEDEDF0);
+        theme.list_active_border = c(0xEDEDF0);
+        theme.list_even = c(0xFAFAFB);
+        theme.list_head = c(0xFAFAFB);
 
-        theme.muted = c(0xE8E8E5);
-        theme.muted_foreground = c(0x686761);
-        theme.accent = c(0xE7E7E3);
-        theme.accent_foreground = c(0x1D1D1F);
+        // 用户气泡、徽章、图标底
+        theme.muted = c(0xF2F2F5);
+        // 次要文字:三档底色与选中行上都不低于 4.5:1——窄栏 5.13、列表 5.45、列表选中行 4.86、
+        // 窄栏悬停 4.82、窄栏选中钮 4.52(那里的图标用前景色)
+        theme.muted_foreground = c(0x66666F);
+        theme.accent = c(0xEFEFF2);
+        theme.accent_foreground = c(0x1C1C20);
 
-        theme.primary = c(0x0A84FF);
-        theme.primary_hover = c(0x268FFF);
-        theme.primary_active = c(0x0071E3);
+        theme.primary = c(0x0A7AFF);
+        theme.primary_hover = c(0x2A8CFF);
+        theme.primary_active = c(0x0068E0);
         theme.primary_foreground = c(0xFFFFFF);
 
-        theme.secondary = c(0xE8E8E5);
-        theme.secondary_hover = c(0xDEDEDA);
-        theme.secondary_active = c(0xD4D4D0);
-        theme.secondary_foreground = c(0x2B2B2D);
+        theme.secondary = c(0xEFEFF2);
+        theme.secondary_hover = c(0xE6E6EB);
+        theme.secondary_active = c(0xDEDEE4);
+        theme.secondary_foreground = c(0x26262B);
 
-        theme.popover = c(0xFDFDFC);
-        theme.popover_foreground = c(0x1D1D1F);
-        theme.group_box = c(0xFDFDFC);
-        theme.group_box_foreground = c(0x1D1D1F);
-        theme.input = c(0xDADAD6);
+        theme.popover = c(0xFFFFFF);
+        theme.popover_foreground = c(0x1C1C20);
+        theme.group_box = c(0xFFFFFF);
+        theme.group_box_foreground = c(0x1C1C20);
+        theme.input = c(0xDEDEE4);
         theme.selection = ca(0x0A7AFF, 0.22);
-        theme.caret = c(0x0A84FF);
+        theme.caret = c(0x0A7AFF);
 
-        theme.title_bar = c(0xEDEDEA);
-        theme.title_bar_border = c(0xEDEDEA);
+        theme.title_bar = c(0xF3F3F5);
+        theme.title_bar_border = c(0xF3F3F5);
 
-        theme.scrollbar_thumb = c(0xD2D2CF);
-        theme.scrollbar_thumb_hover = c(0xBFBFBC);
+        theme.scrollbar_thumb = c(0xD4D4DA);
+        theme.scrollbar_thumb_hover = c(0xC2C2CA);
 
-        theme.link = c(0x0A84FF);
+        theme.link = c(0x0A7AFF);
         theme.danger = c(0xE5484D);
         theme.danger_hover = c(0xEE5C61);
         theme.danger_active = c(0xD93C42);
         theme.danger_foreground = c(0xFFFFFF);
         theme.success = c(0x2F9E63);
         theme.success_foreground = c(0xFFFFFF);
-        // 琥珀(侧栏 "Live updates off" 状态点用),白字对比 4.9:1
+        // 琥珀(窄栏 "Live updates off" 状态点用),白字对比 4.9:1
         theme.warning = c(0xA16207);
         theme.warning_foreground = c(0xFFFFFF);
         theme.overlay = gpui::hsla(0., 0., 0., 0.25);

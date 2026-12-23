@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   unknown_lines  INTEGER DEFAULT 0,
   parent_key     TEXT NOT NULL DEFAULT '',
   host           TEXT NOT NULL DEFAULT '',
-  spawned        INTEGER NOT NULL DEFAULT 0
+  spawned        INTEGER NOT NULL DEFAULT 0,
+  copy_of        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_agent   ON sessions(agent_id, updated_at DESC);
@@ -204,11 +205,14 @@ CREATE INDEX IF NOT EXISTS idx_wake_lookups_session ON wake_lookups(session_key)
 -- SDK,引擎在 ~/.claude/projects 里另落一份转录,同一段对话会以 Claude Code 身份再列一次)。
 -- key 是替身的会话 key,claimant 是认领方 agent。被认领的 key 不入库(写入闸门在
 -- write_session_guarded / write_meta_only 的事务里),认领落地时已入库的一并删掉;
--- 每轮扫描按认领方整组替换,认领方的会话没了,替身下一轮就回来。只有 GUI 与写库的
--- CLI 碰它,只读读者不查(NEWEST_* 不动)
+-- 每轮扫描按认领方整组替换,认领方的会话没了,替身下一轮就回来。另一种是引擎自己认出的副本
+-- (Alma 用 ACP 跑的 Codex):original 是原件的 key,原件在索引里才认领、不在了就放回来
+-- (sync_linked_claims;整组替换只管 original 为空的)。只有 GUI 与写库的 CLI 碰它,只读读者
+-- 不查(NEWEST_* 不动)
 CREATE TABLE IF NOT EXISTS claimed_sessions (
   key      TEXT PRIMARY KEY,
-  claimant TEXT NOT NULL
+  claimant TEXT NOT NULL,
+  original TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -261,8 +265,14 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 ///       切下来单独一条 Meta,提问不再跟着成 Meta、照常进搜索与提问数;CodeBuddy 改用同一个切法。
 ///       "23" 推上 main 时还没有这条,所以另起一档;
 /// "25" = 用户按停时补写的 `[Request interrupted by user…]` 不算提问(Claude Code 等;原先当用户消息
-///       显示、计数);Qoder 收进 IDE / Qoder CN 的任务转录(PR #81)。"24" 已推上 main,所以另起一档
-pub const FTS_FORMAT: &str = "25";
+///       显示、计数);Qoder 收进 IDE / Qoder CN 的任务转录(PR #81)。"24" 已推上 main,所以另起一档;
+/// "26" = Codex 认出 Alma 用 ACP 开的会话:Alma 塞的系统提示与每轮的上下文切成 Meta(提问不再带着
+///       它们、标题不再是系统提示),会话记上原件(sessions.copy_of),Alma 那个线程在索引里时归它认领;
+/// "27" = 同一产品有命令行又有桌面端 / IDE 的几家挂上来源徽章(sessions.source):Claude Code 按
+///       entrypoint、Antigravity 按会话所在的 app 数据目录、Cursor、Qoder、Kimi Code、CodeBuddy;
+///       Hermes / OpenClaw 的命令行会话也挂 "CLI"。徽章是解析时派生的,老行靠这轮重解析写对。
+///       "26" 已推上 main,所以另起一档
+pub const FTS_FORMAT: &str = "27";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,
@@ -389,6 +399,21 @@ fn open_conn(path: &Path) -> Result<Connection> {
     if !table_has_column(&conn, "sessions", "spawned")? {
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN spawned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // 引擎自己认出的副本记下原件(2026-12-15,Alma 用 ACP 跑的 Codex):原件不在索引里时副本照常
+    // 入库,原件来了按这一列收成认领(sync_linked_claims);认领表记着原件,原件没了放回来。只有
+    // 扫描读它们,不进 NEWEST_COLUMN;老行是空串,FTS_FORMAT "26" 的重解析把 copy_of 写对
+    if !table_has_column(&conn, "sessions", "copy_of")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN copy_of TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !table_has_column(&conn, "claimed_sessions", "original")? {
+        conn.execute(
+            "ALTER TABLE claimed_sessions ADD COLUMN original TEXT NOT NULL DEFAULT ''",
             [],
         )?;
     }
@@ -781,6 +806,34 @@ pub fn missing_index(path: &Path) -> String {
     )
 }
 
+/// `Store::year_activity` 的结果:年度总结要的原始行,分桶与补数在 `wrapped`
+#[derive(Debug, Clone, Default)]
+pub struct YearActivity {
+    pub prompts: Vec<YearPrompt>,
+    pub sessions: Vec<YearSession>,
+    /// 索引里所有 Claude Code 会话的原生 id(任何 host、归档与否)
+    pub claude_ids: std::collections::HashSet<String>,
+}
+
+/// 一次主线用户提问
+#[derive(Debug, Clone)]
+pub struct YearPrompt {
+    pub agent: String,
+    pub ts: i64,
+}
+
+/// 窗内新开的一个会话
+#[derive(Debug, Clone)]
+pub struct YearSession {
+    /// agent 派出去的子会话
+    pub spawned: bool,
+    /// 会话终身累计的 token(没有时间维度,按开会话的那一年算)
+    pub tokens: i64,
+    /// 会话最后用的模型
+    pub model: Option<String>,
+    pub agent: String,
+}
+
 /// 读写分连接(WAL 单写多读);Connection 非 Sync,各自套 Mutex
 pub struct Store {
     write: Mutex<Connection>,
@@ -791,6 +844,8 @@ pub struct Store {
     /// `open_read_only` 建的实例:所有连接(含 insights 的临时连接)都只读,
     /// 写方法在运行期报 SQLITE_READONLY
     read_only: bool,
+    /// `create_counts_only` 建的实例:写入时丢掉消息正文
+    counts_only: bool,
 }
 
 impl Store {
@@ -803,7 +858,37 @@ impl Store {
             read: Mutex::new(open_conn(path)?),
             path: anchored(path),
             read_only: false,
+            counts_only: false,
         })
+    }
+
+    /// 新建一份只用来数的索引(temp_index.rs,用完就删):会话与每条消息的角色、时间都在,正文与标题
+    /// 不存。对话不落进临时目录,也省掉首扫绝大部分时间——那是花在正文与它的全文索引上的。搜不出
+    /// 东西,所以不给 crate 外面用
+    pub(crate) fn create_counts_only(path: &Path) -> Result<Self> {
+        anyhow::ensure!(!path.exists(), "{} already exists", path.display());
+        Ok(Self {
+            counts_only: true,
+            ..Self::open(path)?
+        })
+    }
+
+    pub(crate) fn counts_only(&self) -> bool {
+        self.counts_only
+    }
+
+    /// 会话行入库时的样子:只数数的库不存标题(正文在 `write_session_guarded` 里丢)。没人读它,而
+    /// `upsert_session` 每次都要先在 titles_fts 里按 key 整表找一遍旧标题——表空着,这一步才不随
+    /// 会话数变慢
+    fn stored<'a>(&self, meta: &'a SessionMeta) -> std::borrow::Cow<'a, SessionMeta> {
+        if self.counts_only {
+            std::borrow::Cow::Owned(SessionMeta {
+                title: String::new(),
+                ..meta.clone()
+            })
+        } else {
+            std::borrow::Cow::Borrowed(meta)
+        }
     }
 
     /// 只读打开既有索引库(wake-mcp 这类旁路读者用):不建表、不迁移、不改
@@ -831,6 +916,7 @@ impl Store {
             read: Mutex::new(read),
             path: anchored(path),
             read_only: true,
+            counts_only: false,
         })
     }
 
@@ -874,6 +960,7 @@ impl Store {
     /// 同一事务,先查再删再写会让并发写入的第三份副本被误删;单凭 file_mtime=0
     /// 推断占位也不行,真实文件同样可能给 0(Codex review 二、三、四轮)。
     /// 返回 false = 本次是败方副本,一字未写
+    #[allow(clippy::too_many_arguments)]
     pub fn write_session_guarded(
         &self,
         meta: &SessionMeta,
@@ -882,6 +969,7 @@ impl Store {
         lookups: &[WakeLookup],
         rank_of: &dyn Fn(&str) -> u8,
         supersedes: Option<(&str, i64)>,
+        copy_of: Option<&str>,
     ) -> Result<bool> {
         let mut conn = self.write.lock().unwrap();
         let tx = conn.transaction()?;
@@ -915,9 +1003,73 @@ impl Store {
                 }
             }
         }
-        write_session_tx(&tx, meta, file_mtime, units, lookups)?;
+        // 引擎自己认出的副本(`ParsedSession::copy_of`):原件在(`original_present`)就改记成认领、
+        // 已入库的旧行删掉(删了才算库变了),枚举此后按 key 跳过它;原件不在照常入库、记下原件。
+        // 放在副本裁决之后:同一会话的旧备份收到事件时,不能借它认出的原件把胜出的那份删掉
+        if let Some(original) = copy_of {
+            if original_present(&tx, original)? {
+                let removed = claim_copy(&tx, &meta.key, original)?;
+                tx.commit()?;
+                return Ok(removed);
+            }
+        }
+        let blank: Vec<IndexUnit>;
+        let units = if self.counts_only {
+            blank = units
+                .iter()
+                .map(|u| IndexUnit {
+                    text: String::new(),
+                    sidechain_id: u.sidechain_id.clone(),
+                    ..*u
+                })
+                .collect();
+            &blank
+        } else {
+            units
+        };
+        write_session_tx(&tx, &self.stored(meta), file_mtime, units, lookups)?;
+        tx.prepare_cached("UPDATE sessions SET copy_of = ?2 WHERE key = ?1 AND copy_of <> ?2")?
+            .execute(params![meta.key, copy_of.unwrap_or_default()])?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// 引擎自己认出的副本(sessions.copy_of / claimed_sessions.original)按原件在不在
+    /// (`original_present`)对账:原件没了的认领撤销(副本下一轮扫描回来),原件进了索引的副本
+    /// 收成认领并删行。扫描开头、写库循环之后各跑一次——冷启动时外壳(Alma)排在 roster 末尾,
+    /// 它的线程比副本后入库。都没有要动的只在读连接上看一眼。返回库是否变了
+    pub fn sync_linked_claims(&self) -> Result<bool> {
+        const STALE: &str = "SELECT c.key FROM claimed_sessions c WHERE c.original <> ''
+                             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.key = c.original)
+                             AND NOT EXISTS (SELECT 1 FROM tombstones b WHERE b.key = c.original)";
+        const DUE: &str = "SELECT s.key, s.copy_of FROM sessions s WHERE s.copy_of <> ''
+                           AND (EXISTS (SELECT 1 FROM sessions o WHERE o.key = s.copy_of)
+                                OR EXISTS (SELECT 1 FROM tombstones b WHERE b.key = s.copy_of))";
+        let pending = |conn: &Connection| -> Result<bool> {
+            Ok(conn.query_row(
+                &format!("SELECT EXISTS ({STALE}) OR EXISTS ({DUE})"),
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        if !pending(&self.read.lock().unwrap())? {
+            return Ok(false);
+        }
+        let mut conn = self.write.lock().unwrap();
+        let tx = conn.transaction()?;
+        let released = tx.execute(
+            &format!("DELETE FROM claimed_sessions WHERE key IN ({STALE})"),
+            [],
+        )?;
+        let due: Vec<(String, String)> = tx
+            .prepare(DUE)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (key, original) in &due {
+            claim_copy(&tx, key, original)?;
+        }
+        tx.commit()?;
+        Ok(released > 0 || !due.is_empty())
     }
 
     pub fn write_meta_only(&self, metas: &[(SessionMeta, i64)]) -> Result<()> {
@@ -926,7 +1078,7 @@ impl Store {
         for (meta, mtime) in metas {
             // quick 路径也是写库路径,认领的替身同样挡在门外
             if !is_claimed(&tx, &meta.key)? {
-                upsert_session(&tx, meta, *mtime)?;
+                upsert_session(&tx, &self.stored(meta), *mtime)?;
             }
         }
         tx.commit()?;
@@ -952,22 +1104,31 @@ impl Store {
             let Some(update) = updates.get(&r.file_path) else {
                 continue;
             };
+            // 每轮扫描对每份胜出的副本都跑一遍,语句走缓存、不每行重新编译
             if let Some(project) = update.project.as_deref().filter(|p| !p.is_empty()) {
                 let name = crate::adapters::parse_utils::project_name_of(project);
-                changed |= tx.execute(
-                    "UPDATE sessions SET project_path = ?1, project_name = ?2
-                     WHERE file_path = ?3 AND file_mtime = ?4 AND file_size = ?5
-                       AND parent_key = '' AND (project_path <> ?1 OR project_name <> ?2)",
-                    params![project, name, r.file_path, r.mtime_ms, r.size],
-                )? > 0;
+                changed |= tx
+                    .prepare_cached(
+                        "UPDATE sessions SET project_path = ?1, project_name = ?2
+                         WHERE file_path = ?3 AND file_mtime = ?4 AND file_size = ?5
+                           AND parent_key = '' AND (project_path <> ?1 OR project_name <> ?2)",
+                    )?
+                    .execute(params![project, name, r.file_path, r.mtime_ms, r.size])?
+                    > 0;
             }
-            if let Some(model) = update.model.as_deref().filter(|m| !m.is_empty()) {
-                changed |= tx.execute(
-                    "UPDATE sessions SET model = ?1
-                     WHERE file_path = ?2 AND file_mtime = ?3 AND file_size = ?4
-                       AND model IS NOT ?1",
-                    params![model, r.file_path, r.mtime_ms, r.size],
-                )? > 0;
+            // 模型与来源徽章:侧档知道才写,不知道的不清掉库里已有的
+            for (column, value) in [("model", &update.model), ("source", &update.source)] {
+                let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                changed |= tx
+                    .prepare_cached(&format!(
+                        "UPDATE sessions SET {column} = ?1
+                         WHERE file_path = ?2 AND file_mtime = ?3 AND file_size = ?4
+                           AND {column} IS NOT ?1"
+                    ))?
+                    .execute(params![value, r.file_path, r.mtime_ms, r.size])?
+                    > 0;
             }
         }
         tx.commit()?;
@@ -1913,7 +2074,8 @@ impl Store {
     /// 撤销,否则它藏起来的替身就一直藏着
     pub fn claimants(&self) -> Result<Vec<AgentId>> {
         let conn = self.read.lock().unwrap();
-        let mut stmt = conn.prepare_cached("SELECT DISTINCT claimant FROM claimed_sessions")?;
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT claimant FROM claimed_sessions WHERE original = ''")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let names: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
         Ok(names.iter().filter_map(|n| AgentId::from_str(n)).collect())
@@ -1926,7 +2088,7 @@ impl Store {
         let wanted: std::collections::BTreeSet<&str> = keys.iter().map(String::as_str).collect();
         let unchanged = |conn: &Connection| -> Result<bool> {
             let mut stmt = conn.prepare_cached(
-                "SELECT key FROM claimed_sessions WHERE claimant = ?1 ORDER BY key",
+                "SELECT key FROM claimed_sessions WHERE claimant = ?1 AND original = '' ORDER BY key",
             )?;
             let held: Vec<String> = stmt
                 .query_map(params![claimant.as_str()], |r| r.get::<_, String>(0))?
@@ -1945,26 +2107,11 @@ impl Store {
             return Ok(false);
         }
         tx.execute(
-            "DELETE FROM claimed_sessions WHERE claimant = ?1",
+            "DELETE FROM claimed_sessions WHERE claimant = ?1 AND original = ''",
             params![claimant.as_str()],
         )?;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO claimed_sessions(key, claimant) VALUES (?1, ?2)",
-            )?;
-            for key in &wanted {
-                insert.execute(params![key, claimant.as_str()])?;
-            }
-        }
-        let indexed: Vec<String> = tx
-            .prepare_cached(
-                "SELECT s.key FROM sessions s JOIN claimed_sessions c ON c.key = s.key
-                 WHERE c.claimant = ?1",
-            )?
-            .query_map(params![claimant.as_str()], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for key in &indexed {
-            delete_session_row(&tx, key)?;
+        for key in &wanted {
+            claim_key(&tx, key, claimant.as_str(), "")?;
         }
         tx.commit()?;
         Ok(true)
@@ -2670,6 +2817,70 @@ impl Store {
         Ok(counts)
     }
 
+    /// 统计用的临时连接,不与 UI 的 read 连接抢锁:WAL 多读并发,几十毫秒的统计扫描不该让
+    /// 导航点击的列表查询排队(2026-08-27 Codex review)。连接是这次调用私有的,只读连接也能
+    /// 建 temp 表
+    fn stats_conn(&self) -> Result<Connection> {
+        Ok(if self.read_only {
+            open_conn_ro(&self.path)?
+        } else {
+            open_conn(&self.path)?
+        })
+    }
+
+    /// 年度总结(`wrapped::year_review`)要的原始行,时间窗 `[from_ms, to_ms)`:
+    /// 主线用户提问(`OWN_PROMPT`,同 Insights)、窗内新开的会话、索引里全部 Claude Code 会话的
+    /// 原生 id(补输入历史时去重)。**归档的也算**——年度图数的是这一年真用过的,Insights 不算
+    /// 归档是因为它跟着列表走。多台 host 上同一会话的镜像只算一份(`create_canonical_sessions`)。
+    /// 扫整张 messages 表,调用方走后台。几条查询在同一个读事务里,看到的是同一版索引:CLI 可能
+    /// 正赶上 app 在写库,一个 Claude Code 会话若在查提问之后、查 id 之前被删,已经数过的提问会被
+    /// 输入历史再补一遍
+    pub fn year_activity(&self, from_ms: i64, to_ms: i64) -> Result<YearActivity> {
+        let conn = self.stats_conn()?;
+        let snapshot = conn.unchecked_transaction()?;
+        // 归档了的也算:那一年确实用过
+        create_canonical_sessions(&conn, true)?;
+        let prompts = conn
+            .prepare(&format!(
+                "SELECT s.agent_id, m.ts
+                 FROM messages m JOIN sessions s ON s.key = m.session_key
+                 WHERE {OWN_PROMPT} AND s.key IN canonical_sessions
+                   AND m.ts >= ?1 AND m.ts < ?2"
+            ))?
+            .query_map([from_ms, to_ms], |r| {
+                Ok(YearPrompt {
+                    agent: r.get(0)?,
+                    ts: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let sessions = conn
+            .prepare(
+                "SELECT spawned, COALESCE(tokens_used, 0), model, agent_id FROM sessions
+                 WHERE key IN canonical_sessions AND created_at >= ?1 AND created_at < ?2",
+            )?
+            .query_map([from_ms, to_ms], |r| {
+                Ok(YearSession {
+                    spawned: r.get::<_, i64>(0)? != 0,
+                    tokens: r.get(1)?,
+                    model: r.get(2)?,
+                    agent: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let claude_ids = conn
+            .prepare("SELECT native_id FROM sessions WHERE agent_id = ?1")?
+            .query_map([AgentId::ClaudeCode.as_str()], |r| r.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        // 只读过(写的只有这个连接私有的临时表),回滚与提交一样;显式收尾,别等 drop
+        snapshot.rollback()?;
+        Ok(YearActivity {
+            prompts,
+            sessions,
+            claude_ids,
+        })
+    }
+
     /// Insights 页统计快照。`today` 由调用方传入(streak 相对它计算,
     /// 也让测试不依赖真实时钟);SQL 侧 `'localtime'` 与 chrono `Local`
     /// 同取系统时区,日界一致。messages 全表恰扫两遍(日×时分桶 + 榜单
@@ -2685,43 +2896,15 @@ impl Store {
                 .ok()
                 .filter(|d| *d <= today)
         };
-        // 会话数与提问数只算用户自己开的会话:agent 派出去的子会话(子代理、工作流里的一步)
-        // 不算一场会话,它开头那句"用户消息"是派活的 agent 写的,也不算提问(会话内部的
-        // sidechain 本来就不算);token 照常全算,那是模型实际花掉的(2026-10-12)
-        const OWN_SESSION: &str = "s.spawned = 0";
         // "一条 prompt" 的行集(主线用户消息)——整页口径共用这一个片段,
         // 内联多份的话谓词一漂移,总数就会与分桶/榜单悄悄不一致
         let prompt_rows = format!(
             "FROM messages m JOIN sessions s ON s.key = m.session_key
-             WHERE s.archived = 0 AND m.role = 'user' AND m.sidechain_id IS NULL
-               AND {OWN_SESSION} AND s.key IN canonical_sessions"
+             WHERE s.archived = 0 AND {OWN_PROMPT} AND s.key IN canonical_sessions"
         );
 
-        // 临时连接,不与 UI 的 read 连接抢锁:WAL 多读并发,几十毫秒的
-        // 统计扫描不该让导航点击的列表查询排队(2026-08-27 Codex review)
-        let conn = if self.read_only {
-            open_conn_ro(&self.path)?
-        } else {
-            open_conn(&self.path)?
-        };
-        // 同一会话在多台 host 上各有一份镜像时(两个远程 host 指向同一台机器,
-        // 或本地与远程都有)只算一次:按 (agent, native_id, created_at) 认同一会话
-        // ——native_id 单独不够(Hermes 的 id 是小整数,两台机器的 1 号会话不是
-        // 同一个),created_at 出自文件内容,同 id 同起点即同一会话;没有 created_at
-        // 的不合并。取更新时间最新的那份(最完整),平局按 host 名(本地 '' 最小)。
-        // scanner 层有意保留全部副本(不变量 8⑦:各机续跑会分叉),只是统计口径
-        // 不能把一份对话数两遍(2026-09-14,0.4.0 遗留)。算一次放临时表——这条
-        // 连接是本次调用私有的,只读连接也能建 temp 表;内联成子查询的话下面
-        // 七条语句会各排一遍序
-        conn.execute_batch(
-            "CREATE TEMP TABLE canonical_sessions AS
-             SELECT key FROM (
-                 SELECT key, ROW_NUMBER() OVER (
-                     PARTITION BY agent_id, native_id, created_at,
-                                  CASE WHEN created_at > 0 THEN '' ELSE key END
-                     ORDER BY updated_at DESC, host) AS rn
-                 FROM sessions WHERE archived = 0) WHERE rn = 1",
-        )?;
+        let conn = self.stats_conn()?;
+        create_canonical_sessions(&conn, false)?;
         let mut data = InsightsData {
             as_of: today,
             // Agents asking Wake:窗同 Last 7 days,按调用时刻归窗;与其余语句同一
@@ -2902,6 +3085,37 @@ impl Store {
             }
         }
         drop(stmt);
+
+        // Last 7 days 窗(按创建日的本地日,`week_window_start(today)` 到 today)里的会话:近 7 天
+        // 的 token 与按项目的那张表都按它取,两边别各写一份
+        const CREATED_IN_WEEK: &str = "s.archived = 0 AND s.created_at > 0
+             AND s.key IN canonical_sessions
+             AND date(s.created_at/1000,'unixepoch','localtime') BETWEEN ?1 AND ?2";
+        let window_start = crate::models::week_window_start(today)
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        // 近 7 天的 token:子会话不排除(token 是模型实际花掉的,同概览的 Tokens)
+        data.tokens_7d = conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(s.tokens_used),0) FROM sessions s WHERE {CREATED_IN_WEEK}"
+            ),
+            params![window_start, today_str],
+            |r| r.get(0),
+        )?;
+
+        // 按项目:这周的(只算用户自己开的,同上面的 daily_sessions——各项之和 = Last 7 days 的
+        // Sessions)与全部的(同概览的 Sessions),各按最近活动倒序
+        data.projects_week = project_activity(
+            &conn,
+            &format!("{CREATED_IN_WEEK} AND {OWN_SESSION}"),
+            params![window_start, today_str],
+        )?;
+        data.projects_recent = project_activity(
+            &conn,
+            &format!("s.archived = 0 AND {OWN_SESSION} AND s.key IN canonical_sessions"),
+            params![],
+        )?;
 
         (data.current_streak, data.longest_streak) = compute_streaks(&data.daily, today);
         Ok(data)
@@ -3696,12 +3910,56 @@ fn is_claimed(conn: &Connection, key: &str) -> Result<bool> {
 }
 
 /// 从库里删掉一条会话:派生行、标题索引与会话行本身。删除(remove_sessions)与认领
-/// (replace_claims)共用,墓碑由调用方决定
+/// (`claim_key`)共用,墓碑由调用方决定
 fn delete_session_row(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
     clear_session_rows(tx, key)?;
     tx.execute("DELETE FROM titles_fts WHERE key = ?1", params![key])?;
     tx.execute("DELETE FROM sessions WHERE key = ?1", params![key])?;
     Ok(())
+}
+
+/// 把一个会话记成认领、删掉已入库的那一行(同一事务):外壳列出的替身 `original` 为空(按认领方
+/// 整组替换),引擎认出的副本记着原件。返回删没删掉行
+fn claim_key(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    claimant: &str,
+    original: &str,
+) -> Result<bool> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO claimed_sessions(key, claimant, original) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![key, claimant, original])?;
+    // 没入库的不删:titles_fts 按 key 删是整表扫描
+    let indexed = is_indexed(tx, key)?;
+    if indexed {
+        delete_session_row(tx, key)?;
+    }
+    Ok(indexed)
+}
+
+/// 引擎认出的副本:认领方是原件那一家(key 的第一段)
+fn claim_copy(tx: &rusqlite::Transaction<'_>, key: &str, original: &str) -> Result<bool> {
+    let claimant = original.split(':').next().unwrap_or_default();
+    claim_key(tx, key, claimant, original)
+}
+
+fn is_indexed(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sessions WHERE key = ?1")?
+        .exists(params![key])?)
+}
+
+/// 引擎认出的副本的原件算不算"在":在索引里,或被用户在 Wake 里隐藏了(墓碑按 key 记着)——
+/// 隐藏原件是不想再看到这段对话,不能让它换成副本的身份回来。`sync_linked_claims` 的
+/// STALE / DUE 是同一个判据的 SQL 写法
+fn original_present(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE key = ?1)
+                 OR EXISTS (SELECT 1 FROM tombstones WHERE key = ?1)",
+        )?
+        .query_row(params![key], |r| r.get(0))?)
 }
 
 /// write_session / write_session_guarded 共用的事务内核
@@ -3943,10 +4201,98 @@ fn like_filter(cols: &[&str], terms: &[&str]) -> (String, Vec<Box<dyn rusqlite::
     (sql, args)
 }
 
+/// 按项目汇总会话(`insights` 的两份项目表):一条 (项目, agent) 分组的查询,在 Rust 里并成每个项目
+/// 一项——数量、最近活动、各 agent 几条(多到少,平局按名字)。`wheres` 是对 `sessions s` 的谓词
+fn project_activity(
+    conn: &rusqlite::Connection,
+    wheres: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<crate::models::ProjectActivity>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.project_path, MAX(s.project_name), s.agent_id, COUNT(*), MAX(s.updated_at)
+         FROM sessions s WHERE {wheres}
+         GROUP BY s.project_path, s.agent_id"
+    ))?;
+    let rows = stmt.query_map(args, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+        ))
+    })?;
+    let mut by_path: HashMap<String, crate::models::ProjectActivity> = HashMap::new();
+    for row in rows {
+        let (path, name, agent, n, last) = row?;
+        let entry = by_path
+            .entry(path.clone())
+            .or_insert_with(|| crate::models::ProjectActivity {
+                path,
+                ..Default::default()
+            });
+        if entry.name.is_empty() {
+            entry.name = name;
+        }
+        entry.sessions += n;
+        entry.last_active = entry.last_active.max(last);
+        entry.agents.push((agent, n));
+    }
+    let mut out: Vec<_> = by_path.into_values().collect();
+    for p in &mut out {
+        p.agents
+            .sort_by(|(a_name, a), (b_name, b)| b.cmp(a).then_with(|| a_name.cmp(b_name)));
+    }
+    out.sort_by(|a, b| {
+        b.last_active
+            .cmp(&a.last_active)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(out)
+}
+
+/// 会话数与提问数只算用户自己开的会话:agent 派出去的子会话(子代理、工作流里的一步)
+/// 不算一场会话,它开头那句"用户消息"是派活的 agent 写的,也不算提问(会话内部的
+/// sidechain 本来就不算);token 照常全算,那是模型实际花掉的(2026-10-12)。Insights 与
+/// 年度总结共用
+const OWN_SESSION: &str = "s.spawned = 0";
+/// 一条提问:自己开的会话里的主线用户消息(Insights 与年度总结共用,内联多份的话谓词一漂移,
+/// 两处的数就悄悄对不上)
+const OWN_PROMPT: &str = "m.role = 'user' AND m.sidechain_id IS NULL AND s.spawned = 0";
+
+/// 在统计用的私有连接上建临时表 `canonical_sessions`:同一会话在多台 host 上各有一份镜像时
+/// (两个远程 host 指向同一台机器,或本地与远程都有)只留一份——按 (agent, native_id,
+/// created_at) 认同一会话(native_id 单独不够:Hermes 的 id 是小整数,两台机器的 1 号会话
+/// 不是同一个;created_at 出自文件内容,同 id 同起点即同一会话;没有 created_at 的不合并),
+/// 取更新时间最新的那份(最完整),平局按 host 名(本地 '' 最小)。scanner 层有意保留全部
+/// 副本(不变量 8⑦:各机续跑会分叉),只是统计口径不能把一份对话数两遍(2026-09-14,0.4.0
+/// 遗留)。算一次放临时表:内联成子查询的话每条语句会各排一遍序。`with_archived` 为假时
+/// 归档了的不算(Insights);年度总结算上
+fn create_canonical_sessions(conn: &Connection, with_archived: bool) -> Result<()> {
+    let filter = if with_archived {
+        ""
+    } else {
+        " WHERE archived = 0"
+    };
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE canonical_sessions AS
+         SELECT key FROM (
+             SELECT key, ROW_NUMBER() OVER (
+                 PARTITION BY agent_id, native_id, created_at,
+                              CASE WHEN created_at > 0 THEN '' ELSE key END
+                 ORDER BY updated_at DESC, host) AS rn
+             FROM sessions{filter}) WHERE rn = 1"
+    ))?;
+    Ok(())
+}
+
 /// (current, longest) 连续活跃天数。`daily` 须按日期升序(insights 的
 /// SQL 保证)。current 从 today 往回数;今天尚无活动时允许从昨天起算
 /// (GitHub 惯例:一天没结束不清零),更早断档即为 0。
-fn compute_streaks(daily: &[(chrono::NaiveDate, i64)], today: chrono::NaiveDate) -> (i64, i64) {
+pub(crate) fn compute_streaks(
+    daily: &[(chrono::NaiveDate, i64)],
+    today: chrono::NaiveDate,
+) -> (i64, i64) {
     let mut longest = 0i64;
     let mut run = 0i64;
     let mut prev: Option<chrono::NaiveDate> = None;
@@ -3991,32 +4337,44 @@ pub fn path_or_default(db: Option<&Path>) -> PathBuf {
 /// 索引库路径:macOS 为 ~/Library/Application Support/wake,Linux 为
 /// ~/.local/share/wake,Windows 为 %LOCALAPPDATA%\wake
 /// (从旧 vibex 路径一次性迁移,保留收藏等 user_data)。
-///
-/// Windows 取 data_local_dir 而非 data_dir:后者是漫游 %APPDATA%,而本库
-/// 开 WAL——WAL 要 -shm 共享内存映射,重定向到网络盘的漫游目录上根本打不开
-/// (域环境 Folder Redirection 是标配),Wake 会在启动即致命退出;何况这是
-/// 可随时重建的索引,几百 MB 跟着登录/注销来回同步纯属浪费(2026-08-25 review)
-pub fn default_db_path() -> std::path::PathBuf {
-    #[cfg(target_os = "windows")]
-    let data = dirs::data_local_dir();
-    #[cfg(not(target_os = "windows"))]
-    let data = dirs::data_dir();
-    let data = data.unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = data.join("wake");
-    let db = dir.join("wake.db");
+pub fn default_db_path() -> PathBuf {
+    let db = default_db_file();
     if !db.exists() {
-        let old_db = data.join("vibex").join("vibex-rs.db");
-        if old_db.exists() {
-            let _ = std::fs::create_dir_all(&dir);
+        let old = data_dir().join("vibex");
+        if old.join("vibex-rs.db").exists() {
+            if let Some(dir) = db.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             for suffix in ["", "-wal", "-shm"] {
-                let src = data.join("vibex").join(format!("vibex-rs.db{suffix}"));
+                let src = old.join(format!("vibex-rs.db{suffix}"));
                 if src.exists() {
-                    let _ = std::fs::copy(&src, dir.join(format!("wake.db{suffix}")));
+                    let _ = std::fs::copy(&src, db.with_file_name(format!("wake.db{suffix}")));
                 }
             }
         }
     }
     db
+}
+
+/// 默认位置上还没有索引。只看不写,不像 `default_db_path` 会顺手把旧 vibex 库拷过来
+pub fn no_default_index() -> bool {
+    matches!(default_db_file().try_exists(), Ok(false))
+}
+
+fn default_db_file() -> PathBuf {
+    data_dir().join("wake").join("wake.db")
+}
+
+/// Windows 取 data_local_dir 而非 data_dir:后者是漫游 %APPDATA%,而本库
+/// 开 WAL——WAL 要 -shm 共享内存映射,重定向到网络盘的漫游目录上根本打不开
+/// (域环境 Folder Redirection 是标配),Wake 会在启动即致命退出;何况这是
+/// 可随时重建的索引,几百 MB 跟着登录/注销来回同步纯属浪费(2026-08-25 review)
+fn data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let data = dirs::data_local_dir();
+    #[cfg(not(target_os = "windows"))]
+    let data = dirs::data_dir();
+    data.unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -4034,6 +4392,71 @@ mod tests {
         assert_eq!(cjk_bigrams("コー・ヒー").as_deref(), Some("コー ヒー"));
         assert_eq!(cjk_bigrams("a 字 b"), None);
         assert_eq!(cjk_bigrams("plain text"), None);
+    }
+
+    #[test]
+    fn a_counts_only_index_never_holds_what_was_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wake.db");
+        let store = Store::create_counts_only(&path).unwrap();
+        let meta = SessionMeta {
+            host: String::new(),
+            key: "claude-code:1".into(),
+            id: "1".into(),
+            agent: AgentId::ClaudeCode,
+            title: "Title".into(),
+            project_path: "/tmp/demo".into(),
+            project_name: "demo".into(),
+            file_path: "/tmp/demo/1.jsonl".into(),
+            created_at: 1,
+            updated_at: 2,
+            message_count: 1,
+            size_bytes: 1,
+            git_branch: None,
+            model: None,
+            tokens_used: None,
+            archived: false,
+            source: None,
+            spawned: false,
+            favorite: false,
+            pinned: false,
+        };
+        let unit = IndexUnit {
+            seq: 0,
+            sidechain_id: Some("side".into()),
+            role: Role::User,
+            timestamp: Some(7),
+            text: "zanzibar".into(),
+        };
+        store
+            .write_session_guarded(&meta, 1, &[unit], &[], &|_| 0, None, None)
+            .unwrap();
+        let row: (String, i64, String, String) = store
+            .read
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT role, ts, sidechain_id, text FROM messages",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("user".into(), 7, "side".into(), String::new()));
+        // 标题也不存:quick 那条路同样
+        store.write_meta_only(&[(meta, 1)]).unwrap();
+        let titles: (String, i64) = store
+            .read
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT title FROM sessions), (SELECT COUNT(*) FROM titles_fts)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(titles, (String::new(), 0));
+        // 已有的库不能换成这一种
+        assert!(Store::create_counts_only(&path).is_err());
     }
 
     #[test]

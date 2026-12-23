@@ -19,15 +19,16 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 ## Features
 
 - **Pick up where any agent left off** — every new Claude Code or Codex session starts knowing where your agents left off in the project, and can read any earlier session. [Install the plugin](#claude-code-and-codex-plugins)
-- **One place for every session** — grouped by agent and project, sub-agents under their parent, updated live as your agents write
+- **One place for every session** — one list, filtered by project or agent, sub-agents under their parent, updated live as your agents write
 - **Full-text search** (⌘K / Ctrl+K) — every title and transcript, CJK and code (`useEffect(`) included; jumps straight to the match. Memory files and skills have their own tabs; press Tab to switch
-- **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting
-- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Kooky…) or in Claude / Codex Desktop, in the right project folder
+- **Transcript view** — chat bubbles, inline images, collapsible tool calls, thinking, syntax highlighting; session details in a side panel
+- **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Rex, Kooky…) or in Claude / Codex Desktop, in the right project folder
 - **Manage** — star, pin, export to Markdown, hand a session to another agent, delete to the Trash
 - **Clean up** — find the sessions eating your disk and clear them out in one go
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
 - **Skills** — every skill your agents have installed, which agents share each one, and which copies have drifted apart
 - **Insights** — activity heatmap, streaks, weekly trends, and your top agents, projects and models
+- **Year in review** — every December and January, your year with AI as an image to share. Without Wake: `npx wake-wrapped`
 - **Remote hosts** — mirror the sessions on your other machines over SSH
 - **MCP and CLI** — `wake-mcp` and `wake-cli` let any agent search your history and read transcripts
 - **Links** — `wake://session/…` opens that session in Wake from a terminal, your notes or a chat; the MCP and CLI print them
@@ -38,24 +39,24 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 
 | Agent | Data source | Model | Via |
 |---|---|---|---|
-| Claude Code | `~/.claude/projects/**/*.jsonl` | ✅ | — |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | ✅ | ✅ |
 | Codex CLI | `~/.codex/sessions/**/*.jsonl[.zst]` + `state_5.sqlite` | ✅ | ✅ |
-| Qoder | `~/.qoder/projects/*/*.jsonl` + Qoder IDE / Qoder CN tasks in `projects/*/transcript/*.jsonl` | ✅ | — |
+| Qoder | `~/.qoder/projects/*/*.jsonl` + Qoder IDE / Qoder CN tasks in `projects/*/transcript/*.jsonl` | ✅ | ✅ |
 | Copilot CLI | `~/.copilot/session-store.db` | — | — |
-| Cursor | `~/.cursor/projects/**/agent-transcripts` + Cursor's `state.vscdb` (IDE chats) | ✅ | — |
+| Cursor | `~/.cursor/projects/**/agent-transcripts` + Cursor's `state.vscdb` (IDE chats) | ✅ | ✅ |
 | OpenCode | `~/.local/share/opencode/opencode.db` | ✅ | — |
 | OpenCode 2 (`opencode2`) | `~/.local/share/opencode/{opencode.db,opencode-next.db}` | ✅ | — |
-| Kiro | `~/.kiro/sessions/cli` | ✅ | — |
+| Kiro | `~/.kiro/sessions/*/*/` (v3 engine, Kiro CLI 3.x and Kiro IDE) + `~/.kiro/sessions/cli` (v2 engine) | ✅ | — |
 | Gemini CLI | `~/.gemini/tmp/**/chats` | — | — |
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` | ✅ | — |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | ✅ | — |
 | Grok Build | `~/.grok/sessions/**/updates.jsonl` | ✅ | — |
-| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` | — | — |
+| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` | — | ✅ |
 | Antigravity | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-ide/brain`, `~/.gemini/antigravity-cli/brain` + `~/.gemini/antigravity-cli/conversation_summaries.db` | ✅ | ✅ |
 | DeepSeek Harness (`dsh`) | `~/.dsh/sessions/**/session*.jsonl[.zstd]` | ✅ | — |
 | Hermes Agent | `~/.hermes/state.db` + `profiles/*/state.db` | ✅ | ✅ |
 | OpenClaw | `~/.openclaw/agents/*/agent/openclaw-agent.sqlite` + `agents/*/sessions/*.jsonl` | ✅ | ✅ |
-| CodeBuddy | `~/.codebuddy/projects/*/*.jsonl` | ✅ | — |
+| CodeBuddy | `~/.codebuddy/projects/*/*.jsonl` | ✅ | ✅ |
 | WorkBuddy | `~/.workbuddy/projects/*/*.jsonl` | ✅ | — |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | ✅ | — |
 | Craft Agents | `~/.craft-agent/workspaces/*/sessions/*/session.jsonl` | ✅ | ✅ |
@@ -65,6 +66,8 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 | MiMo Code | `~/.local/share/mimocode/mimocode.db` | ✅ | — |
 | Doubao Work | the Doubao desktop app's agent mode (`Doubao/<profile>/.doubao/agent_mode/workspace/.sessions`) | — | — |
 | Qwen Work (千问办公) | `~/.qwenworkcn/projects/*/*.jsonl` + the QoderWork CN folder it migrated from (`~/.qoderworkcn/projects`) | ✅ | — |
+| Alma | the Alma desktop app's `chat_threads.db` (`~/Library/Application Support/alma` on macOS) | ✅ | — |
+| Droid (Factory) | `~/.factory/sessions/*/*.jsonl` | ✅ | ✅ |
 
 Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respected, and Settings → Session locations adds folders anywhere else.
 
@@ -72,14 +75,17 @@ Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respe
 
 - **Codex** — background threads (auto-review, `/review`, compaction) are skipped; `spawn_agent` sub-agents are listed under their parent
 - **Cursor** — chats are read from transcripts, or from Cursor's own database when there is no transcript
+- **Kiro** — sub-agents are listed under the session that started them, and a v2 session that Kiro moved to v3 under the same id is listed once. Open In resumes a session with `kiro-cli chat --resume-id`
 - **Craft Agents** — on a Claude connection, Wake shows the Craft session and hides the duplicate Claude Code copy
+- **Alma** — each chat shows the version you're looking at after editing or regenerating; when Alma runs Codex, Wake shows the Alma chat and hides the copies Codex saves
 - **Kilo Code** — the new extension, CLI and JetBrains plugin share `kilo.db`; tasks from the legacy extension are listed too
 - **Grok Bot** — conversations live in Grok Bot's cloud; Wake reads the latest messages the desktop app keeps on this computer, a conversation it no longer keeps stays listed with its last message, and deleting one in Wake only hides it
 - **Qwen Work** — runs the Qoder engine; its background memory-compaction and command-check runs are skipped, and sessions are titled by the first thing you typed
 - **MiMo Code** — a session imported from Claude Code, Codex or OpenCode is listed once you continue it in MiMo Code, without the imported part
 - **Doubao Work** — tasks run on your computer are indexed, with the helpers they hand work to listed under them; tasks and helpers that run on Doubao's cloud computer aren't stored locally. Deleting one in Wake only hides it
+- **Droid** — sub-agents, forks and `/btw` side questions are listed under the session they came from, without the history they copied from it
 
-Not supported: Windsurf and Trae (encrypted), Amp, Factory and Warp (cloud only).
+Not supported: Windsurf and Trae (encrypted), Amp and Warp (cloud only).
 
 ## Remote hosts
 
