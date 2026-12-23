@@ -68,6 +68,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 | Qwen Work (千问办公) | `~/.qwenworkcn/projects/*/*.jsonl` + the QoderWork CN folder it migrated from (`~/.qoderworkcn/projects`) | ✅ | — |
 | Alma | the Alma desktop app's `chat_threads.db` (`~/Library/Application Support/alma` on macOS) | ✅ | — |
 | Droid (Factory) | `~/.factory/sessions/*/*.jsonl` | ✅ | ✅ |
+| Finch | `~/.finch/pi/sessions/*/*.jsonl` | ✅ | — |
 
 Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respected, and Settings → Session locations adds folders anywhere else.
 
@@ -84,6 +85,7 @@ Agents' own environment variables (`CODEX_HOME`, `XDG_DATA_HOME`, …) are respe
 - **MiMo Code** — a session imported from Claude Code, Codex or OpenCode is listed once you continue it in MiMo Code, without the imported part
 - **Doubao Work** — tasks run on your computer are indexed, with the helpers they hand work to listed under them; tasks and helpers that run on Doubao's cloud computer aren't stored locally. Deleting one in Wake only hides it
 - **Droid** — sub-agents, forks and `/btw` side questions are listed under the session they came from, without the history they copied from it
+- **Finch** — its sessions are an append-only event log, so Wake follows the transcript's current branch: answers you regenerated and prompts you edited don't show twice. A session you branched inside Finch is listed under the original, with the copied history folded into one note
 
 Not supported: Windsurf and Trae (encrypted), Amp and Warp (cloud only).
 

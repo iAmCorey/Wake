@@ -172,6 +172,9 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::Alma => None,
         // 官方安装脚本装进 ~/.local/bin
         AgentId::Droid => Some("droid"),
+        // Finch 只有桌面 app(会话在 app 里续,`finch://open?id=` 是 app 内深链、
+        // 不是终端命令),不画 Open In
+        AgentId::Finch => None,
     }
 }
 
@@ -266,6 +269,8 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         AgentId::Kiro => Some((vec!["chat".into(), "--resume-id".into(), id.into()], true)),
         // Gemini CLI 没有按会话 id 续会话的形制
         AgentId::Gemini => None,
+        // Finch 同理:只有桌面 app,`finch://open?id=` 只打开 app 内的会话
+        AgentId::Finch => None,
     }
 }
 

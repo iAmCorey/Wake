@@ -8,7 +8,7 @@ from collections import deque
 import numpy as np
 from PIL import Image
 SRC, DST = sys.argv[1], sys.argv[2]
-T = {'grok-bot':.90,'qwenwork':.90,'zcode':.88,'kiro':.88,'omp':.88,
+T = {'grok-bot':.90,'qwenwork':.90,'finch':.90,'zcode':.88,'kiro':.88,'omp':.88,
      'codebuddy':.90,'workbuddy':.90,'kilo':.88,'opencode':.90,'pi':.78,'kimi':.88,'qoder':.92,
      'cursor':.94,'devin':.94,'doubao-work':.94,'droid':.96,'hermes':.98,'openclaw':.98,
      'antigravity':.94,'gemini':.98,'codex':.98,'grok':.94,'copilot':.98}

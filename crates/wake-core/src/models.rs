@@ -34,13 +34,14 @@ pub enum AgentId {
     QwenWork,
     Alma,
     Droid,
+    Finch,
 }
 
 impl AgentId {
     /// 全部 agent,**枚举声明序**(= Ord = 用户钉的侧栏展示序;面板成组、
     /// 表单下拉共用同一顺序)。曾误抄 create_adapters 的构造序,下拉与侧栏
     /// 排序当场对不上——契约测试现在卡它与 Ord 一致
-    pub const ALL: [AgentId; 28] = [
+    pub const ALL: [AgentId; 29] = [
         AgentId::ClaudeCode,
         AgentId::Codex,
         AgentId::Grok,
@@ -69,6 +70,7 @@ impl AgentId {
         AgentId::QwenWork,
         AgentId::Alma,
         AgentId::Droid,
+        AgentId::Finch,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -102,6 +104,7 @@ impl AgentId {
             AgentId::Alma => "alma",
             // 与 kooky 的 AgentTemplate.droid.id 同一个:kooky://resume 按它点名
             AgentId::Droid => "droid",
+            AgentId::Finch => "finch",
         }
     }
 
@@ -135,6 +138,7 @@ impl AgentId {
             "qwenwork" => Some(AgentId::QwenWork),
             "alma" => Some(AgentId::Alma),
             "droid" => Some(AgentId::Droid),
+            "finch" => Some(AgentId::Finch),
             _ => None,
         }
     }
@@ -173,6 +177,8 @@ impl AgentId {
             AgentId::Alma => "Alma",
             // Factory 的 coding agent;产品名就叫 Droid(Codex、Devin 同样不带公司名)
             AgentId::Droid => "Droid",
+            // 桌面 app,界面里就叫 Finch;与 ZCode 一样直接用 app 名
+            AgentId::Finch => "Finch",
         }
     }
 
@@ -302,6 +308,9 @@ impl AgentId {
                     "brands/droid-light.png"
                 }
             }
+            // 官方 app 图标(Finch.app 的 icon.icns 导出的 256px 位图,归一到 640),白色圆角方块上
+            // 一只绿鸟,两模式通用
+            AgentId::Finch => "brands/finch.png",
         }
     }
 
@@ -359,6 +368,9 @@ impl AgentId {
             // 品牌是黑白风车;色板在中等亮度里已经很挤,给离全部现有颜色最远的一档群青(最近的
             // CodeBuddy 紫 ΔE00 15.5)
             AgentId::Droid => 0x2828BD,
+            // app 图标的薄荷绿与 Pi、WorkBuddy、Qwen Work 三个绿都只有 ΔE00 3~7;压深转青一档,
+            // 最近的 Pi 11.1、第二近 11.2(与 Kilo、MiMo 的 11.7/11.9 同一量级)
+            AgentId::Finch => 0x1B9891,
         }
     }
 
