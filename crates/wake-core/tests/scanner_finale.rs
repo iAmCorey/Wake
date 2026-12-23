@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use serde_json::json;
 use wake_core::adapters::claude::ClaudeAdapter;
 use wake_core::adapters::codex::CodexAdapter;
+use wake_core::adapters::droid::DroidAdapter;
 use wake_core::adapters::AgentAdapter;
 use wake_core::db::Store;
 use wake_core::mcp::tools::{self, TranscriptCache};
@@ -845,6 +846,8 @@ struct SeedAdapter {
     /// 关系只记派出去的子会话(Grok 的登记表)
     links_spawn: bool,
     rank: u8,
+    /// 解析出的原件(`ParsedSession::copy_of`):模拟 Alma 用 ACP 开的 Codex 会话
+    copy_of: Option<(AgentId, String)>,
 }
 
 impl AgentAdapter for SeedAdapter {
@@ -899,6 +902,7 @@ impl AgentAdapter for SeedAdapter {
             units: Vec::new(),
             unknown_line_count: 0,
             wake_lookups: Vec::new(),
+            copy_of: self.copy_of.clone(),
         })
     }
     fn parse_transcript(&self, _: &SessionFileRef) -> Result<ParsedTranscript> {
@@ -921,6 +925,7 @@ impl AgentAdapter for SeedAdapter {
             links_unknown: self.links_unknown,
             links_spawn: self.links_spawn,
             rank: self.rank,
+            copy_of: self.copy_of.clone(),
         })
     }
 }
@@ -1319,6 +1324,7 @@ fn seed(agent: AgentId, root: &str, path: &str, native_id: &str, mtime: i64) -> 
         links_unknown: false,
         links_spawn: false,
         rank: 0,
+        copy_of: None,
     }
 }
 
@@ -1359,6 +1365,7 @@ fn tombstoned_session_does_not_resurrect_on_rescan() {
         links_unknown: false,
         links_spawn: false,
         rank: 0,
+        copy_of: None,
     })];
     let rec = Recorder::new();
 
@@ -2191,7 +2198,11 @@ fn antigravity_cli_transcript_is_read() {
         run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
         let s = store.get_session(KEY).unwrap().expect("会话入库");
         assert_eq!(s.file_path, transcript.to_string_lossy(), "转录压过卡片");
-        assert_eq!(s.source, None, "CLI 是默认形态,不挂 via 徽章");
+        assert_eq!(
+            s.source.as_deref(),
+            Some("CLI"),
+            "命令行起的会话也挂来源徽章"
+        );
     }
 }
 
@@ -3150,4 +3161,145 @@ fn a_refresh_rereads_a_database_whose_mtime_did_not_move() {
         .unwrap();
     run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
     assert!(!indexed(), "库的 mtime 没动,刷新也得看见会话已经删了");
+}
+
+/// 引擎认出的副本(Alma 用 ACP 开的 Codex 会话,`ParsedSession::copy_of`)跟着原件走:原件在索引里时
+/// 副本不入库、记成认领——冷启动时原件排在 roster 末尾、比副本后入库,收尾的对账收走;原件已在时
+/// 新来的副本在写库的事务里当场认领;原件没了认领撤销,副本下一轮扫描回来;原件回来再收走。用户在
+/// Wake 里隐藏了原件也算在:这段对话不能换成副本的身份回来
+#[test]
+fn engine_copies_follow_their_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = temp_store(dir.path());
+    let alma_root = dir.path().join("alma");
+    std::fs::create_dir_all(&alma_root).unwrap();
+    let alma_path = format!("{}#t1", alma_root.join("chat_threads.db").display());
+    // 每份副本一个实例,根各不相同(同根的两个实例,文件只归其中一个)
+    let copy = |id: &str| {
+        let mut codex = seed(
+            AgentId::Codex,
+            &format!("/tmp/codex-{id}"),
+            &format!("/tmp/codex-{id}/rollout.jsonl"),
+            id,
+            5,
+        );
+        codex.copy_of = Some((AgentId::Alma, "t1".to_string()));
+        Box::new(codex) as Box<dyn AgentAdapter>
+    };
+    let alma = || {
+        Box::new(seed(
+            AgentId::Alma,
+            alma_root.to_str().unwrap(),
+            &alma_path,
+            "t1",
+            5,
+        )) as Box<dyn AgentAdapter>
+    };
+    let claimed = |key: &str| store.claimed_keys().unwrap().contains(key);
+    let indexed = |key: &str| store.get_session(key).unwrap().is_some();
+    let rec = Recorder::new();
+
+    // 冷启动:副本先入库,原件随后,收尾的对账把副本收走
+    let both = vec![copy("copy-1"), alma()];
+    run_scan(&both, &store, &rec, true).unwrap();
+    assert!(indexed("alma:t1"));
+    assert!(!indexed("codex:copy-1") && claimed("codex:copy-1"));
+    // 再扫一轮(全量重解析)也不回来
+    run_scan(&both, &store, &rec, true).unwrap();
+    assert!(!indexed("codex:copy-1"));
+
+    // 原件已在:新来的副本在写库的事务里当场认领
+    let more = vec![copy("copy-1"), copy("copy-2"), alma()];
+    run_scan(&more, &store, &rec, false).unwrap();
+    assert!(!indexed("codex:copy-2") && claimed("codex:copy-2"));
+
+    // 原件没了(location 停用):认领撤销,副本下一轮扫描回来
+    let copies = vec![copy("copy-1"), copy("copy-2")];
+    run_scan(&copies, &store, &rec, true).unwrap();
+    assert!(!indexed("alma:t1"));
+    assert!(!claimed("codex:copy-1") && !claimed("codex:copy-2"));
+    run_scan(&copies, &store, &rec, false).unwrap();
+    assert!(indexed("codex:copy-1") && indexed("codex:copy-2"));
+
+    // 原件回来:库里记着它的副本收走,不用等副本的文件变
+    run_scan(&more, &store, &rec, false).unwrap();
+    assert!(!indexed("codex:copy-1") && claimed("codex:copy-1"));
+    assert!(!indexed("codex:copy-2") && claimed("codex:copy-2"));
+
+    // 隐藏原件:副本照旧藏着,隐藏之后才冒出来的副本也当场认领
+    store
+        .remove_trashed_sessions(&["alma:t1".to_string()], &HashMap::new())
+        .unwrap();
+    let three = vec![copy("copy-1"), copy("copy-2"), copy("copy-3"), alma()];
+    run_scan(&three, &store, &rec, true).unwrap();
+    assert!(!indexed("alma:t1"));
+    for key in ["codex:copy-1", "codex:copy-2", "codex:copy-3"] {
+        assert!(!indexed(key) && claimed(key), "{key}");
+    }
+    // 取消隐藏:原件回来,副本仍归它
+    store
+        .release_tombstones(&["alma:t1".to_string()], &[])
+        .unwrap();
+    run_scan(&three, &store, &rec, false).unwrap();
+    assert!(indexed("alma:t1"));
+    assert!(!indexed("codex:copy-3") && claimed("codex:copy-3"));
+}
+
+/// 分支下面随父会话删的子会话停在分支上,不压到原会话(Droid:fork 派出去的 Task 子代理)。删原
+/// 会话时 fork 连同它派的子代理留下;删 fork 时子代理随它走(Codex review 2026-12-16)
+#[test]
+fn spawned_children_of_a_branch_stay_with_the_branch() {
+    const A: &str = "a0000000-0000-4000-8000-00000000000a";
+    const B: &str = "b0000000-0000-4000-8000-00000000000b";
+    const C: &str = "c0000000-0000-4000-8000-00000000000c";
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("sessions").join("-tmp-proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = |id: &str, text: &str, at: &str| {
+        json!({"type": "message", "id": id, "timestamp": at,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+    };
+    let write = |id: &str, rows: Vec<serde_json::Value>| {
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(project.join(format!("{id}.jsonl")), body).unwrap();
+    };
+    write(
+        A,
+        vec![
+            json!({"type": "session_start", "id": A, "title": "Original", "cwd": "/tmp/proj"}),
+            prompt("m1", "start here", "2026-12-15T09:00:00.000Z"),
+        ],
+    );
+    write(
+        B,
+        vec![
+            json!({"type": "session_start", "id": B, "title": "Fork", "cwd": "/tmp/proj",
+                "parent": A, "forkedAtMessageId": "m1"}),
+            prompt("m1", "start here", "2026-12-15T09:00:00.000Z"),
+            prompt("m2", "keep going in the fork", "2026-12-15T10:00:00.000Z"),
+        ],
+    );
+    write(
+        C,
+        vec![
+            json!({"type": "session_start", "id": C, "title": "Count files", "cwd": "/tmp/proj",
+                "callingSessionId": B, "callingToolUseId": "toolu_b"}),
+            prompt("s1", "count the files", "2026-12-15T10:01:00.000Z"),
+        ],
+    );
+    let adapters: Vec<Box<dyn AgentAdapter>> =
+        vec![DroidAdapter::new().with_custom_root(home.path().to_path_buf())];
+    let dir = tempfile::tempdir().unwrap();
+    let store = temp_store(dir.path());
+    run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
+    let key = |id: &str| format!("droid:{id}");
+    let deleted = |id: &str| {
+        let meta = store.get_session(&key(id)).unwrap().unwrap();
+        let plan = wake_core::cleanup::delete_plan(&store, &adapters, &meta).unwrap();
+        let keys: Vec<String> = plan.sessions.iter().map(|s| s.key.clone()).collect();
+        (keys, plan.kept_branches)
+    };
+
+    assert_eq!(deleted(A), (vec![key(A)], 1), "fork 连同它派的子代理留下");
+    assert_eq!(deleted(B), (vec![key(B), key(C)], 0), "子代理随 fork 走");
 }

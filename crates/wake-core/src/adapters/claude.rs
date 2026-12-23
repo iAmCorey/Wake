@@ -559,6 +559,37 @@ struct ParseResult {
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
+    /// 会话从哪个入口起的(来源徽章,见 `surface_of`)
+    source: Option<String>,
+}
+
+/// 这一行记的入口(`entrypoint`,Claude Code 的 `CLAUDE_CODE_ENTRYPOINT`)→ 来源徽章。名字照
+/// Claude Code 2.1.335 程序里的入口表:没设时交互的命令行是 cli、`-p` 是 sdk-cli;桌面端
+/// (Code 标签页)几种、VS Code 扩展、Agent SDK、`mcp serve`、GitHub Action、云端各入口
+/// (remote*)、桌面端的 SSH 远程、Slack / Teams。`entrypointInherited` 是桌面会话里的工具
+/// 不带交互起的子进程(如 Bash 里跑的 `claude -p`):入口是从环境变量继承来的,照它本来的
+/// 算法该是 sdk-cli。认不出的原样,没记的不挂
+fn surface_of(row: &Value) -> Option<String> {
+    let entrypoint = text_at(row, "entrypoint")?;
+    if true_at(row, "entrypointInherited") {
+        return Some("SDK".to_string());
+    }
+    Some(
+        match entrypoint {
+            "cli" => "CLI",
+            "claude-desktop" | "claude-desktop-3p" | "local-agent" | "local_agent" => "Desktop",
+            "claude-vscode" => "IDE extension",
+            "sdk-cli" | "sdk-ts" | "sdk-py" => "SDK",
+            "mcp" => "MCP",
+            "claude-code-github-action" => "GitHub Action",
+            "ssh-remote" => "SSH",
+            "claude_in_slack" | "claude-in-slack" => "Slack",
+            "claude-in-teams" => "Teams",
+            remote if remote.starts_with("remote") => "Remote",
+            other => other,
+        }
+        .to_string(),
+    )
 }
 
 #[derive(Default)]
@@ -650,6 +681,9 @@ fn parse_claude_jsonl(
     // 第一个时间戳
     let mut cut: Option<usize> = None;
     let mut own_created_at: i64 = 0;
+    // 会话从哪个入口起的,与分支开头复制来的那段记的(那是原件的入口)
+    let mut source: Option<String> = None;
+    let mut copied_source: Option<String> = None;
 
     for row in jsonl_values(reader) {
         let Some(row) = row? else {
@@ -674,6 +708,17 @@ fn parse_claude_jsonl(
         let in_prefix = inherited.is_some() && cut.is_none();
         if !in_prefix && own_created_at == 0 {
             own_created_at = row.get("timestamp").map(to_epoch_ms).unwrap_or(0);
+        }
+        // 入口取第一条记了它的行:桌面端开的会话后来在命令行里续(`claude --resume`),后面的
+        // 行记 cli,徽章仍是起它的那一端(Codex 的 originator 同样只看首行)。分支只在自己的
+        // 行一条都没记时才退回复制来的那段
+        let slot = if in_prefix {
+            &mut copied_source
+        } else {
+            &mut source
+        };
+        if slot.is_none() {
+            *slot = surface_of(&row);
         }
 
         if typ == "custom-title" {
@@ -951,6 +996,7 @@ fn parse_claude_jsonl(
         created_at,
         updated_at,
         unknown_lines,
+        source: source.or(copied_source),
     })
 }
 
@@ -1043,7 +1089,7 @@ fn build_meta(r: &SessionFileRef, p: &ParseResult) -> SessionMeta {
             None
         },
         archived: false,
-        source: None,
+        source: p.source.clone(),
         spawned: false,
         favorite: false,
         pinned: false,
@@ -1379,7 +1425,7 @@ mod tests {
     }
 
     /// 项目目录里的一份会话:一行 queue-operation 定下"什么时候写下",一条共有的提问(根
-    /// uuid 相同),分支再加一条自己的。返回 (目录, 原件, 分支)
+    /// uuid 相同,记着桌面端的入口),分支再加一条自己的(没记入口)。返回 (目录, 原件, 分支)
     fn stage_branch(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let dir = root.join("-w");
         fs::create_dir_all(&dir).unwrap();
@@ -1389,7 +1435,7 @@ mod tests {
                     r#"{{"type":"queue-operation","timestamp":"{opened}","sessionId":"{id}"}}"#
                 ),
                 format!(
-                    r#"{{"type":"user","uuid":"u1","timestamp":"2026-09-01T08:00:01.000Z","sessionId":"{id}","message":{{"role":"user","content":"why does login time out"}}}}"#
+                    r#"{{"type":"user","uuid":"u1","timestamp":"2026-09-01T08:00:01.000Z","sessionId":"{id}","entrypoint":"claude-desktop","message":{{"role":"user","content":"why does login time out"}}}}"#
                 ),
             ];
             if let Some(own) = own {
@@ -1653,5 +1699,80 @@ mod tests {
         );
         assert_eq!(decode_project_dir(&format!("{encoded}-nope")), None);
         assert_eq!(decode_project_dir("Users-x"), None, "不是绝对路径形态");
+    }
+
+    /// 入口 → 来源徽章:照 Claude Code 自己的入口表,认不出的原样,没记的不挂
+    #[test]
+    fn entrypoints_name_the_surface() {
+        let of = |row: Value| surface_of(&row);
+        for (entrypoint, badge) in [
+            ("cli", "CLI"),
+            ("claude-desktop", "Desktop"),
+            ("claude-desktop-3p", "Desktop"),
+            ("local-agent", "Desktop"),
+            ("claude-vscode", "IDE extension"),
+            ("sdk-cli", "SDK"),
+            ("sdk-py", "SDK"),
+            ("mcp", "MCP"),
+            ("claude-code-github-action", "GitHub Action"),
+            ("remote", "Remote"),
+            ("remote_mobile", "Remote"),
+            ("ssh-remote", "SSH"),
+            ("claude-in-slack", "Slack"),
+            ("claude-in-teams", "Teams"),
+            ("bench", "bench"),
+        ] {
+            assert_eq!(
+                of(serde_json::json!({ "entrypoint": entrypoint })).as_deref(),
+                Some(badge),
+                "{entrypoint}"
+            );
+        }
+        assert_eq!(of(serde_json::json!({"type": "user"})), None);
+        assert_eq!(of(serde_json::json!({"entrypoint": ""})), None);
+        assert_eq!(
+            of(serde_json::json!({"entrypoint": "claude-desktop", "entrypointInherited": true}))
+                .as_deref(),
+            Some("SDK"),
+            "桌面会话里的工具不带交互起的子进程,入口是继承来的"
+        );
+    }
+
+    /// 徽章是起会话的那一端:桌面端开、命令行里续的仍是 Desktop;分支看自己的行记的入口,
+    /// 自己的行都没记才退回复制来的那段
+    #[test]
+    fn the_badge_names_where_the_session_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, original, branch) = stage_branch(tmp.path());
+        let adapter = ClaudeAdapter::at(tmp.path().to_path_buf(), None, false);
+        assert!(adapter.branches_in(&dir).contains_key(&branch));
+        let source = |path: &Path| {
+            let r = default_file_ref(AgentId::ClaudeCode, path).unwrap();
+            adapter.parse(&r, false).unwrap().0.source
+        };
+        assert_eq!(source(&original).as_deref(), Some("Desktop"));
+        assert_eq!(
+            source(&branch).as_deref(),
+            Some("Desktop"),
+            "自己的行没记入口,退回复制来的那段"
+        );
+
+        // 两份后来都在命令行里续了一句
+        for (path, id) in [(&original, "a"), (&branch, "b")] {
+            let resumed = format!(
+                r#"{{"type":"user","uuid":"{id}-cli","timestamp":"2026-09-03T08:00:00.000Z","sessionId":"{id}","entrypoint":"cli","message":{{"role":"user","content":"go on"}}}}"#
+            );
+            fs::write(path, fs::read_to_string(path).unwrap() + &resumed + "\n").unwrap();
+        }
+        assert_eq!(
+            source(&original).as_deref(),
+            Some("Desktop"),
+            "命令行里续的仍算桌面端开的"
+        );
+        assert_eq!(
+            source(&branch).as_deref(),
+            Some("CLI"),
+            "分支看自己的行里第一条记了入口的"
+        );
     }
 }

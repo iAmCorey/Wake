@@ -25,10 +25,13 @@ if [ ! -f "$ASSETS/icon-1024.png" ] || [ "$ASSETS/icon.svg" -nt "$ASSETS/icon-10
 fi
 ICONSET=$(mktemp -d)/wake.iconset
 mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  sips -z $size $size "$ASSETS/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" > /dev/null
-  double=$((size * 2))
-  sips -z $double $double "$ASSETS/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" > /dev/null
+# 不放 16px / 32px 这几档:macOS 26 会给它们套一圈灰底,
+# 缺了就由系统从 64px 那档缩,没有灰底、图案也更大
+render() { sips -z "$1" "$1" "$ASSETS/icon-1024.png" --out "$ICONSET/$2.png" > /dev/null; }
+render 64 icon_32x32@2x
+for size in 128 256 512; do
+  render $size icon_${size}x${size}
+  render $((size * 2)) icon_${size}x${size}@2x
 done
 mkdir -p dist
 iconutil -c icns "$ICONSET" -o dist/wake.icns
@@ -68,6 +71,9 @@ for bin in "${BINS[@]}"; do
   cp "$BUILD/$bin" "$APP/Contents/MacOS/$bin"
 done
 cp dist/wake.icns "$APP/Contents/Resources/wake.icns"
+# 年度总结的图用的字(WakeCard,由 Mona Sans 切出,编进了二进制)按 SIL OFL 1.1 分发,
+# 许可证要跟着发行包走
+cp crates/wake-core/assets/fonts/OFL.txt "$APP/Contents/Resources/OFL.txt"
 # 版本号从 workspace Cargo.toml 单一来源读取,勿在此硬编码
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$APP/Contents/Info.plist" <<PLIST

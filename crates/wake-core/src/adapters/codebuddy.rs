@@ -270,6 +270,10 @@ struct ParseResult {
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
+    /// 第一条 `session-meta` 快照里记的宿主(`codebuddy.ai/hostKind`),作来源徽章:IDE(5.x)起的
+    /// 写 `ide`(PR #88 作者的真实会话),命令行的写法没见过实物,按 `cli` 认、别的写法原样;没有
+    /// 快照的(老版本、子代理文件)不挂
+    host_kind: Option<String>,
 }
 
 fn flush_assistant(
@@ -361,6 +365,7 @@ fn parse_codebuddy_jsonl(
         created_at: 0,
         updated_at: 0,
         unknown_lines: 0,
+        host_kind: None,
     };
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut pending: Option<PendingAssistant> = None;
@@ -390,6 +395,15 @@ fn parse_codebuddy_jsonl(
                     } else {
                         out.ai_title = t;
                     }
+                }
+                continue;
+            }
+            "session-meta" => {
+                if out.host_kind.is_none() {
+                    out.host_kind = row
+                        .get("meta")
+                        .and_then(|meta| text_at(meta, "codebuddy.ai/hostKind"))
+                        .map(String::from);
                 }
                 continue;
             }
@@ -572,7 +586,8 @@ fn build_meta(agent: AgentId, r: &SessionFileRef, parsed: &ParseResult) -> Sessi
         model: parsed.model.clone(),
         tokens_used: (parsed.tokens_used > 0).then_some(parsed.tokens_used),
         archived: false,
-        source: None,
+        // WorkBuddy 只有桌面 app,不挂
+        source: launch_surface(parsed.host_kind.as_deref()).filter(|_| agent == AgentId::Codebuddy),
         spawned: false,
         favorite: false,
         pinned: false,

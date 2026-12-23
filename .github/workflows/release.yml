@@ -3,6 +3,9 @@
 # 后各自补传资产(macOS zip、Linux arm64+amd64 的 tar.gz 与 deb、Windows
 # zip),全部产物自动产出。gpui 的 shader 编译无法交叉,三端都在各自原生
 # runner 上构建。
+# 六个安装包都传完之后,cli job 再补传每个平台单独的 wake-cli 与它的 sha256
+# (npm 包 wake-wrapped 下载的是它)。文件名 wake-cli-<版本>-<平台>-<架构>,
+# 改名要连 npm/wake-wrapped/lib/builds.mjs 一起改(tests/cli.rs 有核对)。
 # 已存在的同名资产一律跳过、绝不覆盖——先传上去的(含维护者本机打的)是
 # 发布物;要重出坏产物,先 gh release delete-asset 再重跑本 workflow。
 name: Release
@@ -45,6 +48,18 @@ jobs:
           elif [[ "$GITHUB_REF_NAME" == release/* ]]; then tag="${GITHUB_REF_NAME#release/}"
           else tag="$GITHUB_REF_NAME"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # 手动派发时 tag 是填的、代码是所选的分支,两者可以不是同一版:安装包按 Cargo.toml 起名、
+      # 单独的 wake-cli 按 tag 起名,对不上就是把这一版的二进制传到另一版名下
+      - name: Check the tag is this version
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::$TAG was asked for, but this commit builds $version"
+            exit 1
+          fi
 
       # notes = CHANGELOG 里 "## [X.Y.Z]" 到下一个版本头之间的段落;
       # release 已存在时不再动它的 notes
@@ -102,6 +117,22 @@ jobs:
               gh release upload "$TAG" "$f"
             fi
           done
+
+      # 从已签名的 app 里取,Universal、ad-hoc 签名原样带着
+      - name: Stage wake-cli
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          mkdir -p dist/cli
+          cp dist/Wake.app/Contents/MacOS/wake-cli "dist/cli/wake-cli-${TAG#v}-macos-universal"
+          codesign --verify --strict dist/cli/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wake-cli-macos
+          path: dist/cli
+          if-no-files-found: error
+          overwrite: true
 
   linux:
     name: Linux tar.gz + deb (${{ matrix.os }})
@@ -179,6 +210,84 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
+
+      - name: Stage wake-cli
+        shell: bash
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          mkdir -p dist/cli
+          cp target/release/wake-cli.exe "dist/cli/wake-cli-${TAG#v}-windows-x86_64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wake-cli-windows
+          path: dist/cli
+          if-no-files-found: error
+          overwrite: true
+
+  # 静态链接(musl)的 wake-cli:上面 linux job 的产物要求 glibc 与 ubuntu-24.04 一样新,
+  # 单独下载的这份什么发行版都得能跑。只编 wake-core,用不着 gpui 的系统依赖
+  cli-linux:
+    name: wake-cli ${{ matrix.build }}
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, build: linux-arm64, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-24.04, build: linux-amd64, target: x86_64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install musl compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          cargo build --release -p wake-core --bin wake-cli --target ${{ matrix.target }}
+          mkdir -p dist/cli
+          cp target/${{ matrix.target }}/release/wake-cli "dist/cli/wake-cli-${TAG#v}-${{ matrix.build }}"
+          dist/cli/wake-cli-* --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wake-cli-${{ matrix.build }}
+          path: dist/cli
+          if-no-files-found: error
+          overwrite: true
+
+  # 等六个安装包都传完才传:官网按"资产够六个"判断一个 Release 齐了没有,先传这些会让它
+  # 把还缺安装包的版本当成齐的
+  cli:
+    name: Upload wake-cli
+    needs: [release, macos, linux, windows, cli-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wake-cli-*
+          path: dist/cli
+          merge-multiple: true
+
+      - name: Upload (skip existing)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: scripts/upload-wake-cli.sh "$TAG" dist/cli
 
   # 官网(web/,托管在 Vercel)的下载按钮在构建时从 GitHub 读最新的完整 Release
   # (六个产物齐了才算)。三端都传完后触发一次重新部署,新版本的下载链接才会

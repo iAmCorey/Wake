@@ -80,6 +80,23 @@ jobs:
         if: runner.os == 'Linux' || runner.os == 'Windows'
         run: cargo test -p wake-core --lib cleanup::tests::system_trash_cleanup_round_trip -- --ignored --exact
 
+      # 发版另出一份静态链接的 wake-cli(release.yml 的 cli-linux),这里先确认它编得过、跑得起来
+      - name: Build static wake-cli
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build -p wake-core --bin wake-cli --target x86_64-unknown-linux-musl
+          target/x86_64-unknown-linux-musl/debug/wake-cli --version
+
+      # npm 包 wake-wrapped 的启动脚本,在它声明支持的最低 Node 版本上跑;不联网
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+      - name: Test the npm launcher
+        working-directory: npm/wake-wrapped
+        run: node --test
+
       # UI crate 内不启动窗口的纯逻辑单测；联网测试标为 ignored
       - name: Test app logic
         run: cargo test -p wake

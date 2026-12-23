@@ -379,16 +379,6 @@ fn native_id(session: &str, agent: &str) -> String {
     format!("{session}/{agent}")
 }
 
-/// 文件的 (mtime, size);不在(或不是普通文件)是 None,在却读不出元数据报错——`stat_stamp` 把两者都当
-/// 没有,这里要分开
-fn file_stamp(path: &Path) -> io::Result<Option<(i64, i64)>> {
-    match fs::metadata(path) {
-        Ok(meta) => Ok(meta.is_file().then(|| (mtime_ms(&meta), meta.len() as i64))),
-        Err(e) if is_absent(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// 目录下的子目录(点开头的不算),按路径排
 fn subdirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(dir)?

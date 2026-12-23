@@ -3,12 +3,51 @@ use super::*;
 mod filter;
 mod history;
 mod rows;
-use gpui_component::{checkbox::Checkbox, popover::Popover, Disableable as _};
+use gpui_component::Disableable as _;
 use std::sync::atomic::AtomicBool;
 use wake_core::cleanup::{
     self, CleanupBatch, CleanupCandidate, CleanupEntry, CleanupInventory, CleanupOptions,
     CleanupReview, CleanupSort, TargetStatus, TimeField, UnavailableSession,
 };
+
+/// 清理页筛选栏的元素 id(与三页的分开)
+const CLEANUP_BAR_IDS: super::filter_bar::BarIds = super::filter_bar::BarIds {
+    trigger: "cleanup-filter-trigger",
+    panel: "cleanup-filter",
+    tag: "cleanup-filter-tag",
+    tag_x: "cleanup-filter-tag-x",
+};
+
+/// 勾选框(2026-12-19 用户定):15 见方、圆角 4、1.5 的边(`check_border`);勾上 = 中性深色实底 +
+/// 反色勾(`ink` / `on_ink`,不用蓝)。点哪里切换由外面的行管
+pub(super) fn check_box(checked: bool, disabled: bool, theme: &gpui_component::Theme) -> Div {
+    let accents = crate::theme::accents(theme.mode.is_dark());
+    div()
+        .size(zpx(15.))
+        .flex_shrink_0()
+        .rounded(RADIUS_BADGE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |b| {
+            b.bg(accents.ink).child(
+                icon("icons/check-bold.svg")
+                    .with_size(zpx(11.))
+                    .text_color(accents.on_ink),
+            )
+        })
+        .when(!checked, |mut b| {
+            let w: gpui::AbsoluteLength = zpx(1.5).into();
+            b.style().border_widths = gpui::EdgesRefinement {
+                top: Some(w),
+                right: Some(w),
+                bottom: Some(w),
+                left: Some(w),
+            };
+            b.border_color(accents.check_border)
+        })
+        .when(disabled, |b| b.opacity(0.4))
+}
 
 pub(super) struct CleanupState {
     pub open: bool,
@@ -22,6 +61,9 @@ pub(super) struct CleanupState {
     filter_input: Option<Entity<InputState>>,
     filter_query: String,
     filter_scroll: ScrollHandle,
+    /// 筛选面板开着没有(受控:标签行末尾的 "+N" 也能打开它)与 Sources 停在哪一页
+    filter_open: bool,
+    filter_tab: super::filter_bar::FilterKind,
     now: i64,
     loading: bool,
     busy: bool,
@@ -40,6 +82,13 @@ pub(super) struct CleanupState {
     refresh_after_history: bool,
     scroll: UniformListScrollHandle,
 }
+impl CleanupState {
+    /// 清理记录或一次清理的结果开着:那时占窄栏右边整块(shell 据此分派版面)
+    pub(super) fn showing_history(&self) -> bool {
+        self.history_open || self.result.is_some()
+    }
+}
+
 impl Default for CleanupState {
     fn default() -> Self {
         Self {
@@ -54,6 +103,8 @@ impl Default for CleanupState {
             filter_input: None,
             filter_query: String::new(),
             filter_scroll: ScrollHandle::new(),
+            filter_open: false,
+            filter_tab: super::filter_bar::FilterKind::Agent,
             now: 0,
             loading: false,
             busy: false,
@@ -74,8 +125,6 @@ impl Default for CleanupState {
         }
     }
 }
-const CLEANUP_DATE_WIDTH: Zpx = Zpx(112.);
-const CLEANUP_SIZE_WIDTH: Zpx = Zpx(88.);
 
 fn bytes(n: u64) -> String {
     if n == 0 {
@@ -94,19 +143,23 @@ fn sort_label(s: CleanupSort) -> &'static str {
         CleanupSort::Size => t("File size"),
     }
 }
-fn time_label(ti: TimeField) -> &'static str {
-    match ti {
-        TimeField::Created => t("Date created"),
-        TimeField::Updated => t("Date updated"),
-    }
-}
+/// 时间门槛的短写法(筛选面板的五段切换与标签用;2026-12-20 用户定,原 "30 days ago" 一类太长、
+/// 五段挤在一起)。语义仍是"至少这么久以前"
 fn age_label(days: i64) -> &'static str {
     match days {
-        30 => t("30 days ago"),
-        90 => t("90 days ago"),
-        180 => t("180 days ago"),
-        365 => t("1 year ago"),
-        _ => t("Any time"),
+        30 => t("30 days"),
+        90 => t("90 days"),
+        180 => t("180 days"),
+        365 => t("1 year"),
+        _ => t("Any"),
+    }
+}
+
+/// 筛选面板里两组时间门槛的小标题:多久没更新 / 创建超过多久
+fn age_heading(field: TimeField) -> &'static str {
+    match field {
+        TimeField::Updated => t("Not updated for"),
+        TimeField::Created => t("Older than"),
     }
 }
 fn manual_restore_pending(reason: &str) -> bool {
@@ -237,11 +290,10 @@ fn cleanup_path(path: String, id: impl Into<ElementId>, cx: &App) -> AnyElement 
     div()
         .id(id)
         .min_w_0()
-        .truncate()
         .text_size(FONT_CAPTION)
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(cx.theme().muted_foreground)
-        .child(name)
+        .truncated_text(name, FONT_CAPTION, crate::ui::WIDE_LINE_MAX)
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
         })
@@ -297,14 +349,17 @@ fn cleanup_review_item(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
                         .text_size(FONT_LABEL)
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{} · {}",
-                            item.root.project_name,
-                            session_tally(item.sessions.len() as i64)
-                        )),
+                        .truncated_text(
+                            format!(
+                                "{} · {}",
+                                item.root.project_name,
+                                session_tally(item.sessions.len() as i64)
+                            ),
+                            FONT_LABEL,
+                            crate::ui::WIDE_LINE_MAX,
+                        ),
                 )
                 .child(
                     Button::new(SharedString::from(format!("review-files-{key}")))
@@ -364,10 +419,13 @@ fn cleanup_review_item(
                                     ))
                                     .child(
                                         div()
-                                            .truncate()
                                             .text_size(FONT_LABEL)
                                             .text_color(theme.muted_foreground)
-                                            .child(folder),
+                                            .truncated_text(
+                                                folder,
+                                                FONT_LABEL,
+                                                crate::ui::WIDE_LINE_MAX,
+                                            ),
                                     ),
                             )
                             .child(
@@ -383,7 +441,7 @@ fn cleanup_review_item(
         .into_any_element()
 }
 
-fn cleanup_facts(item: &CleanupCandidate) -> String {
+pub(super) fn cleanup_facts(item: &CleanupCandidate) -> String {
     crate::tf!(
         "{} · {} · approx. {}",
         session_tally(item.sessions.len() as i64),
@@ -419,10 +477,9 @@ fn cleanup_session_title(
                 .id(id)
                 .flex_1()
                 .min_w_0()
-                .truncate()
                 .text_size(FONT_BODY)
                 .font_medium()
-                .child(meta.title.clone())
+                .truncated_text(meta.title.clone(), FONT_BODY, crate::ui::WIDE_LINE_MAX)
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
                 }),
@@ -456,20 +513,6 @@ impl Workbench {
             .filter_map(CleanupEntry::candidate)
             .find(|c| c.root.key == *key)
     }
-    pub(super) fn render_cleanup_detail_facts(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(c) = self.cleanup_preview() else {
-            return div().into_any_element();
-        };
-        h_flex()
-            .w_full()
-            .gap(SPACE_SM)
-            .flex_wrap()
-            .items_center()
-            .text_size(FONT_LABEL)
-            .text_color(cx.theme().muted_foreground)
-            .child(cleanup_facts(c))
-            .into_any_element()
-    }
     pub(super) fn load_cleanup_prefs(&mut self) {
         if let Some(options) = self
             .store
@@ -492,6 +535,8 @@ impl Workbench {
         cx.notify();
     }
     pub(super) fn toggle_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 进出清理模式都换掉中间那列:焦点交还工作台,理由同 `show_page`
+        self.focus_handle.focus(window, cx);
         if self.cleanup.open {
             self.leave_cleanup(cx);
             return;
@@ -507,7 +552,12 @@ impl Workbench {
         }
         cx.notify();
     }
-    fn reload_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 窄栏的刷新钮在清理模式里转到这里;还在载入 / 删除时它转圈
+    pub(super) fn cleanup_refresh_busy(&self) -> bool {
+        self.cleanup.loading || self.cleanup.busy
+    }
+
+    pub(super) fn reload_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cleanup.busy {
             return;
         }
@@ -525,13 +575,13 @@ impl Workbench {
         });
         self.cleanup.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, _window, cx| {
                 this.cleanup.loading = false;
                 match result {
                     Ok((inventory, history)) => {
                         this.cleanup.inventory = inventory;
                         this.cleanup.history = history;
-                        this.apply_cleanup_options(false, window, cx);
+                        this.apply_cleanup_options(false, cx);
                     }
                     Err(e) => this.cleanup.error = Some(e.to_string()),
                 }
@@ -541,7 +591,7 @@ impl Workbench {
         }));
         cx.notify();
     }
-    fn apply_cleanup_options(&mut self, clear: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_cleanup_options(&mut self, clear: bool, cx: &mut Context<Self>) {
         if clear {
             self.cleanup.selected.clear();
             self.cleanup.scroll = UniformListScrollHandle::new();
@@ -598,7 +648,7 @@ impl Workbench {
     pub(super) fn refresh_cleanup_flags(
         &mut self,
         key: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.cleanup.open {
@@ -628,7 +678,7 @@ impl Workbench {
                 }
             }
         }
-        self.apply_cleanup_options(false, window, cx);
+        self.apply_cleanup_options(false, cx);
     }
 
     fn review_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -911,6 +961,8 @@ impl Workbench {
                                 this.cleanup.selected.clear();
                                 this.cleanup.history.insert(0, batch.clone());
                                 this.cleanup.result = Some(batch);
+                                // 预览的那条可能刚被清掉:回到列表时阅读区回占位,不再画它
+                                this.cleanup.preview_open = false;
                                 this.cleanup.refresh_after_history = true;
                                 this.refresh(cx);
                             }
@@ -1014,13 +1066,10 @@ impl Workbench {
         cx.notify();
     }
 
+    /// 清理页的列表栏(2026-12-19 用户定方案 B:左右两栏):共用的筛选栏标题行("Clean up" + 条数,
+    /// 右端 History / Filter / Sort)与标签行、全选行、候选列表、底栏。预览在右边的阅读区
+    /// (`render_cleanup_reader`);清理记录仍占整块(`render_cleanup_history_page`,由 shell 分派)
     pub(super) fn render_cleanup(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.cleanup.preview_open {
-            return self.render_detail(window, cx);
-        }
-        if self.cleanup.result.is_some() || self.cleanup.history_open {
-            return self.render_cleanup_history_page(window, cx);
-        }
         let theme = cx.theme().clone();
         let state = &self.cleanup;
         let row_count = state.shown.len();
@@ -1030,60 +1079,6 @@ impl Workbench {
             .filter_map(CleanupEntry::candidate)
             .count();
         let unavailable_count = row_count - available_count;
-        let filter = self.cleanup_filter(cx);
-        let current = state.options.sort;
-        let ascending = state.options.sort_ascending();
-        let e = cx.entity();
-        let sort = Button::new("cleanup-sort")
-            .ghost()
-            .disabled(state.busy)
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/arrow-up-down.svg").with_size(zpx(16.)))
-            .tooltip(crate::tf!(
-                "Sort by {} · {}",
-                sort_label(current),
-                if ascending {
-                    t("Ascending")
-                } else {
-                    t("Descending")
-                }
-            ))
-            .dropdown_menu(move |mut menu, _, _| {
-                for value in [
-                    CleanupSort::Updated,
-                    CleanupSort::Created,
-                    CleanupSort::Size,
-                ] {
-                    let e = e.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(sort_label(value))
-                            .checked(current == value)
-                            .on_click(move |_, window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.cleanup.options.sort = value;
-                                    this.cleanup.options.ascending = Some(ascending);
-                                    this.apply_cleanup_options(false, window, cx);
-                                })
-                            }),
-                    );
-                }
-                menu = menu.separator();
-                for (label, value) in [(t("Descending"), false), (t("Ascending"), true)] {
-                    let e = e.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(ascending == value)
-                            .on_click(move |_, window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.cleanup.options.ascending = Some(value);
-                                    this.apply_cleanup_options(false, window, cx);
-                                });
-                            }),
-                    );
-                }
-                menu.min_w(zpx(180.))
-            })
-            .anchor(Anchor::TopRight);
         let chosen = self.cleanup_chosen();
         let selected_bytes: u64 = chosen.iter().map(|c| c.bytes).sum();
         let selected_sessions: usize = chosen.iter().map(|c| c.sessions.len()).sum();
@@ -1103,280 +1098,208 @@ impl Workbench {
             }
             CleanupSort::Size => TimeField::Updated,
         };
-        let mut dates = vec![];
-        for (field, days) in [
-            (TimeField::Created, state.options.created_days),
-            (TimeField::Updated, state.options.updated_days),
-        ] {
-            if days > 0 {
-                dates.push(format!("{} · {}", time_label(field), age_label(days)));
-            }
-        }
-        let mut summary = if dates.is_empty() {
-            t("Any time").to_string()
-        } else {
-            dates.join(" / ")
-        };
-        if state.options.agents.len() == 1 {
-            if let Some(agent) = state.options.agents.first() {
-                summary.push_str(&format!(" · {}", agent.display_name()));
-            }
-        } else if !state.options.agents.is_empty() {
-            summary.push_str(&format!(
-                " · {} ({})",
-                t("Agents"),
-                state.options.agents.len()
-            ));
-        }
-        if state.options.only_cleanable {
-            summary.push_str(&format!(" · {}", t("Exclude unavailable")));
-        }
-        if state.options.exclude_starred {
-            summary.push_str(&format!(" · {}", t("Exclude starred")));
-        }
-        if state.options.exclude_pinned {
-            summary.push_str(&format!(" · {}", t("Exclude pinned")));
-        }
-        if state.options.projects.len() == 1 {
-            let project = state.options.projects.first().unwrap();
-            summary.push_str(&format!(
-                " · {}",
-                self.projects
-                    .iter()
-                    .find(|p| &p.path == project)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or(project)
-            ));
-        } else if !state.options.projects.is_empty() {
-            summary.push_str(&format!(
-                " · {} ({})",
-                t("Projects"),
-                state.options.projects.len()
-            ));
-        }
-        let history = Button::new("cleanup-history")
-            .map(action_button)
-            .ghost()
-            .label(t("History"))
-            .tooltip(t("Cleanup history"))
-            .disabled(state.busy)
+
+        // ---- 标题行:History / Filter / Sort 三颗 26 钮 ----
+        let busy = state.busy;
+        let history = super::filter_bar::bar_button("cleanup-history", false, cx)
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new(t("History")).build(window, cx)
+            })
+            .when(busy, |b| b.opacity(0.4))
             .on_click(cx.listener(|this, _, window, cx| {
+                if this.cleanup.busy {
+                    return;
+                }
                 this.cleanup.history_open = true;
                 this.focus_handle.focus(window, cx);
                 cx.notify();
-            }));
-        let heading = library_header(
-            "cleanup-header",
-            t("Clean Up Sessions"),
-            summary,
-            SPACE_XXL,
-            Some(
-                h_flex()
-                    .gap(SPACE_XS)
-                    .items_center()
-                    .child(filter)
-                    .child(sort)
-                    .child(
-                        Button::new("cleanup-refresh")
-                            .ghost()
-                            .rounded(RADIUS_BUTTON)
-                            .icon(icon("icons/refresh-cw.svg").with_size(zpx(16.)))
-                            .tooltip(t("Refresh"))
-                            .disabled(state.loading || state.busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reload_cleanup(window, cx)),
-                            ),
-                    )
-                    .into_any_element(),
-            ),
+            }))
+            .child(icon("icons/clock.svg").with_size(super::filter_bar::BAR_ICON))
+            .into_any_element();
+        let buttons = vec![
+            history,
+            self.cleanup_filter(cx),
+            self.cleanup_sort_button(cx),
+        ];
+        let tag_row = self.cleanup_tag_row(window, cx);
+        let bar = self.filter_bar_frame(
+            t("Clean up"),
+            i64::try_from(row_count).unwrap_or(i64::MAX),
+            buttons,
+            tag_row,
             cx,
         );
-        let list =
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    h_flex()
-                        .h(zpx(44.))
+
+        // ---- 全选行:高 30、左右 20 ----
+        let all_checked = available_count > 0 && state.selected.len() == available_count;
+        let all_disabled = state.loading || busy || available_count == 0;
+        let select_all = h_flex()
+            .id("cleanup-all")
+            .h(zpx(30.))
+            .flex_shrink_0()
+            .px(SPACE_XL)
+            .gap(SPACE_SM)
+            .items_center()
+            .child(
+                h_flex()
+                    .id("cleanup-all-toggle")
+                    .gap(SPACE_SM)
+                    .items_center()
+                    .when(!all_disabled, |row| row.cursor_pointer())
+                    .tooltip({
+                        let tip: SharedString =
+                            crate::tf!("Select all {} cleanable sessions", available_count).into();
+                        move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if all_disabled {
+                            return;
+                        }
+                        this.cleanup.selected = if all_checked {
+                            HashSet::new()
+                        } else {
+                            this.cleanup
+                                .shown
+                                .iter()
+                                .filter_map(CleanupEntry::candidate)
+                                .map(|c| c.root.key.clone())
+                                .collect()
+                        };
+                        cx.notify();
+                    }))
+                    .child(check_box(all_checked, all_disabled, &theme))
+                    .child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.muted_foreground)
+                            .child(if state.loading {
+                                t("Select all").to_string()
+                            } else {
+                                crate::tf!("Select all ({})", available_count)
+                            }),
+                    ),
+            )
+            .child(div().flex_1())
+            .when(!state.loading && unavailable_count > 0, |row| {
+                row.child(
+                    div()
                         .flex_shrink_0()
-                        .px(SPACE_XXL)
-                        .gap(SPACE_MD)
+                        .text_size(FONT_LABEL)
+                        .text_color(theme.muted_foreground)
+                        .child(crate::tf!("{} unavailable", unavailable_count)),
+                )
+            });
+
+        // ---- 列表 ----
+        let list = v_flex()
+            .flex_1()
+            .min_h_0()
+            .when(state.loading, |v| {
+                v.child(
+                    v_flex()
+                        .flex_1()
                         .items_center()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(SPACE_MD)
-                                .items_center()
-                                .child(
-                                    Checkbox::new("cleanup-all")
-                                        .label(if state.loading {
-                                            t("Select all").to_string()
-                                        } else {
-                                            crate::tf!("Select all ({})", available_count)
-                                        })
-                                        .flex_shrink_0()
-                                        .text_size(FONT_CAPTION)
-                                        .tooltip(crate::tf!(
-                                            "Select all {} cleanable sessions",
-                                            available_count
-                                        ))
-                                        .checked(
-                                            available_count > 0
-                                                && state.selected.len() == available_count,
-                                        )
-                                        .disabled(
-                                            state.loading || state.busy || available_count == 0,
-                                        )
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.cleanup.selected = if *checked {
-                                                this.cleanup
-                                                    .shown
-                                                    .iter()
-                                                    .filter_map(CleanupEntry::candidate)
-                                                    .map(|c| c.root.key.clone())
-                                                    .collect()
-                                            } else {
-                                                HashSet::new()
-                                            };
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(FONT_CAPTION)
-                                        .text_color(theme.muted_foreground)
-                                        .child(if state.loading {
-                                            "—".to_string()
-                                        } else if unavailable_count > 0 {
-                                            format!(
-                                                "{} · {}",
-                                                session_tally(row_count as i64),
-                                                crate::tf!("{} unavailable", unavailable_count)
-                                            )
-                                        } else {
-                                            session_tally(row_count as i64)
-                                        }),
-                                ),
-                        )
+                        .justify_center()
+                        .gap(SPACE_MD)
+                        .child(Spinner::new())
                         .child(
                             div()
-                                .w(CLEANUP_DATE_WIDTH)
-                                .flex_shrink_0()
-                                .text_right()
-                                .text_size(FONT_LABEL)
+                                .text_size(FONT_CAPTION)
                                 .text_color(theme.muted_foreground)
-                                .child(time_label(date_field)),
-                        )
-                        .child(
-                            div()
-                                .w(CLEANUP_SIZE_WIDTH)
-                                .flex_shrink_0()
-                                .text_right()
-                                .text_size(FONT_LABEL)
-                                .text_color(theme.muted_foreground)
-                                .child(t("File size")),
+                                .child(t("Checking local files…")),
                         ),
                 )
-                .when(state.loading, |v| {
-                    v.child(
-                        v_flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .gap(SPACE_MD)
-                            .child(Spinner::new())
-                            .child(
-                                div()
-                                    .text_size(FONT_CAPTION)
-                                    .text_color(theme.muted_foreground)
-                                    .child(t("Checking local files…")),
-                            ),
-                    )
-                })
-                .when(!state.loading && row_count == 0, |v| {
-                    v.child(v_flex().flex_1().items_center().justify_center().child(
-                        empty_state_card(
+            })
+            .when(!state.loading && row_count == 0, |v| {
+                v.child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .px(SPACE_XL)
+                        .child(empty_state(
                             "icons/inbox.svg",
                             zpx(58.),
                             zpx(24.),
                             t("No sessions match these filters"),
                             t("Try a different agent, project, or filter."),
                             cx,
-                        ),
-                    ))
-                })
-                .when(!state.loading && row_count > 0, |v| {
-                    v.child(
-                        uniform_list(
-                            "cleanup-candidates",
-                            row_count,
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
-                                range
-                                    .map(|ix| this.render_cleanup_row(ix, date_field, cx))
-                                    .collect()
-                            }),
-                        )
-                        .track_scroll(&state.scroll)
-                        .flex_1()
-                        .min_h_0(),
+                        )),
+                )
+            })
+            .when(!state.loading && row_count > 0, |v| {
+                v.child(
+                    uniform_list(
+                        "cleanup-candidates",
+                        row_count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .map(|ix| this.render_cleanup_row(ix, date_field, cx))
+                                .collect()
+                        }),
                     )
-                });
+                    .track_scroll(&state.scroll)
+                    .flex_1()
+                    .min_h_0(),
+                )
+            });
+
+        // ---- 底栏:高 52、上边一条线 ----
+        let status = if busy && state.cancel.load(Ordering::Relaxed) {
+            t("Stopping after the current session…").to_string()
+        } else if state.executing {
+            crate::tf!(
+                "Moving files… {} / {}",
+                state.progress,
+                state.progress_total
+            )
+        } else if busy {
+            crate::tf!(
+                "Checking sessions… {} / {}",
+                state.progress,
+                state.progress_total
+            )
+        } else if chosen.is_empty() && available_count == 0 && row_count > 0 {
+            t("No cleanable sessions in these results").to_string()
+        } else if chosen.is_empty() && available_count > 0 && !state.loading {
+            crate::tf!("{} available for cleanup", bytes(total_bytes))
+        } else if chosen.is_empty() {
+            t("Select sessions to clean up").to_string()
+        } else if chosen.len() == selected_sessions {
+            crate::tf!("{} selected · {}", selected_sessions, bytes(selected_bytes))
+        } else {
+            crate::tf!(
+                "{} selected · {} sessions · {}",
+                chosen.len(),
+                selected_sessions,
+                bytes(selected_bytes)
+            )
+        };
+        let danger = theme.danger;
         let footer = h_flex()
-            .h(SIDEBAR_FOOTER_ROW_HEIGHT + px(1.))
+            .h(zpx(52.))
             .flex_shrink_0()
-            .px(SPACE_XXL)
+            .px(SPACE_XL)
             .gap(SPACE_MD)
             .items_center()
             .border_t_1()
             .border_color(theme.border)
-            .when(state.busy, |v| v.child(Spinner::new().small()))
+            .when(busy, |v| v.child(Spinner::new().small()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(FONT_LABEL)
-                    .text_color(if chosen.is_empty() {
+                    .text_size(FONT_CAPTION)
+                    .text_color(if chosen.is_empty() || busy {
                         theme.muted_foreground
                     } else {
                         theme.foreground
                     })
-                    .child(if state.busy && state.cancel.load(Ordering::Relaxed) {
-                        t("Stopping after the current session…").to_string()
-                    } else if state.executing {
-                        crate::tf!(
-                            "Moving files… {} / {}",
-                            state.progress,
-                            state.progress_total
-                        )
-                    } else if state.busy {
-                        crate::tf!(
-                            "Checking sessions… {} / {}",
-                            state.progress,
-                            state.progress_total
-                        )
-                    } else if chosen.is_empty() && available_count == 0 && row_count > 0 {
-                        t("No cleanable sessions in these results").to_string()
-                    } else if chosen.is_empty() && available_count > 0 && !state.loading {
-                        crate::tf!("{} available for cleanup", bytes(total_bytes))
-                    } else if chosen.is_empty() {
-                        t("Select sessions to clean up").to_string()
-                    } else if chosen.len() == selected_sessions {
-                        crate::tf!("{} selected · {}", selected_sessions, bytes(selected_bytes))
-                    } else {
-                        crate::tf!(
-                            "{} selected · {} sessions · {}",
-                            chosen.len(),
-                            selected_sessions,
-                            bytes(selected_bytes)
-                        )
-                    }),
+                    .truncated_text(status, FONT_CAPTION, crate::ui::WIDE_LINE_MAX),
             )
-            .when(chosen.is_empty() && !state.busy, |v| v.child(history))
-            .when(state.busy, |v| {
+            .when(busy, |v| {
                 v.child(
                     Button::new("cleanup-cancel")
                         .map(action_button)
@@ -1392,53 +1315,298 @@ impl Workbench {
                         })),
                 )
             })
-            .when(!chosen.is_empty() && !state.busy, |v| {
+            .when(!chosen.is_empty() && !busy, |v| {
+                let muted = theme.muted_foreground;
+                let fg = theme.foreground;
                 v.child(
-                    Button::new("cleanup-clear-selection")
-                        .map(action_button)
-                        .ghost()
-                        .label(t("Clear"))
-                        .tooltip(t("Clear selection"))
+                    div()
+                        .id("cleanup-clear-selection")
+                        .flex_shrink_0()
+                        .px(SPACE_SM)
+                        .h(zpx(28.))
+                        .flex()
+                        .items_center()
+                        .rounded(zpx(7.))
+                        .cursor_pointer()
+                        .text_size(FONT_CAPTION)
+                        .text_color(muted)
+                        .hover(move |s| s.text_color(fg))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(t("Clear selection"))
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cleanup.selected.clear();
                             cx.notify();
-                        })),
+                        }))
+                        .child(t("Clear")),
                 )
                 .child(
-                    Button::new("cleanup-review")
-                        .map(action_button)
-                        .danger()
-                        .label(t("Delete"))
-                        .tooltip(move_to_trash())
-                        .disabled(state.loading)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.review_cleanup(window, cx)),
-                        ),
+                    div()
+                        .id("cleanup-review")
+                        .flex_shrink_0()
+                        .px(SPACE_MD)
+                        .h(zpx(28.))
+                        .flex()
+                        .items_center()
+                        .rounded(zpx(7.))
+                        .bg(danger.opacity(0.12))
+                        .text_size(FONT_CAPTION)
+                        .font_medium()
+                        .text_color(danger)
+                        .when(state.loading, |b| b.opacity(0.5))
+                        .when(!state.loading, |b| {
+                            b.cursor_pointer()
+                                .hover(move |s| s.bg(danger.opacity(0.18)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.review_cleanup(window, cx)
+                                }))
+                        })
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(move_to_trash()).build(window, cx)
+                        })
+                        .child(t("Delete")),
                 )
             });
-        let body = v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(heading)
-            .child(list)
-            .child(footer);
+
         v_flex()
-            .flex_1()
+            .size_full()
             .min_w_0()
-            .h_full()
-            .bg(theme.background)
-            .child(body)
+            .child(bar)
+            .child(select_all)
+            .child(list)
             .when_some(state.error.as_ref(), |v, error| {
                 v.child(
                     div()
-                        .px(SPACE_XXL)
+                        .px(SPACE_XL)
                         .py(SPACE_SM)
                         .text_size(FONT_CAPTION)
                         .text_color(theme.danger)
                         .child(error.clone()),
                 )
             })
+            .child(footer)
             .into_any_element()
+    }
+
+    /// 清理页的阅读区:正在预览就是那条会话的详情(与会话页同一个,不再有 Back);没在预览时一句占位
+    pub(super) fn render_cleanup_reader(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.cleanup.preview_open && self.detail.is_some() {
+            return self.render_detail(window, cx);
+        }
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .px(SPACE_XXL)
+            .bg(cx.theme().background)
+            .child(empty_state(
+                "icons/brush-cleaning.svg",
+                zpx(58.),
+                zpx(26.),
+                t("Pick a session to preview it"),
+                "",
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// 排序钮:与会话页的排序钮同款(26 见方、无边框、次要文字色,悬停列表悬停色),菜单照旧
+    fn cleanup_sort_button(&self, cx: &Context<Self>) -> AnyElement {
+        let state = &self.cleanup;
+        let current = state.options.sort;
+        let ascending = state.options.sort_ascending();
+        let e = cx.entity();
+        super::filter_bar::sort_button("cleanup-sort", sort_label(current), ascending, cx)
+            .disabled(state.busy)
+            .dropdown_menu(move |mut menu, _, _| {
+                for value in [
+                    CleanupSort::Updated,
+                    CleanupSort::Created,
+                    CleanupSort::Size,
+                ] {
+                    let e = e.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(sort_label(value))
+                            .checked(current == value)
+                            .on_click(move |_, _window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.cleanup.options.sort = value;
+                                    this.cleanup.options.ascending = Some(ascending);
+                                    this.apply_cleanup_options(false, cx);
+                                })
+                            }),
+                    );
+                }
+                menu = menu.separator();
+                for (label, value) in [(t("Descending"), false), (t("Ascending"), true)] {
+                    let e = e.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(ascending == value)
+                            .on_click(move |_, _window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.cleanup.options.ascending = Some(value);
+                                    this.apply_cleanup_options(false, cx);
+                                });
+                            }),
+                    );
+                }
+                menu.min_w(zpx(180.))
+            })
+            .anchor(Anchor::TopRight)
+            .into_any_element()
+    }
+
+    /// 标签行:每个生效的筛选一颗可删的标签(时间门槛、排除项、选中的 agent 与项目),文案从筛选
+    /// 面板的现有文案拼;一行放不下时末尾收成 "+N",点它打开筛选面板
+    fn cleanup_tag_row(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        use super::filter_bar::{
+            folder_icon, tag_width, FilterKind, FilterTag, TAG_BRAND, TAG_ICON,
+        };
+        let o = &self.cleanup.options;
+        let dark = cx.theme().mode.is_dark();
+        let mut tags: Vec<(FilterTag, Pixels)> = Vec::new();
+        let mut push = |lead: Option<AnyElement>,
+                        label: String,
+                        remove: Rc<dyn Fn(&mut Self, &mut Context<Self>)>| {
+            let width = tag_width(&label, lead.is_some(), window);
+            tags.push((
+                FilterTag {
+                    kind: FilterKind::Project,
+                    lead: lead.unwrap_or_else(|| div().into_any_element()),
+                    label: label.into(),
+                    shrinks: false,
+                    on_remove: remove,
+                },
+                width,
+            ));
+        };
+        let reapply =
+            |change: fn(&mut CleanupOptions)| -> Rc<dyn Fn(&mut Self, &mut Context<Self>)> {
+                Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                    // 检查 / 执行期间不许改范围:`review_cleanup` 已经按旧选择拷好了候选,这时清掉
+                    // 选择,检查完仍会弹出针对旧选择的确认框(Codex review 2026-12-20)
+                    if this.cleanup.busy {
+                        return;
+                    }
+                    change(&mut this.cleanup.options);
+                    this.apply_cleanup_options(true, cx);
+                })
+            };
+        if o.updated_days > 0 {
+            push(
+                None,
+                crate::tf!("Not updated for {}", age_label(o.updated_days)),
+                reapply(|o| o.updated_days = 0),
+            );
+        }
+        if o.created_days > 0 {
+            push(
+                None,
+                crate::tf!("Older than {}", age_label(o.created_days)),
+                reapply(|o| o.created_days = 0),
+            );
+        }
+        if o.exclude_starred {
+            push(
+                None,
+                t("Exclude starred").into(),
+                reapply(|o| o.exclude_starred = false),
+            );
+        }
+        if o.exclude_pinned {
+            push(
+                None,
+                t("Exclude pinned").into(),
+                reapply(|o| o.exclude_pinned = false),
+            );
+        }
+        if o.only_cleanable {
+            push(
+                None,
+                t("Exclude unavailable").into(),
+                reapply(|o| o.only_cleanable = false),
+            );
+        }
+        for &agent in &o.agents {
+            push(
+                Some(brand_img(agent, TAG_BRAND, dark).into_any_element()),
+                agent.display_name().to_string(),
+                Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                    if this.cleanup.busy {
+                        return;
+                    }
+                    this.cleanup.options.agents.remove(&agent);
+                    this.apply_cleanup_options(true, cx);
+                }),
+            );
+        }
+        for path in &o.projects {
+            let name = self
+                .projects
+                .iter()
+                .find(|p| &p.path == path)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| super::shell::project_name_of(path));
+            let path = path.clone();
+            push(
+                Some(folder_icon(TAG_ICON.get(), cx)),
+                name,
+                Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                    if this.cleanup.busy {
+                        return;
+                    }
+                    this.cleanup.options.projects.remove(&path);
+                    this.apply_cleanup_options(true, cx);
+                }),
+            );
+        }
+        if tags.is_empty() {
+            return None;
+        }
+        // 能放几颗:列表栏宽减左右 20;放不下就给末尾的 "+N" 让出位置
+        let room = self.columns().1 - super::filter_bar::TAG_ROW_PAD_X * 2.;
+        let gap = super::filter_bar::TAG_ROW_GAP.get();
+        let total: Pixels = tags.iter().map(|(_, w)| *w).sum::<Pixels>()
+            + gap * (tags.len().saturating_sub(1)) as f32;
+        let mut shown = tags.len();
+        if total > room {
+            let more_w = |n: usize| super::filter_bar::more_tag_width(n, window);
+            let mut used = Pixels::ZERO;
+            shown = 0;
+            for (i, (_, w)) in tags.iter().enumerate() {
+                let next = used + if i > 0 { gap } else { Pixels::ZERO } + *w;
+                if next + gap + more_w(tags.len() - i - 1) > room {
+                    break;
+                }
+                used = next;
+                shown = i + 1;
+            }
+        }
+        let hidden = tags.len() - shown;
+        let tags: Vec<FilterTag> = tags.into_iter().take(shown).map(|(tag, _)| tag).collect();
+        let overflow = (hidden > 0).then(|| {
+            super::filter_bar::tag_shell("cleanup-tag-more", cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // 与 Filter 钮同一个规矩:检查 / 执行期间不打开面板
+                    if this.cleanup.busy {
+                        return;
+                    }
+                    this.prepare_cleanup_filter(window, cx);
+                    this.cleanup.filter_open = true;
+                    cx.notify();
+                }))
+                .child(format!("+{hidden}"))
+                .into_any_element()
+        });
+        super::filter_bar::filter_tag_row(&CLEANUP_BAR_IDS, tags, overflow, cx)
     }
     fn show_cleanup_preview(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.cleanup.busy {
@@ -1470,9 +1638,9 @@ impl Workbench {
         if self.cleanup.busy {
             return false;
         }
-        if self.cleanup.preview_open {
-            self.close_cleanup_preview(window, cx);
-        } else if self.cleanup.result.take().is_some() {
+        // 先退看得见的那一层:结果页、清理记录占整块,预览在它们下面看不见——两栏版面下可以带着
+        // 预览点 History,先关预览的话第一次 Back / Esc 等于没反应(Codex review 2026-12-20)
+        if self.cleanup.result.take().is_some() {
             self.cleanup.expanded_results.clear();
             self.cleanup.error = None;
             self.focus_handle.focus(window, cx);
@@ -1482,6 +1650,8 @@ impl Workbench {
             self.cleanup.error = None;
             self.focus_handle.focus(window, cx);
             cx.notify();
+        } else if self.cleanup.preview_open {
+            self.close_cleanup_preview(window, cx);
         } else {
             return false;
         }

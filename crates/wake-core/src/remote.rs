@@ -289,6 +289,15 @@ pub const REMOTE_LAYOUTS: &[RemoteAgentLayout] = &[
         // 每个任务目录里的 checkpoints/ 是整份影子 git 仓库,量大且不读
         exclude: &["kilocode.kilo-code/tasks/*/checkpoints"],
     },
+    RemoteAgentLayout {
+        agent: AgentId::Droid,
+        // sessions 目录层:转录与每个会话的 `<id>.settings.json`(模型、token、归档)都在树里。
+        // 会话附件(`<id>/attachments`)与 settings 的 `.bak` 备份不读;登录态与自带 key 的模型
+        // 配置(~/.factory/settings.json)不在这棵树里
+        mount: ".factory/sessions",
+        sync_paths: &[".factory/sessions"],
+        exclude: &["sessions/*/attachments", "*.settings.json.bak"],
+    },
 ];
 
 /// 有意不做远程同步的家:不进 REMOTE_LAYOUTS,也就没有远程实例。覆盖测试要求每家在两张表里
@@ -303,6 +312,9 @@ pub const NOT_SYNCED: &[AgentId] = &[
     // 豆包电脑版只有 macOS / Windows 版,远程 host 上没有它;会话目录又在 Chromium profile 里,
     // 旁边就是 Cookies、Login Data
     AgentId::DoubaoWork,
+    // Alma 的会话只在 chat_threads.db 里,同一个库还有 providers(API key)、secrets、MCP 的
+    // OAuth token、邮箱账号与屏幕活动的 OCR 记录;拉会话就得连这些一起拷到本机
+    AgentId::Alma,
 ];
 
 /// host 名合法性:进 session key 作中段(不能有 ':')、直接作为 ssh/rsync

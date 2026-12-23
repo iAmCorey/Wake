@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use wake_core::adapters::alma::AlmaAdapter;
 use wake_core::adapters::antigravity::AntigravityAdapter;
 use wake_core::adapters::claude::ClaudeAdapter;
 use wake_core::adapters::codebuddy::CodebuddyAdapter;
@@ -23,6 +24,7 @@ use wake_core::adapters::cursor::CursorAdapter;
 use wake_core::adapters::cursor_ide::CursorIdeAdapter;
 use wake_core::adapters::devin::DevinAdapter;
 use wake_core::adapters::doubao::DoubaoAdapter;
+use wake_core::adapters::droid::DroidAdapter;
 use wake_core::adapters::dsh::DshAdapter;
 use wake_core::adapters::finch::FinchAdapter;
 use wake_core::adapters::gemini::GeminiAdapter;
@@ -32,6 +34,7 @@ use wake_core::adapters::hermes::HermesAdapter;
 use wake_core::adapters::kilo::{legacy_task_key, migrated_session_id, KiloLegacyAdapter};
 use wake_core::adapters::kimi::KimiAdapter;
 use wake_core::adapters::kiro::KiroAdapter;
+use wake_core::adapters::kiro_v3::KiroV3Adapter;
 use wake_core::adapters::mimo::MimoAdapter;
 use wake_core::adapters::openclaw::OpenclawAdapter;
 use wake_core::adapters::opencode::OpencodeAdapter;
@@ -66,6 +69,8 @@ struct TestEnv {
     grok_bot_store: PathBuf,
     /// 豆包电脑版的用户数据目录(profile 在它下面一层)
     doubao_user_data: PathBuf,
+    /// Alma 的 chat_threads.db
+    alma_db: PathBuf,
     /// 假 HOME 目录本体,持有 TempDir 保证整个测试进程期间不被清理
     _home: tempfile::TempDir,
 }
@@ -103,6 +108,7 @@ fn setup() -> &'static TestEnv {
         // Grok Bot 单独摆:cli / mcp / remote_sync 也用 stage_sidecars,不往它们的索引里塞会话
         let grok_bot_store = common::stage_grok_bot(home.path());
         let doubao_user_data = common::stage_doubao(home.path());
+        let alma_db = common::stage_alma(home.path());
 
         common::isolate_home(home.path());
         TestEnv {
@@ -123,6 +129,7 @@ fn setup() -> &'static TestEnv {
             mimo_db: sc.mimo_db,
             grok_bot_store,
             doubao_user_data,
+            alma_db,
             _home: home,
         }
     })
@@ -151,9 +158,10 @@ fn fs_ref(agent: AgentId, path: &Path, native_id: &str) -> SessionFileRef {
 /// 默认 roster 的实例数。**不等于 `AgentId::ALL.len()`**:Cursor 一家有两个
 /// 数据源(CLI 的 agent-transcripts 与 IDE 的 state.vscdb),Kilo Code 也是两个
 /// (新版的 kilo.db 与旧版扩展的任务目录),千问办公也是两个(现用的 `~/.qwenworkcn`
-/// 与前身 QoderWork 的 `~/.qoderworkcn`),各占一个实例。新增 agent 或给某家
-/// 再加数据源时,这个数跟着加一——契约要卡的是"漏了实例就爆",而不是"每家恰好一个"
-const DEFAULT_INSTANCES: usize = AgentId::ALL.len() + 3;
+/// 与前身 QoderWork 的 `~/.qoderworkcn`),Kiro 也是两个(v2 引擎的 `sessions/cli` 与 v3 引擎的
+/// 会话目录),各占一个实例。新增 agent 或给某家再加数据源时,这个数跟着加一——契约要卡的是
+/// "漏了实例就爆",而不是"每家恰好一个"
+const DEFAULT_INSTANCES: usize = AgentId::ALL.len() + 4;
 
 /// SQLite 型 agent 的虚拟路径引用(`<db>#<id>`,与 sqlite_ro::virtual_path 同构)
 fn db_ref(agent: AgentId, db: &Path, id: &str) -> SessionFileRef {
@@ -1030,6 +1038,14 @@ fn desktop_status_does_not_hide_the_question() {
         assert_eq!(t.mainline[4].text, "下一步做什么");
         assert!(t.mainline[8].text.contains("Background (from the session"));
         assert_eq!(t.mainline[11].text, "截图里这个按钮对吗");
+        // 来源徽章:Claude 按每行的 entrypoint(claude-desktop);Qoder 的会话文件不在
+        // transcript/ 里就是命令行写的
+        let surface = if r.agent == AgentId::ClaudeCode {
+            "Desktop"
+        } else {
+            "CLI"
+        };
+        assert_eq!(t.meta.source.as_deref(), Some(surface), "{:?}", r.agent);
     }
 
     let claude = ClaudeAdapter::new().with_custom_root(projects);
@@ -1853,6 +1869,7 @@ fn qoder_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("qoder-performance"));
     assert_eq!(s.meta.tokens_used, Some(160));
     assert_eq!(s.meta.message_count, 4);
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_eq!(s.unknown_line_count, 1);
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -1905,6 +1922,7 @@ fn qoder_parse_contract() {
         child.title, "子代理任务：检查清理回调",
         "sidechain 行照常读"
     );
+    assert_eq!(child.source.as_deref(), Some("CLI"), "子代理随派它的会话");
     assert_eq!(
         path_links(rooted.as_ref()),
         vec![edge(
@@ -2128,6 +2146,13 @@ fn cursor_ide_parse_contract() {
     // 各有一份时,scanner 才能按同一 key 去重裁决
     assert_eq!(s.meta.key, "cursor:cide-0001");
     assert_eq!(s.meta.agent, AgentId::Cursor);
+    // IDE 库里的会话都是 IDE 起的,快路径给的 meta 也一样
+    assert_eq!(s.meta.source.as_deref(), Some("IDE"));
+    let quick = adapter.quick_meta(std::slice::from_ref(&r)).unwrap();
+    assert_eq!(
+        quick.get(&r.file_path).and_then(|m| m.source.as_deref()),
+        Some("IDE")
+    );
     assert_eq!(s.meta.title, "Cursor IDE QR fix");
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.project_name, "wakefx");
@@ -2307,6 +2332,8 @@ fn cursor_parse_contract() {
     for meta in [&s.meta, &t.meta] {
         assert_eq!(meta.model.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(meta.tokens_used, None);
+        // IDE 库里有这个会话的 composer:IDE 起的(两端都写转录)
+        assert_eq!(meta.source.as_deref(), Some("IDE"));
     }
     let custom = CursorAdapter::new()
         .with_custom_root(fixture("cursor"))
@@ -2314,6 +2341,10 @@ fn cursor_parse_contract() {
         .expect("cursor custom-root parse");
     assert_eq!(custom.meta.model, None);
     assert_eq!(custom.meta.tokens_used, None);
+    assert_eq!(
+        custom.meta.source, None,
+        "没有 IDE 库可查,也不在 CLI 的会话库里"
+    );
 
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -2417,6 +2448,344 @@ fn kiro_parse_contract() {
         s.units.iter().map(|u| u.seq).collect::<Vec<_>>(),
         vec![0, 1]
     );
+}
+
+const KIRO_V3_SESSION: &str = "sess_55555555-aaaa-bbbb-cccc-000000000005";
+const KIRO_V3_SUB: &str = "66666666-aaaa-bbbb-cccc-000000000006";
+/// 派子代理时给的理由(子会话的标题)与派活那句话(子会话开头的提问)
+const KIRO_V3_WHY: &str = "找出 useEffect 的清理点";
+const KIRO_V3_TASK: &str = "列出 src 里所有没有清理函数的 useEffect";
+
+fn kiro_v3() -> Box<dyn AgentAdapter> {
+    KiroV3Adapter::new().with_custom_root(fixture("kiro-v3"))
+}
+
+fn kiro_v3_session_dir() -> PathBuf {
+    let mut dir = fixture("kiro-v3");
+    dir.extend(["sessions", "0123456789abcdef", KIRO_V3_SESSION]);
+    dir
+}
+
+/// Kiro v3:一目录一会话,session.json 给标题、项目与模型;一次模型回复(思考、正文、工具调用)
+/// 并成一条助手消息,工具结果按 toolCallId 回填;派出去的子代理画成一次调用、指向它的子会话
+#[test]
+fn kiro_v3_parse_contract() {
+    setup();
+    let adapter = kiro_v3();
+    let refs = adapter.list_session_files().expect("kiro v3 list");
+    let ids: Vec<&str> = refs.iter().map(|r| r.native_id.as_str()).collect();
+    assert_eq!(ids, [KIRO_V3_SESSION, KIRO_V3_SUB]);
+    // 选 `.kiro`、sessions 本身、单个工作区目录,列出来的是同一批
+    let workspace = kiro_v3_session_dir().parent().unwrap().to_path_buf();
+    for root in [fixture("kiro-v3").join("sessions"), workspace] {
+        let again: Vec<String> = KiroV3Adapter::new()
+            .with_custom_root(root)
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.native_id)
+            .collect();
+        assert_eq!(again, ids);
+    }
+    let (main, sub) = (&refs[0], &refs[1]);
+    // 只改了 session.json(改标题)换成同会话的转录,戳与列表里的一样
+    let side = adapter
+        .file_ref(&kiro_v3_session_dir().join("session.json"))
+        .expect("session.json maps to the transcript");
+    assert_eq!(side.file_path, main.file_path);
+    assert_eq!((side.mtime_ms, side.size), (main.mtime_ms, main.size));
+    assert!(adapter
+        .file_ref(&kiro_v3_session_dir().join("tool-outputs").join("x.txt"))
+        .is_none());
+
+    let s = adapter.parse_session(main).expect("parse_session");
+    assert_eq!(s.meta.key, format!("kiro:{KIRO_V3_SESSION}"));
+    assert_eq!(s.meta.title, "Kiro v3 QR session");
+    assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(s.meta.project_name, "wakefx");
+    assert_eq!(s.meta.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(s.meta.created_at, ms("2026-12-01T08:00:00Z"));
+    assert_eq!(s.meta.updated_at, ms("2026-12-01T08:30:00Z")); // 边车晚于消息时间
+    assert_eq!(s.meta.message_count, 5);
+    assert_eq!(s.unknown_line_count, 1); // mystery_event
+    assert!(!s.meta.spawned);
+
+    let t = adapter.parse_transcript(main).expect("transcript");
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::User, MessageKind::CompactSummary),
+            (Role::User, MessageKind::Text),
+        ]
+    );
+    let m = &t.mainline;
+    assert_eq!(m[1].text, "用 Kiro 重构二维码扫描,注意 useEffect() 清理");
+    assert_eq!(m[1].timestamp, Some(ms("2026-12-01T08:00:04Z")));
+    // 占位的思考("...")不留;正文与它发起的两次调用是一条,失败的调用标错
+    assert_eq!(m[2].text, "先看看扫描组件。");
+    assert!(m[2].thinking.is_none());
+    let calls: Vec<(&str, Option<&str>, bool)> = m[2]
+        .tool_calls
+        .iter()
+        .map(|c| (c.name.as_str(), c.output.as_deref(), c.is_error))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("read_file", Some("export function Qr() {}"), false),
+            ("execute_bash", Some("Tests failed: 1"), true),
+        ]
+    );
+    // 拿到结果后的思考是下一次回复;派子代理是一次调用,指向子会话
+    assert_eq!(
+        m[3].thinking.as_deref(),
+        Some("测试失败了,需要先找出没有清理的 useEffect。")
+    );
+    assert_eq!(m[3].tool_calls.len(), 1);
+    let call = &m[3].tool_calls[0];
+    assert_eq!(call.id, "call_s1");
+    assert_eq!(call.name, "invoke_sub_agent");
+    assert_eq!(call.output.as_deref(), Some("src/qr.tsx:12 缺少清理"));
+    assert!(!call.is_error);
+    assert_eq!(call.child_id.as_deref(), Some(KIRO_V3_SUB));
+    assert_eq!(m[4].text, "已修复 useEffect 的清理。");
+    assert!(m[5].text.starts_with("## Overview"));
+    assert_eq!(m[6].text, "顺便加个测试");
+
+    assert_eq!(t.sidechains.len(), 1);
+    let chain = &t.sidechains[0];
+    assert_eq!(chain.id, KIRO_V3_SUB);
+    assert_eq!(chain.agent_type.as_deref(), Some("context-gatherer"));
+    assert_eq!(chain.description.as_deref(), Some(KIRO_V3_WHY));
+    assert_eq!(chain.tool_use_id.as_deref(), Some("call_s1"));
+    assert_eq!(chain.session_id.as_deref(), Some(KIRO_V3_SUB));
+    let loaded = adapter
+        .load_sidechain(main, KIRO_V3_SUB)
+        .expect("load sidechain");
+    assert_eq!(loaded.len(), 3);
+    // 侧链 id 拼进路径前要过关,走不出会话目录
+    assert!(adapter
+        .load_sidechain(main, &format!("../{KIRO_V3_SESSION}"))
+        .unwrap()
+        .is_empty());
+
+    // 子代理:开头补上派活那句话,标题取派它的理由,项目与模型跟父会话
+    let c = adapter.parse_transcript(sub).expect("sub-agent");
+    assert!(c.meta.spawned);
+    assert_eq!(c.meta.key, format!("kiro:{KIRO_V3_SUB}"));
+    assert_eq!(c.meta.title, KIRO_V3_WHY);
+    assert_eq!(c.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(c.meta.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(c.meta.created_at, ms("2026-12-01T08:10:00Z"));
+    assert_eq!(c.meta.updated_at, ms("2026-12-01T08:10:04Z"));
+    assert_eq!(
+        roles_kinds(&c.mainline),
+        vec![
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert_eq!(c.mainline[0].text, KIRO_V3_TASK);
+    assert_eq!(c.mainline[1].tool_calls[0].name, "grep_search");
+    assert_eq!(
+        c.mainline[1].tool_calls[0].output.as_deref(),
+        Some("src/qr.tsx:12: useEffect(() => {")
+    );
+    assert_eq!(c.mainline[2].text, "src/qr.tsx:12 缺少清理");
+    assert!(c.sidechains.is_empty());
+
+    // 子代理挂在父会话下、不能单独恢复;删父会话是整个目录,删子代理只是它的转录
+    let parent = adapter
+        .parent_in_path()
+        .expect("sub-agents hang under their session");
+    assert_eq!(
+        parent(Path::new(&sub.file_path)).as_deref(),
+        Some(KIRO_V3_SESSION)
+    );
+    assert_eq!(parent(Path::new(&main.file_path)), None);
+    assert!(resumable(&adapter, &s.meta));
+    assert!(!resumable(&adapter, &c.meta));
+    assert_eq!(
+        adapter.session_paths(&s.meta),
+        vec![kiro_v3_session_dir().to_string_lossy().to_string()]
+    );
+    assert_eq!(adapter.session_paths(&c.meta), vec![sub.file_path.clone()]);
+}
+
+/// 拿掉这个文件或目录的权限跑 `f`,跑完还原、再交结果(断言留给调用方,失败了也已还原)。root 不受
+/// 权限位限制,照样读得出就不跑,给 None
+#[cfg(unix)]
+fn while_unreadable<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+    let before = fs::metadata(path).unwrap().permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = fs::File::open(path).is_err().then(f);
+    fs::set_permissions(path, before).unwrap();
+    result
+}
+
+/// 读不出不等于没有:工作区目录、会话目录或子代理目录列不出时整家报错(scanner 冻结这一轮),而不是
+/// 少列几条、被当成磁盘上已删。根不在仍是没有
+#[cfg(unix)]
+#[test]
+fn kiro_v3_unreadable_directories_freeze_instead_of_vanishing() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".kiro");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let adapter = KiroV3Adapter::new().with_custom_root(root.clone());
+    let listed = || adapter.list_session_files();
+    let ids = || -> Vec<String> { listed().unwrap().into_iter().map(|r| r.native_id).collect() };
+    let all = [KIRO_V3_SESSION, KIRO_V3_SUB];
+    assert_eq!(ids(), all);
+
+    let sessions = root.join("sessions");
+    let workspace = sessions.join("0123456789abcdef");
+    let session = workspace.join(KIRO_V3_SESSION);
+    let subs = session.join("sub-executions");
+    // 目录里散落的文件不算读不出
+    fs::write(sessions.join(".DS_Store"), "x").unwrap();
+    fs::write(workspace.join(".DS_Store"), "x").unwrap();
+    for dir in [&sessions, &workspace, &session, &subs] {
+        let Some((blocked, claimed)) = while_unreadable(dir, || {
+            (listed(), KiroV3Adapter::new().claims_custom_root(&root))
+        }) else {
+            continue;
+        };
+        // 报错里写着读不出的是哪里(界面只显示这一句)
+        let error = blocked.expect_err("列不出时整家冻结").to_string();
+        assert!(error.starts_with(dir.to_str().unwrap()), "{error}");
+        // 只有这一个会话:它读不出就没有 v3 的证据了;子代理目录不影响
+        assert_eq!(claimed, dir == &subs, "{}", dir.display());
+        assert_eq!(ids(), all, "权限恢复后照常列出");
+    }
+
+    // 列得出名字、读不出元数据:报的是那个文件
+    let sub = subs.join(format!("{KIRO_V3_SUB}.jsonl"));
+    fs::set_permissions(&subs, fs::Permissions::from_mode(0o444)).unwrap();
+    let blocked = fs::metadata(&sub).is_err().then(listed);
+    fs::set_permissions(&subs, fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(blocked) = blocked {
+        let error = blocked.expect_err("读不出元数据也冻结").to_string();
+        assert!(error.starts_with(sub.to_str().unwrap()), "{error}");
+    }
+
+    let missing = KiroV3Adapter::new().with_custom_root(tmp.path().join("missing"));
+    assert!(missing.list_session_files().unwrap().is_empty());
+}
+
+/// session.json 读不出:入库报错、下一轮再来(不存一条没有标题和项目的),看正文照给,消息与 seq 和
+/// 读得出时一样。父会话的转录读不出时子会话两边都报错:少了开头那句派活的话,seq 会错一位
+#[cfg(unix)]
+#[test]
+fn kiro_v3_unreadable_sidecar_blocks_indexing_but_not_reading() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".kiro");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let adapter = KiroV3Adapter::new().with_custom_root(root.clone());
+    let refs = adapter.list_session_files().unwrap();
+    let [main, sub] = refs.as_slice() else {
+        panic!("样本里是一个会话加它的子代理");
+    };
+    let rows = |r: &SessionFileRef| {
+        let messages = adapter.parse_transcript(r)?.mainline;
+        let rows = messages.into_iter().map(|m| (m.seq, m.text));
+        anyhow::Ok(rows.collect::<Vec<_>>())
+    };
+    let session = Path::new(&main.file_path).parent().unwrap();
+
+    for r in [main, sub] {
+        let readable = rows(r).unwrap();
+        assert!(!readable.is_empty());
+        let Some((indexed, read, again)) = while_unreadable(&session.join("session.json"), || {
+            let again = adapter.list_session_files();
+            (adapter.parse_session(r), rows(r), again)
+        }) else {
+            return;
+        };
+        assert!(indexed.is_err(), "{}", r.native_id);
+        assert_eq!(read.unwrap(), readable, "{}", r.native_id);
+        assert_eq!(again.unwrap().len(), 2, "读不出内容不影响列出");
+        let title = adapter.parse_session(r).unwrap().meta.title;
+        assert_ne!(title, UNTITLED, "恢复后照常入库");
+    }
+
+    let (indexed, read) = while_unreadable(Path::new(&main.file_path), || {
+        (adapter.parse_session(sub), rows(sub))
+    })
+    .expect("上面确认过权限位管用");
+    assert!(indexed.is_err());
+    let error = read.expect_err("seq 会错位,不给").to_string();
+    assert!(error.starts_with(&main.file_path), "{error}");
+}
+
+/// 自定义位置里有一个工作区读不出,别的工作区认得出 v3 会话,就仍由 v3 实例来:退给 v2 的话每个
+/// messages.jsonl 都成了同一条会话。读不出的那一轮冻结,恢复后都列得出
+#[cfg(unix)]
+#[test]
+fn kiro_v3_custom_root_survives_one_unreadable_workspace() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kiro-backup");
+    common::copy_tree(&fixture("kiro-v3"), &root);
+    let sessions = root.join("sessions");
+    let other_id = "sess_77777777-aaaa-bbbb-cccc-000000000007";
+    let template = sessions.join("0123456789abcdef").join(KIRO_V3_SESSION);
+    // 两边各挡一次:先列到的是哪个由文件系统定
+    let workspaces = [
+        sessions.join("0123456789abcdef"),
+        sessions.join("fedcba9876543210"),
+    ];
+    let other = workspaces[1].join(other_id);
+    fs::create_dir_all(&other).unwrap();
+    for name in ["session.json", "messages.jsonl"] {
+        fs::copy(template.join(name), other.join(name)).unwrap();
+    }
+    for workspace in &workspaces {
+        let Some((adapter, blocked)) = while_unreadable(workspace, || {
+            let adapter =
+                wake_core::adapters::create_adapters_with(&[(AgentId::Kiro, root.clone())], &[])
+                    .pop()
+                    .expect("自定义实例");
+            let blocked = adapter.list_session_files();
+            (adapter, blocked)
+        }) else {
+            return;
+        };
+        assert!(blocked.is_err(), "全量枚举仍然严格");
+        let ids: Vec<String> = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.native_id)
+            .collect();
+        assert_eq!(ids, [KIRO_V3_SESSION, KIRO_V3_SUB, other_id]);
+    }
+}
+
+/// 自定义 location 与远程挂载点按形状交给对的那一代:只有 v3 会话目录的归 v3;v2 的形态
+/// (`cli` 目录、两代都有的 `.kiro`)照旧归 v2。两边都留着的迁移会话让 v3 那份胜出
+#[test]
+fn kiro_custom_roots_and_copies_pick_the_engine() {
+    setup();
+    let v3 = KiroV3Adapter::new();
+    assert!(v3.claims_custom_root(&fixture("kiro-v3")));
+    assert!(v3.claims_custom_root(&fixture("kiro-v3").join("sessions")));
+    assert!(!v3.claims_custom_root(&fixture("kiro")));
+    assert!(!v3.claims_custom_root(&fixture("kiro").join("sessions").join("cli")));
+    // 远程挂载点在同步落盘前就要定形:不存在也按 `cli` 判给 v2
+    let empty = tempfile::tempdir().unwrap();
+    assert!(!v3.claims_custom_root(&empty.path().join(".kiro").join("sessions").join("cli")));
+    assert!(!v3.claims_custom_root(empty.path()));
+    assert!(KiroAdapter::new().dedup_rank("") > v3.dedup_rank(""));
 }
 
 #[test]
@@ -3007,6 +3376,9 @@ fn kimi_parse_contract() {
     assert_eq!(s.meta.created_at, ms("2026-08-06T12:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-06T12:30:00Z"));
     assert_eq!(s.meta.message_count, 2);
+    // 走 context.append_loop_event 的只有一条两端都写的 tool.result,助手回复在
+    // context.append_message 里:分不出是哪一端(命令行按步写的见 kimi_cli_wire_contract)
+    assert_eq!(s.meta.source, None, "tool.result 两端都写,不算");
     // wibble.record 计 unknown;metadata/config/tools/turn.*/append_loop_event 不计
     assert_eq!(s.unknown_line_count, 1);
 
@@ -3037,6 +3409,7 @@ fn kimi_parse_contract() {
         .parse_session(&placeholder)
         .expect("kimi placeholder parse");
     assert_eq!(s2.meta.title, "占位标题会话应回退到这句");
+    assert_eq!(s2.meta.source, None, "还没有助手回复,分不出是哪一端");
 }
 
 /// Kimi Code 桌面端(0.4x)的 wire(PR #61):助手回复在 agent.message.appended,包装层
@@ -3110,6 +3483,13 @@ fn kimi_desktop_wire_contract() {
     assert_eq!(s.meta.project_name, "wakefx");
     assert_eq!(s.meta.message_count, 5);
     assert_seq_contract(adapter.as_ref(), r);
+    // 桌面端:工具结果偶尔也走 context.append_loop_event,有 agent.message.appended 就是桌面端;
+    // 子代理一样
+    assert_eq!(s.meta.source.as_deref(), Some("Desktop"));
+    let sub = adapter
+        .parse_session(&sub_ref)
+        .expect("kimi desktop subagent");
+    assert_eq!(sub.meta.source.as_deref(), Some("Desktop"));
 }
 
 /// Kimi 派出去的子代理(`agents/<id>/wire.jsonl`,state.json 里 `type: "sub"`)作为子会话入库:
@@ -3329,6 +3709,7 @@ fn kimi_cli_wire_contract() {
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.message_count, 4);
     assert!(!s.meta.archived);
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_seq_contract(adapter.as_ref(), r);
 
     // 分叉:forked 之前从父会话复制来的那段折成一条;state.json 的 archived 照搬
@@ -3348,6 +3729,8 @@ fn kimi_cli_wire_contract() {
         .contains("2 messages inherited from the parent session"));
     assert_eq!(fork.mainline[2].text, "已抽成 useQrScanner。");
     assert!(fork.meta.archived);
+    // 来源看 forked 之后自己的记录(命令行按步写的)
+    assert_eq!(fork.meta.source.as_deref(), Some("CLI"));
     assert_eq!(
         adapter.parent_links(),
         Some(vec![(format!("kimi:{fork_id}"), format!("kimi:{main_id}"))])
@@ -3373,6 +3756,10 @@ fn kimi_cli_wire_contract() {
         Some("README.md")
     );
     assert_eq!(migrated.unknown_line_count, 0);
+    assert_eq!(
+        migrated.meta.source, None,
+        "迁移来的回复在 context.append_message 里,分不出是哪一端"
+    );
 
     // 自定义 location 只选到某个 wd_* 工作目录桶:会话照样列得出,工作目录照样查得到
     let bucket = KimiAdapter::new()
@@ -3421,6 +3808,7 @@ fn antigravity_parse_contract() {
     assert_eq!(s.meta.created_at, ms("2026-08-06T13:00:00Z"));
     assert_eq!(s.meta.message_count, 12); // step_count
     assert!(s.meta.file_path.ends_with("#ag-0001")); // 虚拟路径
+    assert_eq!(s.meta.source, None, "老库没有 app_data_dir,分不出是哪一端");
 
     // 正文加密:唯一一条 System 消息承载 preview 与说明,FTS 搜得到 preview
     assert_eq!(
@@ -3593,20 +3981,21 @@ fn antigravity_transcripts_replace_index_cards() {
     assert!(t.mainline[3].images.is_empty());
     assert_seq_contract(adapter.as_ref(), r);
 
-    // 卡片:preview 作标题,正文是加密说明;同一会话转录读不出时就是它
+    // 卡片:preview 作标题,正文是加密说明;同一会话转录读不出时就是它。来自哪一端按索引记的
+    // app 数据目录
     let card1 = adapter.parse_transcript(&refs[0]).expect("ag-1 card");
     assert_eq!(card1.meta.title, "Dashboard buttons");
     assert_eq!(card1.meta.source.as_deref(), Some("IDE"));
     let card2 = adapter.parse_transcript(&refs[2]).expect("ag-2 card");
     assert_eq!(card2.meta.title, "Card only conversation");
-    assert_eq!(card2.meta.source, None);
+    assert_eq!(card2.meta.source.as_deref(), Some("Desktop"));
     assert!(card2.mainline[0].text.contains("encrypted"));
 
-    // 没进索引的会话:工作区取工具的工作目录,桌面端不挂 via
+    // 没进索引的会话:工作区取工具的工作目录,来自哪一端看转录所在的 app 数据目录(桌面端)
     let r4 = refs.iter().find(|r| r.native_id == "ag-4").expect("ag-4");
     let s4 = adapter.parse_session(r4).expect("ag-4 parse_session");
     assert_eq!(s4.meta.project_path, "/Users/tester/Github/wakefx");
-    assert_eq!(s4.meta.source, None);
+    assert_eq!(s4.meta.source.as_deref(), Some("Desktop"));
     assert_eq!(s4.meta.title, "Fix the button layout on the dashboard");
 
     // watcher 入口与列表同一个判据(含索引那一行算进的指纹)
@@ -4328,10 +4717,26 @@ fn seq_contract_holds_for_all_agents() {
             db_ref(AgentId::MimoCode, &env.mimo_db, id),
         ));
     }
+    // Alma:主线(切换过的版本、贴图)、分支(复制来的那段折叠)、自己工作区的会话
+    for id in ["alma-main", "alma-branch", "alma-session"] {
+        checks.push((
+            Box::new(AlmaAdapter::new()),
+            db_ref(AgentId::Alma, &env.alma_db, id),
+        ));
+    }
     // 豆包工作:列出来的每一条(主代理、组织者、助手、只有一个 agent 的、另一个 profile 的)
     let doubao = DoubaoAdapter::new();
     for r in doubao.list_session_files().unwrap() {
         checks.push((Box::new(DoubaoAdapter::new()), r));
+    }
+    // Droid:主会话(上下文、垫着的提醒、并起来的同一次调用)、子代理、旁问(复制来的那段折叠)、
+    // 老格式
+    for r in droid().list_session_files().unwrap() {
+        checks.push((droid(), r));
+    }
+    // Kiro v3:主会话(并起来的回复、子代理调用、摘要)与子代理(补上派活那句话)
+    for r in kiro_v3().list_session_files().unwrap() {
+        checks.push((kiro_v3(), r));
     }
     for (adapter, r) in &checks {
         assert_seq_contract(adapter.as_ref(), r);
@@ -4999,6 +5404,13 @@ fn unreadable_session_databases_freeze_instead_of_emptying() {
     let mimo = MimoAdapter::new().with_custom_root(fresh("mimocode.db"));
     assert!(mimo.list_session_files().unwrap().is_empty());
     assert_eq!(mimo.parent_links(), Some(Vec::new()));
+
+    let alma = AlmaAdapter::new().with_custom_root(bad("chat_threads.db"));
+    assert!(alma.list_session_files().is_err());
+    assert_eq!(alma.parent_links(), None);
+    let alma = AlmaAdapter::new().with_custom_root(fresh("chat_threads.db"));
+    assert!(alma.list_session_files().unwrap().is_empty());
+    assert_eq!(alma.parent_links(), Some(Vec::new()));
 }
 
 /// 只有 agent 派生的子会话不算 Insights 里的会话:sessions_spawn 起的可见子会话只记
@@ -6171,7 +6583,6 @@ fn doubao_work_assignments_reach_the_ref() {
 #[cfg(unix)]
 #[test]
 fn doubao_work_unreadable_sessions_freeze_instead_of_vanishing() {
-    use std::os::unix::fs::PermissionsExt;
     setup();
     let tmp = tempfile::tempdir().unwrap();
     common::copy_tree(&fixture("doubao/Default"), &tmp.path().join("Default"));
@@ -6183,10 +6594,11 @@ fn doubao_work_unreadable_sessions_freeze_instead_of_vanishing() {
         .nth(3)
         .unwrap()
         .to_path_buf();
-    fs::set_permissions(&agents, fs::Permissions::from_mode(0o000)).unwrap();
-    let listed = adapter.list_session_files();
-    let links = adapter.parent_links();
-    fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
+    let Some((listed, links)) = while_unreadable(&agents, || {
+        (adapter.list_session_files(), adapter.parent_links())
+    }) else {
+        return;
+    };
     assert!(listed.is_err(), "列不出的会话让这一家冻结,不是从列表里消失");
     assert!(links.is_none());
 }
@@ -6733,7 +7145,7 @@ fn hermes_parse_contract() {
     assert_eq!(s.meta.title, "Hermes QR fix"); // 库内标题优先
     assert_eq!(s.meta.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(s.meta.tokens_used, Some(450));
-    assert_eq!(s.meta.source, None); // cli 不打徽章
+    assert_eq!(s.meta.source.as_deref(), Some("CLI")); // 库里记 cli
     assert_eq!(s.meta.project_path, ""); // 库里没有 cwd
     assert_eq!(s.meta.created_at, ms("2026-08-08T07:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-08T07:02:00Z"));
@@ -6977,7 +7389,7 @@ fn openclaw_parse_contract() {
     assert_eq!(s3.meta.title, "Node label");
     assert_eq!(s3.meta.model.as_deref(), Some("gpt-5.5"));
     assert_eq!(s3.meta.tokens_used, None);
-    assert_eq!(s3.meta.source, None); // cli 不打徽章
+    assert_eq!(s3.meta.source.as_deref(), Some("CLI")); // channel 记 cli
     assert_eq!(s3.meta.message_count, 2);
 
     // —— 旧版 jsonl:file_ref 只认 agents/<id>/sessions/ 下的活转录
@@ -7903,6 +8315,7 @@ fn codebuddy_parse_contract() {
     assert_eq!(s.meta.created_at, 1781000000000);
     assert_eq!(s.meta.updated_at, 1781000002400);
     assert_eq!(s.meta.key, "codebuddy:cb000001-aaaa-bbbb-cccc-000000000001");
+    assert_eq!(s.meta.source, None, "没有 session-meta 快照,分不出是哪一端");
     assert_eq!(s.unknown_line_count, 1); // wibble-row;summary/turn-metrics/file-history-snapshot 不计
 
     let roles: Vec<Role> = t.mainline.iter().map(|m| m.role).collect();
@@ -7979,6 +8392,8 @@ fn codebuddy_topic_title_and_model_id_fallback() {
     assert_eq!(s.meta.title, "Weekly report draft");
     assert_eq!(s.meta.model.as_deref(), Some("hy3"));
     assert_eq!(s.meta.tokens_used, Some(900 + 120));
+    // session-meta 快照记着宿主 `codebuddy.ai/hostKind: cli`
+    assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_eq!(s.unknown_line_count, 0);
     assert_eq!(t.mainline.len(), 2);
     assert!(t.mainline[1]
@@ -8107,6 +8522,8 @@ fn codebuddy_ide_context_and_internal_rows() {
     );
     assert!(t.mainline[9].text.starts_with("<command-message>goal"));
     assert_eq!(s.meta.message_count, 6);
+    // session-meta 快照记着宿主 `codebuddy.ai/hostKind: ide`(作者的真实会话)
+    assert_eq!(s.meta.source.as_deref(), Some("IDE"));
     assert!(
         s.meta.title.starts_with("把二维码组件的轮询改成可取消的"),
         "{}",
@@ -8229,6 +8646,12 @@ fn workbuddy_is_a_codebuddy_twin() {
     assert_eq!(meta.agent, AgentId::Workbuddy);
     assert_eq!(meta.key, "workbuddy:cb000001-aaaa-bbbb-cccc-000000000001");
     assert_eq!(meta.title, "QR effect cleanup");
+    // 只有桌面 app:转录里记着宿主也不挂来源徽章
+    let hosted = refs
+        .iter()
+        .find(|r| r.native_id == "cb000002-aaaa-bbbb-cccc-000000000002")
+        .unwrap();
+    assert_eq!(rooted.parse_session(hosted).unwrap().meta.source, None);
     assert!(
         wake_core::services::terminal::resume_targets(&[], &meta).is_empty(),
         "没有 CLI 的 agent 不画 Open In"
@@ -8366,6 +8789,7 @@ fn qwenwork_is_a_qoder_twin() {
         "首条提问而不是 last-prompt 的\"继续\""
     );
     assert_eq!(s.meta.message_count, 4);
+    assert_eq!(s.meta.source, None, "只有桌面 app,不挂来源徽章");
     let t = rooted.parse_transcript(&refs[0]).unwrap();
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -8444,6 +8868,11 @@ fn qoder_task_transcripts_are_sessions() {
     assert_eq!(s.unknown_line_count, 0);
     assert_eq!(s.meta.title, "看看这个项目的代码质量");
     assert_eq!(s.meta.project_path, "/Users/tester/blog");
+    assert_eq!(
+        s.meta.source.as_deref(),
+        Some("IDE"),
+        "IDE / Qoder CN 的任务"
+    );
     let t = rooted.parse_transcript(&refs[0]).unwrap();
     assert_eq!(
         roles_kinds(&t.mainline),
@@ -8466,6 +8895,22 @@ fn qoder_task_transcripts_are_sessions() {
         ],
         "删除时连同工具结果边车"
     );
+
+    // 子代理在派它的会话的同名目录里(任务的也在 `<project-key>/<id>/`,不在 transcript/ 里),
+    // 来源随那份会话;那份会话的文件两处都找不到就不挂
+    let subagent = |owner: &str| {
+        let dir = slug.join(owner).join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent-helper.jsonl");
+        let mut ask = base("user", "s1", "2026-07-27T15:32:30.000000Z");
+        ask["isSidechain"] = true.into();
+        ask["message"] = serde_json::json!({"role": "user", "content": "列一下 src 目录"});
+        fs::write(&file, jsonl(&[ask])).unwrap();
+        let r = fs_ref(AgentId::Qoder, &file, "agent-helper");
+        rooted.parse_session(&r).unwrap().meta.source
+    };
+    assert_eq!(subagent(id).as_deref(), Some("IDE"));
+    assert_eq!(subagent("gone-session"), None);
 }
 
 // ---------------------------------------------------------------- 记忆(只读镜像)
@@ -9308,4 +9753,789 @@ fn grok_bot_reads_framed_keys_and_custom_roots() {
             .data_roots(),
         vec![copy]
     );
+}
+
+/// Alma:`chat_threads.db` 一个库。按 `activePath` 读当前显示的那一支(编辑、重新生成换下来的不读、
+/// 不算 token);无痕与空线程不列;分支开头复制来的消息折成一条;后台运行、定时任务标 spawned;
+/// Alma 自建的对话目录与内置 Default 工作区不算项目;Task 子代理的消息不在主线上
+#[test]
+fn alma_parse_contract() {
+    let env = setup();
+    let adapter = AlmaAdapter::new();
+    let listed = adapter.list_session_files().expect("alma list");
+    let mut ids: Vec<&str> = listed.iter().map(|r| r.native_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "alma-branch",
+            "alma-cron",
+            "alma-main",
+            "alma-run",
+            "alma-session"
+        ]
+    );
+    assert!(listed
+        .iter()
+        .all(|r| r.file_path == format!("{}#{}", env.alma_db.display(), r.native_id)));
+
+    let r = db_ref(AgentId::Alma, &env.alma_db, "alma-main");
+    let s = adapter.parse_session(&r).expect("alma parse_session");
+    let t = adapter.parse_transcript(&r).expect("alma parse_transcript");
+    assert_eq!(s.meta.key, "alma:alma-main");
+    assert_eq!(s.meta.title, "Alma 扫码修复");
+    assert_eq!(s.meta.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
+    // 当前显示那一支:a1 的 100 + a2b 的 300;编辑前的回答与重新生成的那一版不算
+    assert_eq!(s.meta.tokens_used, Some(400));
+    assert_eq!(s.meta.created_at, ms("2026-12-14T09:00:00Z"));
+    assert_eq!(s.meta.updated_at, ms("2026-12-14T09:10:00Z"));
+    assert!(!s.meta.spawned);
+    assert_eq!(s.meta.source, None);
+    assert_eq!(s.unknown_line_count, 0);
+    assert_eq!(
+        t.mainline
+            .iter()
+            .map(|m| (m.role, m.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Role::User, "Alma 看看二维码为什么闪退"),
+            (Role::Assistant, "我先查一下。\n\n是依赖数组的问题。"),
+            (Role::User, "编辑后的追问"),
+            (Role::Assistant, "编辑后的回答"),
+        ]
+    );
+    // 图片从缓存目录读出来;扫描不解码,留 [image] 占位
+    assert_eq!(t.mainline[0].images.len(), 1);
+    assert!(s.units[0].text.contains("[image]"));
+    let a = &t.mainline[1];
+    assert_eq!(a.thinking.as_deref(), Some("先看组件源码"));
+    assert_eq!(a.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(
+        a.tool_calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.output.as_deref(), c.is_error))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Bash", Some("src/Qr.tsx:12"), false),
+            ("mcp_search", Some("timeout"), true),
+        ]
+    );
+    assert!(a.tool_calls[0].input_preview.contains("rg useEffect"));
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("编辑前") || u.text.contains("重新生成")));
+
+    // 分支:开头复制来的两条折成一条,token 只算分支自己的那次调用
+    let branch_ref = db_ref(AgentId::Alma, &env.alma_db, "alma-branch");
+    let branch = adapter.parse_transcript(&branch_ref).unwrap();
+    assert_eq!(
+        roles_kinds(&branch.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert!(branch.mainline[0]
+        .text
+        .contains("2 messages inherited from the parent thread"));
+    assert_eq!(branch.mainline[1].text, "分支里的新问题");
+    assert_eq!(branch.meta.tokens_used, Some(50));
+    assert_eq!(branch.meta.title, "Branch of Alma 扫码修复 - 编辑后的追问");
+    assert!(!branch.meta.spawned);
+
+    // agent 自己开的:后台运行与定时任务;内置 Default 工作区不算项目
+    let run = adapter
+        .parse_session(&db_ref(AgentId::Alma, &env.alma_db, "alma-run"))
+        .unwrap();
+    assert!(run.meta.spawned);
+    assert_eq!(run.meta.source.as_deref(), Some("dispatch"));
+    assert_eq!(run.meta.project_path, "");
+    let cron = adapter
+        .parse_session(&db_ref(AgentId::Alma, &env.alma_db, "alma-cron"))
+        .unwrap();
+    assert!(cron.meta.spawned);
+    assert_eq!(cron.meta.source.as_deref(), Some("cron"));
+    assert_eq!(cron.meta.project_path, "");
+
+    // 单建的对话目录不算项目;还叫 New Chat 的取首条提问;没有 activePath 按时间全列,子代理的消息不在里面
+    let session_ref = db_ref(AgentId::Alma, &env.alma_db, "alma-session");
+    let session = adapter.parse_transcript(&session_ref).unwrap();
+    assert_eq!(session.meta.title, "会话目录里的第一句");
+    assert_eq!(session.meta.project_path, "");
+    assert_eq!(
+        session
+            .mainline
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["会话目录里的第一句", "会话目录里的回答"]
+    );
+
+    // 关系记在子线程那一行;分支比原线程活得久,后台运行随父线程走
+    assert_eq!(
+        sorted_links(&adapter),
+        vec![
+            ("alma:alma-branch".to_string(), "alma:alma-main".to_string()),
+            ("alma:alma-run".to_string(), "alma:alma-main".to_string()),
+        ]
+    );
+    assert!(adapter.parent_links_in_child());
+    assert!(adapter.child_outlives_parent(&branch_ref.file_path));
+    assert!(
+        !adapter.child_outlives_parent(&db_ref(AgentId::Alma, &env.alma_db, "alma-run").file_path)
+    );
+}
+
+/// 只改线程行的那几样(切换显示的版本、改名;Alma 写 metadata 时还跳过 updated_at)也要让列表的
+/// 变更戳变:并进 size 的指纹
+#[test]
+fn alma_switching_the_shown_version_changes_the_stamp() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    common::build_alma_db(&db, &dir.path().join("workspaces").join("default"));
+    let adapter = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let stamp = |adapter: &dyn AgentAdapter| {
+        let r = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.native_id == "alma-main")
+            .unwrap();
+        (r.mtime_ms, r.size)
+    };
+    let before = stamp(adapter.as_ref());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE chat_threads SET metadata = ?1 WHERE id = 'alma-main'",
+        [r#"{"activePath":["alma-main--u1","alma-main--a1","alma-main--u2","alma-main--a2r"]}"#],
+    )
+    .unwrap();
+    drop(conn);
+    touch_forward(&db, 5);
+    let fresh = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let after = stamp(fresh.as_ref());
+    assert_eq!(before.0, after.0, "updated_at 没动");
+    assert_ne!(before.1, after.1, "显示的版本换了,戳要变");
+    let t = fresh
+        .parse_transcript(&db_ref(AgentId::Alma, &db, "alma-main"))
+        .unwrap();
+    assert_eq!(t.mainline.last().unwrap().text, "重新生成的回答");
+    assert_eq!(t.meta.tokens_used, Some(2100));
+}
+
+/// 解析要读、却动不了 updated_at 的几样也进变更戳:用量晚写一行、后台运行的种类改了、原线程在
+/// Alma 里删了(分支开头复制来的那段随之照原样列出)。库整个挪走后,同一个实例不再交出旧清单
+#[test]
+fn alma_stamp_follows_what_parsing_reads() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    common::build_alma_db(&db, &dir.path().join("workspaces").join("default"));
+    let adapter = AlmaAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let stamp = |id: &str| {
+        let r = adapter
+            .list_session_files()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.native_id == id)
+            .unwrap();
+        (r.mtime_ms, r.size)
+    };
+    let mut secs = 0;
+    let mut change = |id: &str, sql: &str| {
+        let before = stamp(id);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        secs += 5;
+        touch_forward(&db, secs);
+        let after = stamp(id);
+        assert_eq!(before.0, after.0, "{id}: updated_at 没动");
+        assert_ne!(before.1, after.1, "{id}: 戳要变");
+    };
+    change(
+        "alma-cron",
+        "INSERT INTO usage_records (id, message_id, thread_id, model, provider_id, date, input_tokens, output_tokens, total_tokens, timestamp, created_at) VALUES
+            ('ur-6', 'alma-cron--k2', 'alma-cron', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 9, 1, 10, '2026-12-14T09:40:30.000Z', '2026-12-14T09:40:30.000Z')",
+    );
+    change(
+        "alma-run",
+        r#"UPDATE chat_threads SET metadata = '{"personalRun":{"runId":"run-1","kind":"inbound","parentThreadId":"alma-main"}}' WHERE id = 'alma-run'"#,
+    );
+    change(
+        "alma-branch",
+        "DELETE FROM chat_messages WHERE thread_id = 'alma-main';
+         DELETE FROM chat_threads WHERE id = 'alma-main';",
+    );
+    let read = |id: &str| {
+        adapter
+            .parse_transcript(&db_ref(AgentId::Alma, &db, id))
+            .unwrap()
+    };
+    assert_eq!(read("alma-cron").meta.tokens_used, Some(10));
+    assert_eq!(read("alma-run").meta.source.as_deref(), Some("inbound"));
+    let branch = read("alma-branch");
+    assert_eq!(
+        branch
+            .mainline
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Alma 看看二维码为什么闪退",
+            "是依赖数组的问题。",
+            "分支里的新问题",
+            "分支里的回答"
+        ]
+    );
+    assert_eq!(branch.meta.tokens_used, Some(50));
+
+    fs::rename(&db, dir.path().join("moved.db")).unwrap();
+    assert!(adapter.list_session_files().unwrap().is_empty());
+    assert_eq!(adapter.parent_links(), Some(Vec::new()));
+}
+
+/// 老库没有后加的那几列与 usage_records:照样列出、读得出,token 退成没有
+#[test]
+fn alma_degrades_on_old_schema() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL, timestamp TEXT NOT NULL,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO chat_threads VALUES ('old-1', '老库的线程', 'openai:gpt-5', '{}',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z');
+        INSERT INTO chat_messages VALUES
+            ('old-1--u', 'old-1', NULL, 0, '{"id":"u","role":"user","parts":[{"type":"text","text":"老库里的提问"}]}',
+             '2026-01-01T00:00:01.000Z', '{}', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z'),
+            ('old-1--a', 'old-1', 'old-1--u', 1, '{"id":"a","role":"assistant","parts":[{"type":"text","text":"老库里的回答"},{"type":"brand-new-part"}]}',
+             '2026-01-01T00:00:30.000Z', '{}', '2026-01-01T00:00:30.000Z', '2026-01-01T00:00:30.000Z');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+    let adapter = AlmaAdapter::new().with_custom_root(db.clone());
+    let listed = adapter.list_session_files().unwrap();
+    assert_eq!(listed.len(), 1);
+    let s = adapter.parse_session(&listed[0]).unwrap();
+    assert_eq!(s.meta.title, "老库的线程");
+    assert_eq!(s.meta.model.as_deref(), Some("gpt-5"));
+    assert_eq!(s.meta.tokens_used, None);
+    assert_eq!(s.meta.message_count, 2);
+    // 不认识的 part 记一笔未知行
+    assert_eq!(s.unknown_line_count, 1);
+}
+
+/// 自定义 location:选数据目录或库文件本身都行;库不在是确定没有(读不出的库在共用的
+/// `unreadable_session_databases_freeze_instead_of_emptying` 里)
+#[test]
+fn alma_custom_root_shapes() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    let base = AlmaAdapter::new();
+    assert_eq!(
+        base.with_custom_root(dir.path().to_path_buf()).data_roots(),
+        vec![db.clone()]
+    );
+    assert_eq!(
+        base.with_custom_root(db.clone()).data_roots(),
+        vec![db.clone()]
+    );
+    // 库不在:确定没有
+    let missing = base.with_custom_root(db);
+    assert!(missing.list_session_files().unwrap().is_empty());
+    assert_eq!(missing.parent_links(), Some(Vec::new()));
+}
+
+/// Codex:Alma 经 ACP 开的会话,用户消息前面塞着 Alma 的系统提示(首轮)与每轮的上下文——
+/// 拆成 Meta、不当提问,来由写 Alma,会话记成上下文里写着的那个 Alma 线程的副本(分支的副本里先有
+/// 原线程、后有分支自己的,取最后一处)
+#[test]
+fn codex_recognizes_alma_driven_sessions() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let rollout = dir
+        .path()
+        .join("rollout-2026-12-14T17-02-47-01a273ca-4b9a-7ee1-b495-282f0b2d85c3.jsonl");
+    let lines = [
+        r#"{"timestamp":"2026-12-14T09:02:47.213Z","type":"session_meta","payload":{"id":"01a273ca-4b9a-7ee1-b495-282f0b2d85c3","timestamp":"2026-12-14T09:02:47.213Z","cwd":"/Users/tester/Documents/Alma/2026-12-14/chat-x","originator":"@agentclientprotocol/codex-acp","cli_version":"0.177.4","source":"vscode"}}"#,
+        r##"{"timestamp":"2026-12-14T09:02:50.054Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nalways response in Chinese\n</INSTRUCTIONS>"}]}}"##,
+        r#"{"timestamp":"2026-12-14T09:02:50.063Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"System: You are running inside Alma, a desktop app: the user talks to you through Alma's chat window."},{"type":"input_text","text":"[Context: <reminder>Authoritative Local DateTime: 2026-12-14 17:02:41</reminder>\n\nTHREAD ID - Your current thread ID is: alma-main. Use this when creating thread-specific files.]\n\n[Message sent-at: 2026-12-14 17:02:40]"},{"type":"input_text","text":"你好"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:02:52.968Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好呀!"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:44:08.324Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Context: <reminder>Authoritative Local DateTime: 2026-12-14 17:42:41</reminder>\n\nTHREAD ID - Your current thread ID is: alma-branch. Use this when creating thread-specific files.\n\nPARENT THREAD — This conversation was forked from thread \"你好\" (alma-main).]\n\n[Message sent-at: 2026-12-14 17:42:41]"},{"type":"input_text","text":"你好啊"}]}}"#,
+        r#"{"timestamp":"2026-12-14T09:44:42.567Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"又见面啦"}]}}"#,
+    ];
+    fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+    let r = SessionFileRef {
+        agent: AgentId::Codex,
+        native_id: "01a273ca-4b9a-7ee1-b495-282f0b2d85c3".into(),
+        file_path: rollout.to_string_lossy().into_owned(),
+        mtime_ms: 1,
+        size: 1,
+    };
+    let adapter = CodexAdapter::new();
+    let s = adapter.parse_session(&r).unwrap();
+    let t = adapter.parse_transcript(&r).unwrap();
+    assert_eq!(s.copy_of, Some((AgentId::Alma, "alma-branch".to_string())));
+    assert_eq!(s.meta.title, "你好");
+    assert_eq!(s.meta.source.as_deref(), Some("Alma"));
+    let users: Vec<&str> = t
+        .mainline
+        .iter()
+        .filter(|m| m.role == Role::User && m.kind == MessageKind::Text)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(users, vec!["你好", "你好啊"]);
+    // Alma 塞的上下文各成一条 Meta(首轮的系统提示与上下文并成一条),排在各自那句提问前面
+    let metas: Vec<&TranscriptMessage> = t
+        .mainline
+        .iter()
+        .filter(|m| {
+            m.text.starts_with("System: You are running inside Alma")
+                || m.text.starts_with("[Context: ")
+        })
+        .collect();
+    assert_eq!(metas.len(), 2);
+    assert!(metas.iter().all(|m| m.kind == MessageKind::Meta));
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("running inside Alma")));
+
+    // 不是 Alma 开的会话,以 "[Context: " 开头、没有线程 id 的话照常是提问,也不是副本
+    let plain = dir
+        .path()
+        .join("rollout-2026-12-14T18-00-00-01a273ca-0000-7ee1-b495-282f0b2d85c3.jsonl");
+    fs::write(
+        &plain,
+        [
+            lines[0].replace("@agentclientprotocol/codex-acp", "codex_cli_rs"),
+            r#"{"timestamp":"2026-12-14T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Context: 这是我自己写的话]"}]}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let plain_ref = SessionFileRef {
+        file_path: plain.to_string_lossy().into_owned(),
+        ..r
+    };
+    let p = adapter.parse_session(&plain_ref).unwrap();
+    assert_eq!(p.copy_of, None);
+    assert_eq!(p.meta.title, "[Context: 这是我自己写的话]");
+
+    // 命令行里的会话贴了一段真的 Alma 上下文来排查:不是 ACP 起的,照常是提问、不算副本
+    let pasted = dir
+        .path()
+        .join("rollout-2026-12-14T18-10-00-01a273ca-1111-7ee1-b495-282f0b2d85c3.jsonl");
+    fs::write(
+        &pasted,
+        [
+            lines[0].replace("@agentclientprotocol/codex-acp", "codex_cli_rs"),
+            lines[4].to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let pasted_ref = SessionFileRef {
+        file_path: pasted.to_string_lossy().into_owned(),
+        ..plain_ref.clone()
+    };
+    let p = adapter.parse_session(&pasted_ref).unwrap();
+    assert_eq!(p.copy_of, None);
+    assert_eq!(p.meta.source.as_deref(), Some("CLI"));
+    assert!(p.units.iter().any(|u| u.text.contains("THREAD ID")));
+
+    // Codex 派出的子线程:Alma 的上下文只在复制来的父线程历史里,它自己干的活只有这一份,不算副本
+    let child = dir
+        .path()
+        .join("rollout-2026-12-14T17-55-50-01a273fa-e02b-79f2-9411-0e751493503d.jsonl");
+    let inherited = lines[2].replacen('{', r#"{"ordinal":1,"#, 1);
+    fs::write(
+        &child,
+        [
+            r#"{"timestamp":"2026-12-14T09:55:50.965Z","ordinal":0,"type":"session_meta","payload":{"id":"01a273fa-e02b-79f2-9411-0e751493503d","timestamp":"2026-12-14T09:55:50.965Z","cwd":"/Users/tester/Documents/Alma/2026-12-14/chat-x","originator":"@agentclientprotocol/codex-acp","cli_version":"0.177.4","source":{"subagent":{"thread_spawn":{"parent_thread_id":"01a273ca-4b9a-7ee1-b495-282f0b2d85c3","depth":1,"agent_path":"/root/list_directory"}}},"thread_source":"subagent","agent_path":"/root/list_directory","subagent_history_start_ordinal":2}}"#,
+            inherited.as_str(),
+            r#"{"timestamp":"2026-12-14T09:55:52.000Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"当前目录里只有一个文件"}]}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let child_ref = SessionFileRef {
+        native_id: "01a273fa-e02b-79f2-9411-0e751493503d".into(),
+        file_path: child.to_string_lossy().into_owned(),
+        ..plain_ref
+    };
+    let c = adapter.parse_session(&child_ref).unwrap();
+    assert_eq!(c.copy_of, None);
+    assert!(c.meta.spawned);
+    assert!(c.units.iter().any(|u| u.text.contains("只有一个文件")));
+    assert!(!c.units.iter().any(|u| u.text.contains("你好")));
+}
+
+// ---------------------------------------------------------------- Droid
+
+const DROID_MAIN: &str = "d0000001-aaaa-bbbb-cccc-000000000001";
+const DROID_WORKER: &str = "d0000002-aaaa-bbbb-cccc-000000000002";
+const DROID_BTW: &str = "d0000003-aaaa-bbbb-cccc-000000000003";
+const DROID_OLD: &str = "d0000006-aaaa-bbbb-cccc-000000000006";
+
+/// fixture 是 `.factory` 本身(sessions 在它下面)
+fn droid() -> Box<dyn AgentAdapter> {
+    DroidAdapter::new().with_custom_root(fixture("droid"))
+}
+
+/// 列出来的会话,按 native id
+fn droid_refs(adapter: &dyn AgentAdapter) -> std::collections::BTreeMap<String, SessionFileRef> {
+    adapter
+        .list_session_files()
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.native_id.clone(), r))
+        .collect()
+}
+
+/// Droid:只有首行、只有 hook 与上下文的会话不列;只给模型看的上下文、垫在提问前面的提醒、hook
+/// 记录、系统提示都收成隐藏内容;同一次模型调用拆成两行写的并成一条,工具结果回填,派活的那次调用
+/// 指向子代理;模型与 token 取 settings(`.bak` 不算);旁问开头复制来的那段折成一条,创建时间与
+/// 来源从分叉点之后算;老格式的会话头、`cli_exec` 来源与归档
+#[test]
+fn droid_parse_contract() {
+    setup();
+    let adapter = droid();
+    let refs = droid_refs(adapter.as_ref());
+    assert_eq!(
+        refs.keys().map(String::as_str).collect::<Vec<_>>(),
+        [DROID_MAIN, DROID_WORKER, DROID_BTW, DROID_OLD]
+    );
+
+    let t = adapter.parse_transcript(&refs[DROID_MAIN]).unwrap();
+    assert_eq!(t.meta.key, format!("droid:{DROID_MAIN}"));
+    assert_eq!(t.meta.title, "Fix the QR crash");
+    assert_eq!(t.meta.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(t.meta.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(t.meta.tokens_used, Some(5500));
+    // 命令行里交互着用的(cli_tui)也标出来,与桌面端分得清
+    assert_eq!(t.meta.source.as_deref(), Some("CLI"));
+    assert!(!t.meta.spawned && !t.meta.archived);
+    assert_eq!(t.meta.created_at, ms("2026-12-15T09:00:00.000Z"));
+    assert_eq!(t.meta.updated_at, ms("2026-12-15T09:03:21.000Z"));
+    assert_eq!(t.meta.message_count, 5);
+    assert_eq!(t.unknown_line_count, 0);
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+            (Role::System, MessageKind::CompactSummary),
+            // 换模型服务商时的转写不是摘要
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+        ]
+    );
+    assert!(t.mainline[0].text.contains("Unified tool catalog"));
+    assert_eq!(
+        t.mainline[1].text,
+        "<system-reminder>The user opened src/Qr.tsx</system-reminder>"
+    );
+    assert_eq!(t.mainline[2].text, "Why does the QR scanner crash on iOS?");
+    let first = &t.mainline[3];
+    assert_eq!(first.text, "Let me look at the scanner.");
+    assert_eq!(
+        first.thinking.as_deref(),
+        Some("Check the scanner component first.")
+    );
+    assert_eq!(first.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(
+        first
+            .tool_calls
+            .iter()
+            .map(|c| (
+                c.name.as_str(),
+                c.output.as_deref(),
+                c.is_error,
+                c.child_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "Read",
+                Some("export function Qr() { useEffect(() => {}, []) }"),
+                false,
+                None
+            ),
+            ("Task", Some("src has 12 files"), false, Some(DROID_WORKER)),
+        ]
+    );
+    assert_eq!(
+        t.mainline[4].text,
+        "The effect's dependency array is stale."
+    );
+    assert_eq!(t.mainline[5].text, "Switched model to claude-opus-5-5.");
+    assert_eq!(
+        t.mainline[6].text,
+        "Found the stale dependency array in Qr.tsx."
+    );
+    assert!(t.mainline[7].text.starts_with("USER: Why does"));
+    let run = &t.mainline[9].tool_calls[0];
+    assert_eq!(
+        (run.name.as_str(), run.output.as_deref(), run.is_error),
+        ("Execute", Some("1 failing"), true)
+    );
+    assert_eq!(t.mainline[10].text, "Stop hook ran");
+    // 只给模型看的上下文不进搜索
+    let s = adapter.parse_session(&refs[DROID_MAIN]).unwrap();
+    assert!(!s
+        .units
+        .iter()
+        .any(|u| u.text.contains("Unified tool catalog")));
+    assert!(s.units.iter().any(|u| u.text.contains("QR scanner crash")));
+
+    // Task 派出去的子代理:标题是派活时起的名字,算 agent 自己开的;settings 里自带 key 的模型去掉前缀
+    let worker = adapter.parse_session(&refs[DROID_WORKER]).unwrap();
+    assert_eq!(worker.meta.title, "worker: Count the files");
+    assert!(worker.meta.spawned);
+    assert_eq!(worker.meta.model.as_deref(), Some("Gemini-2.5-Pro-0"));
+    assert_eq!(worker.meta.tokens_used, Some(50));
+    // 派活那句没记入口
+    assert_eq!(worker.meta.source, None);
+
+    // /btw 旁问:开头原样复制的到 forkedAtMessageId 为止折成一条,后面是自己的问答;创建时间从自己
+    // 那句算
+    let btw = adapter.parse_transcript(&refs[DROID_BTW]).unwrap();
+    assert_eq!(btw.meta.title, "What about Android?");
+    assert!(!btw.meta.spawned);
+    assert_eq!(btw.meta.created_at, ms("2026-12-15T09:05:00.000Z"));
+    assert_eq!(
+        roles_kinds(&btw.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert!(btw.mainline[0]
+        .text
+        .contains("inherited from the parent session"));
+    assert_eq!(btw.mainline[1].text, "What about Android?");
+
+    // 老版本:会话直接放在 sessions 根下、首行把字段包在 session 里;settings 记着归档
+    let old = adapter.parse_session(&refs[DROID_OLD]).unwrap();
+    assert_eq!(old.meta.title, "Old exec run");
+    assert_eq!(old.meta.project_path, "/Users/tester/Github/old");
+    assert_eq!(old.meta.source.as_deref(), Some("exec"));
+    assert!(old.meta.archived);
+    assert_eq!(old.meta.model.as_deref(), Some("factory-pro"));
+}
+
+/// 父子关系写在子会话的首行:子代理与旁问都挂在主会话下;子代理随父会话删,旁问是用户自己的对话
+#[test]
+fn droid_children_hang_under_their_session() {
+    setup();
+    let adapter = droid();
+    assert!(adapter.manages_parent_links() && adapter.parent_links_in_child());
+    assert_eq!(
+        sorted_links(adapter.as_ref()),
+        vec![
+            (
+                format!("droid:{DROID_WORKER}"),
+                format!("droid:{DROID_MAIN}")
+            ),
+            (format!("droid:{DROID_BTW}"), format!("droid:{DROID_MAIN}")),
+        ]
+    );
+    let refs = droid_refs(adapter.as_ref());
+    assert!(!adapter.child_outlives_parent(&refs[DROID_WORKER].file_path));
+    assert!(adapter.child_outlives_parent(&refs[DROID_BTW].file_path));
+}
+
+/// settings 单独变了(换模型、token、归档)换成同一会话的引用、戳并进去;`.bak` 不算。删除带上
+/// settings、它的备份与会话的附件目录(只认会话 id 形状的文件夹)。选家目录(FACTORY_HOME_OVERRIDE
+/// 那种)也认得出,恢复时用 FACTORY_SESSIONS_HOME 指到它
+#[test]
+fn droid_settings_and_attachments_belong_to_their_session() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let factory = dir.path().join(".factory");
+    common::copy_tree(&fixture("droid"), &factory);
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let sessions = factory.join("sessions");
+    assert_eq!(adapter.data_roots(), vec![sessions.clone()]);
+    assert_eq!(adapter.homes(), vec![factory.clone()]);
+    let project = sessions.join("-Users-tester-Github-wakefx");
+    let transcript = project.join(format!("{DROID_MAIN}.jsonl"));
+    let settings = project.join(format!("{DROID_MAIN}.settings.json"));
+    let backup = project.join(format!("{DROID_MAIN}.settings.json.bak"));
+
+    let listed = droid_refs(adapter.as_ref()).remove(DROID_MAIN).unwrap();
+    let stamp = |r: &SessionFileRef| (r.file_path.clone(), r.mtime_ms, r.size);
+    assert_eq!(
+        adapter.file_ref(&settings).map(|r| stamp(&r)),
+        Some(stamp(&listed))
+    );
+    assert!(adapter.file_ref(&backup).is_none());
+
+    fs::write(&settings, r#"{"model":"claude-sonnet-5-5"}"#).unwrap();
+    let changed = adapter.file_ref(&transcript).unwrap();
+    assert_ne!(stamp(&changed), stamp(&listed));
+    let meta = adapter.parse_session(&changed).unwrap().meta;
+    assert_eq!(meta.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(meta.tokens_used, None);
+
+    let attachments = sessions.join(DROID_MAIN);
+    fs::create_dir_all(attachments.join("attachments")).unwrap();
+    let mut paths = adapter.session_paths(&meta);
+    paths.sort();
+    let mut expected: Vec<String> = [transcript, settings, backup, attachments]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(paths, expected);
+
+    // 转录恰好与 sessions 根下的文件夹同名(这里是放旁问的 btw/):那个文件夹不是它的附件
+    let odd = sessions.join("btw.jsonl");
+    fs::copy(sessions.join(format!("{DROID_OLD}.jsonl")), &odd).unwrap();
+    let odd_meta = adapter
+        .parse_session(&droid_refs(adapter.as_ref()).remove("btw").unwrap())
+        .unwrap()
+        .meta;
+    assert_eq!(
+        adapter.session_paths(&odd_meta),
+        vec![odd.to_string_lossy().into_owned()]
+    );
+
+    // droid 在 `<它>/.factory/sessions` 找会话;选的文件夹不叫 .factory 的表达不了,照默认位置恢复
+    assert_eq!(
+        adapter.resume_env(),
+        vec![(
+            "FACTORY_SESSIONS_HOME",
+            dir.path().to_string_lossy().into_owned()
+        )]
+    );
+    assert!(droid().resume_env().is_empty());
+}
+
+/// fork 复制来的那段只在源会话还在时折:源会话没了,这份就是那段对话仅存的一份,照原样列出。源会话
+/// 在不在并进 fork 的引用;监听里源会话的转录出现或消失、settings 消失,都让对应的会话重比。还没
+/// 说话的 fork,更新时间与创建时间一起退回文件时间
+#[test]
+fn droid_fork_unfolds_when_its_source_is_gone() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    common::copy_tree(&fixture("droid"), dir.path());
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let sessions = dir.path().join("sessions");
+    let source = sessions
+        .join("-Users-tester-Github-wakefx")
+        .join(format!("{DROID_MAIN}.jsonl"));
+    let settings = source.with_extension("settings.json");
+    let fork = sessions.join("btw").join(format!("{DROID_BTW}.jsonl"));
+    let stamp = |r: &SessionFileRef| (r.mtime_ms, r.size);
+
+    assert_eq!(adapter.ref_dependents(&source), vec![fork.clone()]);
+    assert_eq!(adapter.ref_dependents(&settings), vec![source.clone()]);
+    assert!(adapter.ref_dependents(&fork).is_empty());
+    let folded = droid_refs(adapter.as_ref()).remove(DROID_BTW).unwrap();
+    assert_eq!(
+        adapter.file_ref(&fork).map(|r| stamp(&r)),
+        Some(stamp(&folded))
+    );
+    assert_eq!(adapter.parse_transcript(&folded).unwrap().mainline.len(), 3);
+
+    // 还没说话的 fork:复制来的那段折掉,自己没有消息
+    const QUIET: &str = "d0000007-aaaa-bbbb-cccc-000000000007";
+    let quiet = sessions.join("btw").join(format!("{QUIET}.jsonl"));
+    let head = serde_json::json!({"type": "session_start", "id": QUIET, "title": "Quiet fork",
+        "cwd": "/Users/tester/Github/wakefx", "parent": DROID_MAIN, "forkedAtMessageId": "u1"});
+    let copied = serde_json::json!({"type": "message", "id": "u1", "timestamp": "2026-12-15T09:00:01.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": "Why does the QR scanner crash on iOS?"}]}});
+    fs::write(&quiet, format!("{head}\n{copied}\n")).unwrap();
+    let quiet_ref = droid_refs(adapter.as_ref()).remove(QUIET).unwrap();
+    let meta = adapter.parse_session(&quiet_ref).unwrap().meta;
+    assert_eq!(
+        (meta.created_at, meta.updated_at),
+        (quiet_ref.mtime_ms, quiet_ref.mtime_ms)
+    );
+    fs::remove_file(&quiet).unwrap();
+
+    // 源会话没了:fork 的引用跟着变,复制来的那段照原样列出,创建时间从头算
+    fs::remove_file(&source).unwrap();
+    assert!(adapter.ref_dependents(&settings).is_empty(), "转录也不在了");
+    let unfolded = adapter.file_ref(&fork).unwrap();
+    assert_ne!(stamp(&unfolded), stamp(&folded));
+    let t = adapter.parse_transcript(&unfolded).unwrap();
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::System, MessageKind::Meta),
+            (Role::User, MessageKind::Meta),
+            (Role::User, MessageKind::Text),
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    assert_eq!(t.mainline[2].text, "Why does the QR scanner crash on iOS?");
+    assert_eq!(t.meta.created_at, ms("2026-12-15T09:00:00.000Z"));
+    assert_eq!(t.meta.message_count, 3);
+    assert_eq!(
+        droid_refs(adapter.as_ref())
+            .remove(DROID_BTW)
+            .map(|r| stamp(&r)),
+        Some(stamp(&unfolded))
+    );
+}
+
+/// 列不出的目录让这一家冻结,不是从列表里消失、父子关系也不解开;首行读不出的子会话,删父会话时按
+/// 留下算(拿不准是不是子代理就别跟着删)
+#[cfg(unix)]
+#[test]
+fn droid_unreadable_folders_freeze_instead_of_emptying() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    common::copy_tree(&fixture("droid"), dir.path());
+    let project = dir
+        .path()
+        .join("sessions")
+        .join("-Users-tester-Github-wakefx");
+    let adapter = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    assert!(adapter.list_session_files().is_ok());
+
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+    let listed = adapter.list_session_files();
+    let links = adapter.parent_links();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(listed.is_err(), "列不出的会话让这一家冻结,不是从列表里消失");
+    assert!(links.is_none());
+
+    // 新进程还没读过首行
+    let fresh = DroidAdapter::new().with_custom_root(dir.path().to_path_buf());
+    let worker = project.join(format!("{DROID_WORKER}.jsonl"));
+    let worker_path = worker.to_string_lossy().into_owned();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o000)).unwrap();
+    let unread = fresh.child_outlives_parent(&worker_path);
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(unread, "首行读不出来按留下算");
+    assert!(!fresh.child_outlives_parent(&worker_path));
 }

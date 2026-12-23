@@ -40,19 +40,45 @@ impl CursorAdapter {
     }
 
     /// 同一个会话在 IDE 库里的 composer(只有默认实例有 IDE 库;自定义根也用于远程缓存,
-    /// 不能混用本机的)。新版 Cursor 给 IDE 会话也写转录、转录胜出,项目与模型得从这份借
-    fn composer_facts(&self, r: &SessionFileRef) -> cursor_ide::ComposerFacts {
+    /// 不能混用本机的)。新版 Cursor 给 IDE 会话也写转录、转录胜出,项目与模型得从这份借。
+    /// 库里没有这个会话(纯 CLI 会话)、或没有库可查都是 None
+    fn composer_facts(&self, r: &SessionFileRef) -> Option<cursor_ide::ComposerFacts> {
         self.metadata_db
             .as_deref()
             .and_then(|db| cursor_ide::composer_facts(db, std::iter::once(r.native_id.as_str())))
             .and_then(|mut facts| facts.remove(&r.native_id))
-            .unwrap_or_default()
+    }
+
+    /// cursor-agent(CLI)自己的会话库里有没有这个会话:`<~/.cursor>/chats/<工作目录的 md5>/<会话 id>/`,
+    /// IDE 不往这里写。转录不记工作目录、算不出那一层的名字,逐个看(一个工作目录一个,没几个)。
+    /// 直接选中 projects 目录的自定义根(远程镜像就是)没有 home,查不了
+    fn in_cli_store(&self, id: &str) -> bool {
+        let Some(chats) = self.home.as_deref().map(|home| home.join("chats")) else {
+            return false;
+        };
+        fs::read_dir(chats).is_ok_and(|buckets| {
+            buckets
+                .flatten()
+                .any(|bucket| bucket.path().join(id).is_dir())
+        })
     }
 
     fn build_meta(&self, r: &SessionFileRef, p: &CursorParse) -> SessionMeta {
         let facts = self.composer_facts(r);
+        // 会话来自哪一端(来源徽章):两端都往 agent-transcripts 写转录,IDE 库里有这个会话的
+        // composer 是 IDE 起的,cursor-agent 自己的会话库里有它(子代理看派它的会话)是 CLI 起的;
+        // 两边都查不到(IDE 会话的 composer 还没落盘、库读不出、远程镜像)不猜,composer 晚到的
+        // 由侧档刷新补上(`sidecar_updates`)
+        let session = subagent_parent(Path::new(&r.file_path));
+        let source = if facts.is_some() {
+            Some(cursor_ide::IDE_SURFACE)
+        } else {
+            self.in_cli_store(session.as_deref().unwrap_or(&r.native_id))
+                .then_some("CLI")
+        };
+        let facts = facts.unwrap_or_default();
         let cwd = resolve_project_path(r, facts.project.as_ref());
-        let spawned = subagent_parent_dir(Path::new(&r.file_path)).is_some();
+        let spawned = session.is_some();
         // 子代理的 composer 名字是派它时写的任务说明(IDE 里跑的才有),比它收到的整段提示好认
         let title = facts
             .name
@@ -88,7 +114,7 @@ impl CursorAdapter {
             model: facts.model,
             tokens_used: None,
             archived: false,
-            source: None,
+            source: source.map(String::from),
             spawned,
             favorite: false,
             pinned: false,
@@ -731,8 +757,8 @@ impl AgentAdapter for CursorAdapter {
         }
     }
 
-    /// IDE 库里的 composer 可能比转录的最后一次写入还晚落盘:项目与模型每轮扫描都按它
-    /// 刷一遍,转录没变也跟上(与解析时借的是同一份,不会来回翻)
+    /// IDE 库里的 composer 可能比转录的最后一次写入还晚落盘:项目、模型与来源徽章每轮扫描都按它
+    /// 刷一遍,转录没变也跟上(与解析时借的是同一份,不会来回翻——解析也是先看 composer)
     fn sidecar_updates(
         &self,
         refs: &[SessionFileRef],
@@ -752,6 +778,7 @@ impl AgentAdapter for CursorAdapter {
                 let update = SidecarMeta {
                     project: f.project.as_ref().map(|p| resolve_project_path(r, Some(p))),
                     model: f.model.clone(),
+                    source: Some(cursor_ide::IDE_SURFACE.to_string()),
                 };
                 Some((r.file_path.clone(), update))
             })
@@ -1138,11 +1165,11 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_refresh_fills_the_model_without_clearing_it() {
+    fn sidecar_refresh_fills_the_model_and_badge_without_clearing_them() {
         use crate::db::Store;
 
-        // composer 比转录的最后一次写入还晚落盘:解析那一刻借不到模型,之后每轮扫描的
-        // 侧档刷新补上;侧档不知道模型时(Auto 档、读不出来)不清掉库里已有的
+        // composer 比转录的最后一次写入还晚落盘:解析那一刻借不到模型、也认不出是 IDE 起的,
+        // 之后每轮扫描的侧档刷新补上;侧档不知道模型时(Auto 档、读不出来)不清掉库里已有的
         let (dir, adapter, r) =
             metadata_fixture(r#"{"modelConfig":{"modelName":"claude-4.5-sonnet"}}"#);
         let parsed = adapter.parse_session(&r).unwrap();
@@ -1150,23 +1177,75 @@ mod tests {
         let store = Store::open(&dir.path().join("index.db")).unwrap();
         let mut saved = parsed.meta.clone();
         saved.model = None;
+        saved.source = None;
         store
             .write_session(&saved, r.mtime_ms, &parsed.units)
             .unwrap();
-        let model = || store.get_session(&saved.key).unwrap().unwrap().model;
+        let row = || {
+            let s = store.get_session(&saved.key).unwrap().unwrap();
+            (s.model, s.source)
+        };
+        let filled = (
+            Some("claude-4.5-sonnet".to_string()),
+            Some("IDE".to_string()),
+        );
 
         let updates = adapter.sidecar_updates(std::slice::from_ref(&r));
         assert!(store
             .update_sidecar_meta(std::slice::from_ref(&r), &updates)
             .unwrap());
-        assert_eq!(model().as_deref(), Some("claude-4.5-sonnet"));
+        assert_eq!(row(), filled);
 
         let unknown =
             std::collections::HashMap::from([(r.file_path.clone(), SidecarMeta::default())]);
         assert!(!store
             .update_sidecar_meta(std::slice::from_ref(&r), &unknown)
             .unwrap());
-        assert_eq!(model().as_deref(), Some("claude-4.5-sonnet"));
+        assert_eq!(row(), filled);
+    }
+
+    /// 来源徽章:IDE 库里有这个会话的 composer 是 IDE 起的;cursor-agent 自己的会话库
+    /// (`chats/<工作目录的 md5>/<会话 id>/`)里有它是 CLI 起的,子代理看派它的会话;两边都查不到
+    /// 不挂(composer 晚于转录落盘的,由侧档刷新补上 IDE,见上一个测试)
+    #[test]
+    fn the_badge_tells_ide_sessions_from_cli_ones() {
+        let (dir, mut adapter, ide) = metadata_fixture("{}");
+        let source = |adapter: &CursorAdapter, r: &SessionFileRef| {
+            adapter.parse_session(r).unwrap().meta.source
+        };
+        assert_eq!(source(&adapter, &ide).as_deref(), Some("IDE"));
+
+        let transcripts = adapter.root.join("wakefx-My-Project/agent-transcripts");
+        let body =
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"from the terminal"}]}}"#;
+        let session = |id: &str| {
+            let dir = transcripts.join(id);
+            fs::create_dir_all(dir.join("subagents")).unwrap();
+            let main = write(&dir, &format!("{id}.jsonl"), body);
+            let sub = write(&dir.join("subagents"), "helper.jsonl", body);
+            (
+                adapter.file_ref(&main).unwrap(),
+                adapter.file_ref(&sub).unwrap(),
+            )
+        };
+        let (cli, cli_helper) = session("cli-run");
+        let (late, _) = session("late");
+        assert_eq!(
+            source(&adapter, &cli),
+            None,
+            "没有 home,查不了 CLI 的会话库"
+        );
+
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join("chats/0bf83ad2e1fb72575bfcbbf99915fab2/cli-run")).unwrap();
+        adapter.home = Some(home);
+        assert_eq!(source(&adapter, &cli).as_deref(), Some("CLI"));
+        assert_eq!(
+            source(&adapter, &cli_helper).as_deref(),
+            Some("CLI"),
+            "子代理看派它的会话"
+        );
+        assert_eq!(source(&adapter, &late), None, "两边都查不到不猜");
     }
 
     #[test]

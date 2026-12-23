@@ -27,10 +27,12 @@ const overview = [
   [u.projects, num(data.totals.projects)],
   [u.activeDays, num(data.totals.activeDays)],
 ];
+// The change against the 7 days before, as the app writes it: "↑ 89%", "↓ 4%", "0%", "New"
 const delta = ([now, before]: [number, number]) => {
-  if (now === before) return { text: u.same, up: false };
-  const pct = Math.round(((now - before) / Math.max(1, before)) * 100);
-  return { text: fill(u.vsLastWeek, `${pct > 0 ? '+' : ''}${pct}`), up: pct > 0 };
+  if (now === 0 && before === 0) return '';
+  if (before === 0) return u.newDelta;
+  const pct = Math.round(((now - before) / before) * 100);
+  return pct === 0 ? '0%' : `${pct > 0 ? '↑' : '↓'} ${Math.abs(pct)}%`;
 };
 const week = [
   [u.sessions, data.last7.sessions],
@@ -121,10 +123,8 @@ const firstBoard = (rows: (typeof boards)[number]['rows'], limit: number) => {
     <div class="ins panel" data-insights>
       <div class="ins-head">
         <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-        <div>
-          <div class="ins-title">{u.insights}</div>
-          <div class="ins-sub">{fill(u.since, date(data.since, { month: 'short', year: 'numeric' }))}</div>
-        </div>
+        <span class="ins-title">{u.insights}</span>
+        <span class="ins-sub">{fill(u.since, date(data.since, { month: 'short', year: 'numeric' }))}</span>
       </div>
 
       <dl class="ins-overview">
@@ -139,16 +139,18 @@ const firstBoard = (rows: (typeof boards)[number]['rows'], limit: number) => {
       </dl>
 
       <div class="ins-block">
-        <h3>{u.last7}</h3>
+        <div class="ins-title-line"><h3>{u.last7}</h3><span class="ins-caption">{u.last7Caption}</span></div>
         <dl class="ins-week">
           {
             week.map(([label, pair]) => {
               const d = delta(pair as [number, number]);
               return (
                 <div>
-                  <dd>{num(pair[0])}</dd>
+                  <dd>
+                    {num(pair[0])}
+                    {d && <span class="ins-delta">{d}</span>}
+                  </dd>
                   <dt>{label}</dt>
-                  <span class:list={['ins-delta', d.up && 'is-up']}>{d.text}</span>
                 </div>
               );
             })
@@ -159,7 +161,7 @@ const firstBoard = (rows: (typeof boards)[number]['rows'], limit: number) => {
       <div class="ins-row">
         <div class="ins-main">
           <div class="ins-block">
-            <h3>{u.activity}</h3>
+            <div class="ins-title-line"><h3>{u.activity}</h3><span class="ins-caption">{u.activityCaption}</span></div>
             <div class="ins-scroll" data-scroll-end>
               <div class="ins-heat">
                 <div class="ins-months" aria-hidden="true">
@@ -197,8 +199,7 @@ const firstBoard = (rows: (typeof boards)[number]['rows'], limit: number) => {
           </div>
 
           <div class="ins-block">
-            <h3>{u.overTime}</h3>
-            <p class="ins-caption">{fill(u.perWeek, leader.name)}</p>
+            <div class="ins-title-line"><h3>{u.overTime}</h3><span class="ins-caption">{fill(u.perWeek, leader.name)}</span></div>
             <div class="ins-scroll" data-scroll-end>
               <div class="ins-bars">
                 {
@@ -233,9 +234,9 @@ const firstBoard = (rows: (typeof boards)[number]['rows'], limit: number) => {
         <div class="ins-side">
           <div class="ins-block" data-dist>
             <div class="ins-block-head">
-              <div>
+              <div class="ins-title-line">
                 <h3 data-dist-title>{dist[0].title}</h3>
-                <p class="ins-caption" data-dist-caption>{dist[0].caption}</p>
+                <span class="ins-caption" data-dist-caption>{dist[0].caption}</span>
               </div>
               <div class="ins-switch">
                 <button type="button" data-dist-step="-1" aria-label={u.previous}>‹</button>

@@ -43,6 +43,12 @@ impl TerminalApp {
         TerminalApp::Xterm,
     ];
 
+    /// 某一家 agent 自己的桌面 app(Claude Desktop、Codex Desktop、Alma),不是终端。Open In
+    /// 按会话来源选默认目标时用:桌面端开的会话默认回桌面 app,命令行开的默认不进桌面 app
+    pub fn is_agent_app(&self) -> bool {
+        false
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             TerminalApp::GnomeTerminal => "GNOME Terminal",
@@ -102,6 +108,16 @@ pub(super) fn deep_link_resume(
     _env: &[EnvVar],
 ) -> Option<ResumeOutcome> {
     None
+}
+
+/// 不靠 agent 的命令就能打开会话的目标:这个平台上没有(各家桌面 app 的深链只在 macOS 接了)
+pub(super) fn opens_without_cli(_term: TerminalApp) -> bool {
+    false
+}
+
+/// 本机装着能直接打开这家会话的桌面 app:这个平台上没有
+pub(super) fn has_app_for(_agent: AgentId) -> bool {
+    false
 }
 
 /// 已安装终端(启动后不变,进程内缓存;一次 login shell 批量探测)

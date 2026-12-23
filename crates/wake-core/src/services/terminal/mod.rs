@@ -135,7 +135,8 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::Copilot => Some("copilot"),
         AgentId::Cursor => Some("cursor-agent"),
         AgentId::Opencode => Some("opencode"),
-        AgentId::Kiro => Some("kiro"),
+        // Kiro CLI 装出来的命令是 kiro-cli;`kiro` 是 Kiro IDE 的启动器,不能接着聊
+        AgentId::Kiro => Some("kiro-cli"),
         AgentId::Gemini => Some("gemini"),
         AgentId::Pi => Some("pi"),
         AgentId::Omp => Some("omp"),
@@ -167,6 +168,10 @@ pub fn agent_bin(agent: AgentId) -> Option<&'static str> {
         AgentId::MimoCode => Some("mimo"),
         // 豆包工作是豆包电脑版里的模式,没有命令行
         AgentId::DoubaoWork => None,
+        // Alma 是桌面 app;包里的 alma 命令是给 agent 管定时任务用的,不能接着聊
+        AgentId::Alma => None,
+        // 官方安装脚本装进 ~/.local/bin
+        AgentId::Droid => Some("droid"),
         // Finch 只有桌面 app(会话在 app 里续,`finch://open?id=` 是 app 内深链、
         // 不是终端命令),不画 Open In
         AgentId::Finch => None,
@@ -253,10 +258,19 @@ fn resume_args(meta: &SessionMeta) -> Option<(Vec<String>, bool)> {
         AgentId::MimoCode => Some((vec!["--session".into(), id.into()], true)),
         // 豆包工作:只有桌面 app,没有能按会话接着聊的命令或深链——不画 Open In
         AgentId::DoubaoWork => None,
+        // Alma 没有续会话的命令;macOS 上由 `alma://thread/<id>` 深链在 app 里打开(只列 Alma 这个
+        // 目标,见 `opens_without_cli`)
+        AgentId::Alma => None,
+        // Droid 的会话按工作目录分桶(`--resume --last` 只看当前目录),`--resume <id>`(别名 -r)
+        // 在原项目目录启动;kooky 的 Droid 模板也是这一句
+        AgentId::Droid => Some((vec!["--resume".into(), id.into()], true)),
+        // Kiro CLI(3.x)`chat --resume-id <id>` 按会话选引擎:v1 / v2 的会话(`sessions/cli`)
+        // 走 v2,其余走 v3。v3 会话按工作区分桶,在原项目目录启动
+        AgentId::Kiro => Some((vec!["chat".into(), "--resume-id".into(), id.into()], true)),
+        // Gemini CLI 没有按会话 id 续会话的形制
+        AgentId::Gemini => None,
         // Finch 同理:只有桌面 app,`finch://open?id=` 只打开 app 内的会话
         AgentId::Finch => None,
-        // Kiro / Gemini CLI 没有按会话 id 续会话的形制
-        AgentId::Kiro | AgentId::Gemini => None,
     }
 }
 
@@ -345,13 +359,21 @@ pub enum ResumeTarget {
 /// (`adapters::resumable`);要设环境变量的会话(`adapters::resume_env`,#83)只列能把
 /// 变量带进去的目标——深链类 app 只认它们自己的数据目录
 pub fn resume_targets(adapters: &[Box<dyn AgentAdapter>], meta: &SessionMeta) -> Vec<ResumeTarget> {
-    // 不支持恢复或 id 不安全的会话不列目标;本地/远程同源于 resume_args。
-    if resume_args(meta).is_none() || !crate::adapters::resumable(adapters, meta) {
+    // 有续会话命令的家列全部目标;没有的(Alma)只列本机能直接打开它会话的桌面 app,远程的只能
+    // 复制 ssh 命令、也就没有。这几样是静态判断,先于下面查 roster 的两步——详情页每帧都调
+    let has_cli = resume_args(meta).is_some();
+    let local = meta.host.is_empty();
+    if !is_resume_id(&meta.id) || !(has_cli || (local && platform::has_app_for(meta.agent))) {
         return Vec::new();
     }
-    if meta.host.is_empty() {
+    // 不能单独打开的会话(子代理)
+    if !crate::adapters::resumable(adapters, meta) {
+        return Vec::new();
+    }
+    if local {
         terminals_for(meta.agent, &crate::adapters::resume_env(adapters, meta))
             .into_iter()
+            .filter(|term| has_cli || platform::opens_without_cli(*term))
             .map(ResumeTarget::App)
             .collect()
     } else {
@@ -699,6 +721,7 @@ mod tests {
             TerminalApp::Kooky,
             TerminalApp::ClaudeDesktop,
             TerminalApp::CodexDesktop,
+            TerminalApp::AlmaDesktop,
         ];
         #[cfg(target_os = "linux")]
         let terminals = [TerminalApp::GnomeTerminal];
@@ -766,6 +789,8 @@ mod tests {
             (AgentId::Devin, vec!["--resume", id], true),
             (AgentId::Kilo, vec!["--session", id], true),
             (AgentId::MimoCode, vec!["--session", id], true),
+            (AgentId::Droid, vec!["--resume", id], true),
+            (AgentId::Kiro, vec!["chat", "--resume-id", id], true),
         ] {
             let meta = remote_meta(agent, id, "");
             let (args, cwd) = super::resume_args(&meta).unwrap();

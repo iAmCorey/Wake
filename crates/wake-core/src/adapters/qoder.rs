@@ -106,6 +106,24 @@ fn task_transcript_refs(root: &Path, agent: AgentId) -> Vec<SessionFileRef> {
         .collect()
 }
 
+/// 会话来自哪一端(来源徽章):Qoder IDE / Qoder CN 的任务转录在 `<project-key>/transcript/` 里,
+/// 其余是命令行写的。子代理随派它的会话——它在 `<project-key>/<会话 id>/subagents/` 下,看那份
+/// 会话的文件在两处里的哪一处,都不在就不挂
+fn surface(path: &Path) -> Option<String> {
+    let session = match subagent_session_dir(path) {
+        Some(owner) => {
+            let key = owner.parent()?;
+            let name = format!("{}.jsonl", owner.file_name()?.to_str()?);
+            [key.join(TASK_TRANSCRIPT_DIR).join(&name), key.join(name)]
+                .into_iter()
+                .find(|file| file.is_file())?
+        }
+        None => path.to_path_buf(),
+    };
+    let task = session.parent()?.file_name()? == TASK_TRANSCRIPT_DIR;
+    Some(if task { "IDE" } else { "CLI" }.to_string())
+}
+
 /// 监听事件路径是不是 `<project-key>/transcript/<id>.jsonl`(根下恰好三层)
 fn is_task_transcript(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
@@ -550,24 +568,7 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
                                 parsed_message.append(parsed);
                             }
                             Some("tool_result") => {
-                                let id = block
-                                    .get("tool_use_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if let Some(&(msg_ix, tool_ix)) = tool_index.get(id) {
-                                    let parsed = tool_result_parts(
-                                        block.get("content").unwrap_or(&Value::Null),
-                                        decode_images,
-                                    );
-                                    let message = &mut messages[msg_ix];
-                                    let tool = &mut message.tool_calls[tool_ix];
-                                    tool.output = Some(clip(&parsed.text, MAX_TOOL_IO).0);
-                                    tool.is_error = block
-                                        .get("is_error")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    append_images_to_message_end(message, parsed.images);
-                                }
+                                fill_tool_result(&mut messages, &tool_index, block, decode_images);
                             }
                             _ => {}
                         }
@@ -760,7 +761,8 @@ fn build_meta(agent: AgentId, r: &SessionFileRef, parsed: &QoderParse) -> Sessio
         model: parsed.model.clone(),
         tokens_used: (parsed.tokens_used > 0).then_some(parsed.tokens_used),
         archived: false,
-        source: None,
+        // 千问办公只有桌面 app,不挂
+        source: surface(Path::new(&r.file_path)).filter(|_| agent == AgentId::Qoder),
         spawned: false,
         favorite: false,
         pinned: false,

@@ -1,12 +1,18 @@
 ---
-import Icon from './Icon.astro';
 import { COPY, type Lang } from '../lib/copy';
+import { icon } from '../lib/demo-icons';
 
 interface Props {
   lang: Lang;
 }
 const t = COPY[Astro.props.lang].resume;
-const terminals = ['Terminal', 'iTerm2', 'Ghostty', 'Kooky'];
+// The reader header's Resume button: the terminal's own icon, then the menu of other apps
+const terminals = [
+  { name: 'Terminal', glyph: '>_', cls: 'app-terminal' },
+  { name: 'iTerm2', glyph: '$_', cls: 'app-iterm' },
+  { name: 'Ghostty', glyph: '>_', cls: 'app-ghostty' },
+  { name: 'Kooky', glyph: '>_', cls: 'app-kooky' },
+];
 ---
 
 <section class="section" id="resume">
@@ -20,11 +26,20 @@ const terminals = ['Terminal', 'iTerm2', 'Ghostty', 'Kooky'];
         <img src="/brands/claude-code.webp" alt="" width="16" height="16" />
         <span class="t">Add a rate limiter to the public API</span>
         <div class="open-in">
-          <span class="open-in-btn"><Icon name="terminal" class="ico" />{t.openIn}<Icon name="chevron" class="ico" /></span>
+          <span class="resume-btn" title={t.resumeIn.replace('{}', 'Terminal')} data-resume-btn>
+            <span class="app-ico-wrap"><i class="app-ico app-terminal" data-app-ico>&gt;_</i></span>
+            <span class="resume-sep"></span>
+            <Fragment set:html={icon('chevron-down')} />
+          </span>
           <div class="open-in-menu" aria-hidden="true" data-menu>
-            {terminals.map((name, i) => <div class:list={[i === 2 && 'is-current']}>{name}</div>)}
-            <hr />
-            <div>{t.copySsh}</div>
+            {
+              terminals.map((a, i) => (
+                <div class:list={[i === 2 && 'is-current']}>
+                  <i class:list={['app-ico', a.cls]}>{a.glyph}</i>
+                  {a.name}
+                </div>
+              ))
+            }
           </div>
         </div>
       </div>
@@ -35,10 +50,6 @@ const terminals = ['Terminal', 'iTerm2', 'Ghostty', 'Kooky'];
 </section>
 
 <style>
-  .open-in-btn :global(.ico) {
-    width: 14px;
-    height: 14px;
-  }
   /* The menu only shows during the little story the script plays */
   .open-in-menu {
     opacity: 0;
@@ -69,6 +80,9 @@ const terminals = ['Terminal', 'iTerm2', 'Ghostty', 'Kooky'];
         menu?.classList.add('is-open');
         await new Promise((r) => setTimeout(r, 1400));
         menu?.classList.remove('is-open');
+        // Picking Ghostty makes it the button's app from now on
+        const ico = document.querySelector<HTMLElement>('[data-app-ico]');
+        ico?.classList.replace('app-terminal', 'app-ghostty');
         await new Promise((r) => setTimeout(r, 350));
         for (let i = 1; i <= full.length; i++) {
           typed.textContent = full.slice(0, i);

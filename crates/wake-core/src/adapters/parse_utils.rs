@@ -104,6 +104,16 @@ pub fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// 文件的 (mtime, size);不在(或不是普通文件)是 None,在却读不出元数据报错——`stat_stamp` 把两者都当
+/// 没有,这里要分开
+pub fn file_stamp(path: &std::path::Path) -> std::io::Result<Option<(i64, i64)>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file().then(|| (mtime_ms(&meta), meta.len() as i64))),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `BufRead::lines` 加上上面那条读错误规则:坏 UTF-8 的行字节已经读过,交成 `Ok(None)` 接着读
 fn jsonl_lines<R: std::io::BufRead>(reader: R) -> JsonlLines<R> {
     JsonlLines {
@@ -419,11 +429,48 @@ fn subagent_sidecar(transcript: &std::path::Path) -> std::path::PathBuf {
 /// 子代理转录的引用,边车并进戳(列表与监听同一个)
 fn subagent_ref(agent: AgentId, transcript: &std::path::Path) -> Option<SessionFileRef> {
     let mut r = default_file_ref(agent, transcript)?;
-    if let Some((mtime, size)) = stat_stamp(&subagent_sidecar(transcript)) {
+    fold_stamp(&mut r, &subagent_sidecar(transcript));
+    Some(r)
+}
+
+/// 边车文件的戳并进会话的引用(mtime 取新的、size 相加):只有边车变了(改名、归档、换模型),全量
+/// 扫描按引用判脏也认得出。边车不在、不是普通文件就不动
+pub fn fold_stamp(r: &mut SessionFileRef, sidecar: &std::path::Path) {
+    if let Some((mtime, size)) = stat_stamp(sidecar) {
         r.mtime_ms = r.mtime_ms.max(mtime);
         r.size += size;
     }
-    Some(r)
+}
+
+/// Anthropic 形的 `tool_result` 块回填到发起它的调用上(`index` 按 tool_use_id 登记着 (消息下标,
+/// 调用下标)):正文写进 output,图片挂到那条消息末尾。对不上调用的不收,交 false
+pub fn fill_tool_result(
+    messages: &mut [TranscriptMessage],
+    index: &std::collections::HashMap<String, (usize, usize)>,
+    block: &Value,
+    decode_images: bool,
+) -> bool {
+    let id = block
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(&(msg_ix, tool_ix)) = index.get(id) else {
+        return false;
+    };
+    let Some(message) = messages.get_mut(msg_ix) else {
+        return false;
+    };
+    let parsed = tool_result_parts(block.get("content").unwrap_or(&Value::Null), decode_images);
+    let Some(tool) = message.tool_calls.get_mut(tool_ix) else {
+        return false;
+    };
+    tool.output = Some(clip(&parsed.text, MAX_TOOL_IO).0);
+    tool.is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    append_images_to_message_end(message, parsed.images);
+    true
 }
 
 /// 一份子代理转录读成 `SidechainInfo`:边车给是谁、干什么、哪次调用派的(没有边车的家这几项为空);
@@ -637,6 +684,19 @@ pub fn text_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 /// `key` 上是 `true`(缺席、别的类型都算不是)
 pub fn true_at(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+/// 会话自己记的"从哪里发起"(Hermes 的 source、OpenClaw 的 channel:cli / telegram / discord…;
+/// CodeBuddy 的宿主 hostKind:cli / ide)作来源徽章:命令行写成 "CLI"、IDE 写成 "IDE"——同一产品
+/// 有命令行又有别的入口的,两边都标出来,写法与 Codex 等家一致;消息渠道原样,空的不挂
+pub fn launch_surface(raw: Option<&str>) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let surface = match raw {
+        "cli" => "CLI",
+        "ide" => "IDE",
+        other => other,
+    };
+    Some(surface.to_string())
 }
 
 /// JSON 里"有就是非空字符串、否则没有"的字段:标题、模型名、cwd 一类
@@ -1449,9 +1509,37 @@ pub fn clean_prompt_line(raw: &str) -> String {
     clean_user_text(raw, true)
 }
 
+/// 用户那句话的全文(GUI 阅读区 "My prompts" 视图):与 `clean_prompt_line` 同一套清洗,但保留
+/// 换行、不截断;连续空行收成一行。空串 = 不是人说的话
+pub fn clean_prompt_text(raw: &str) -> String {
+    let body = clean_user_body(raw, true, true);
+    let mut out = String::with_capacity(body.len());
+    let mut blank = 0;
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out.trim().to_string()
+}
+
 /// 两者共用的清洗;`whole_command` 定 slash 命令写成 `/name args`,还是只留参数(没有参数退
 /// 命令名)
 fn clean_user_text(raw: &str, whole_command: bool) -> String {
+    crate::text::one_line(&clean_user_body(raw, whole_command, false), MAX_TITLE)
+}
+
+/// 清洗本体:剥注入标签与命令外壳,保留原来的换行(压不压一行由调用方定)。`full` 是 My prompts
+/// 的全文:最后那遍去残余短标签只认长得像标签的(`looks_like_tag`),`Vec<u8>`、`a < b && c > d`
+/// 这类代码与比较式留着(Codex review 2026-12-20);标题与交接一行仍宽松地剥,不动已索引的标题
+fn clean_user_body(raw: &str, whole_command: bool, full: bool) -> String {
     let raw = codex_ide_request(raw).unwrap_or(raw);
     let raw = skill_panel_request(raw);
     let mut s = strip_tag_block(&raw, "system-reminder");
@@ -1492,6 +1580,10 @@ fn clean_user_text(raw: &str, whole_command: bool) -> String {
             if !closed {
                 out.push('<');
                 out.push_str(&tag);
+            } else if full && !looks_like_tag(&tag, out.chars().next_back()) {
+                out.push('<');
+                out.push_str(&tag);
+                out.push('>');
             } else {
                 out.push(' ');
             }
@@ -1499,7 +1591,26 @@ fn clean_user_text(raw: &str, whole_command: bool) -> String {
             out.push(c);
         }
     }
-    crate::text::one_line(&out.replace(IMAGE_PLACEHOLDER, " "), MAX_TITLE)
+    out.replace(IMAGE_PLACEHOLDER, " ")
+}
+
+/// `<…>` 里的 `inner` 像不像一个标签(全文清洗用):`name`、`/name`、`name/`、`name k="v"`,名字
+/// 字母开头、只含字母数字与 `-_:.`。紧贴在标识符后面的是泛型(`Vec<u8>`、`Option<T>`),名字后面
+/// 跟着不带 `=` 的东西是比较式或正文(`< b && c >`),都不算
+fn looks_like_tag(inner: &str, prev: Option<char>) -> bool {
+    let closing = inner.starts_with('/') || inner.ends_with('/');
+    // 闭合与自闭合标签常紧跟在正文后面(`a.rs</ide_opened_file>`),只有开标签按泛型排除
+    if !closing && prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let body = inner.strip_prefix('/').unwrap_or(inner);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    let name_len = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+        .unwrap_or(body.len());
+    let (name, rest) = body.split_at(name_len);
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (rest.is_empty() || (rest.starts_with(char::is_whitespace) && rest.contains('=')))
 }
 
 /// Codex IDE 扩展把编辑器上下文(活动文件、打开的标签页、选中的代码)包在提问外面,
@@ -1695,6 +1806,8 @@ pub fn is_injected_user_content(text: &str) -> bool {
         // 一条 role=user 消息喂进来,里面含父会话的 assistant 输出。不认它
         // 的话,父会话里 AI 说的话会显示成这个会话里用户发的
         "The following is the Codex agent history",
+        // Alma 经 ACP 跑别家引擎时,首轮塞在用户的话前面的系统提示(见 `shell_context`)
+        ALMA_SYSTEM_PROMPT,
     ];
     if PREFIXES.iter().any(|p| t.starts_with(p)) {
         return true;
@@ -1707,6 +1820,41 @@ pub fn is_injected_user_content(text: &str) -> bool {
         || t.contains(r"\.codex\plugins\")
         || ((t.contains("/plugins/cache/") || t.contains(r"\plugins\cache\"))
             && t.contains("SKILL.md"))
+}
+
+/// Alma 塞的系统提示的开头(首轮那一块)
+const ALMA_SYSTEM_PROMPT: &str = "System: You are running inside Alma";
+/// Alma 每轮塞的上下文的开头(之后各轮那一块)
+const ALMA_TURN_CONTEXT: &str = "[Context: ";
+/// Alma 写在每块上下文里的线程 id(分支的块里先有原线程、后有分支自己的,取最后一处)
+const ALMA_THREAD_ID: &str = "Your current thread ID is: ";
+
+/// 外壳产品借别家引擎开会话时塞在用户的话前面的一块上下文:是谁塞的,原件在外壳那边的 id
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellContext {
+    pub shell: AgentId,
+    pub thread: Option<String>,
+}
+
+/// 认外壳塞的上下文块(引擎那一家逐块问,认出来的块不是用户的话)。现在只有 Alma:经 ACP 跑 Codex
+/// 时首轮是它的系统提示,之后每轮一段 `[Context: …]`,块里都写着 Alma 的线程 id——引擎那份转录是
+/// 那个线程的副本(`ParsedSession::copy_of`)。只看块本身、不看前文,`[Context: ` 开头的块要带着
+/// 线程 id 才算,用户自己这么写的话照常是提问
+pub fn shell_context(text: &str) -> Option<ShellContext> {
+    let text = text.trim_start();
+    let thread = text.rfind(ALMA_THREAD_ID).and_then(|at| {
+        let id: String = text[at + ALMA_THREAD_ID.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        (!id.is_empty()).then_some(id)
+    });
+    let alma = text.starts_with(ALMA_SYSTEM_PROMPT)
+        || (text.starts_with(ALMA_TURN_CONTEXT) && thread.is_some());
+    alma.then_some(ShellContext {
+        shell: AgentId::Alma,
+        thread,
+    })
 }
 
 /// tool 输入的单行摘要
@@ -1753,6 +1901,28 @@ pub fn make_preview(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alma 塞的上下文:系统提示块没有线程 id,每轮的 `[Context: ` 块要带着线程 id 才算;分支那块里
+    /// 先写自己的、后提原线程,取 "current thread ID" 那一处
+    #[test]
+    fn shell_context_reads_alma_blocks() {
+        let alma = |thread: Option<&str>| {
+            Some(ShellContext {
+                shell: AgentId::Alma,
+                thread: thread.map(String::from),
+            })
+        };
+        let prompt = "System: You are running inside Alma, a desktop app: the user talks to you";
+        assert_eq!(shell_context(prompt), alma(None));
+        assert_eq!(shell_context(&format!("  {prompt}")), alma(None));
+        assert!(is_injected_user_content(prompt));
+        let turn = "[Context: <reminder>…</reminder>\n\nTHREAD ID - Your current thread ID is: mxn3fgukwz7iz0moynr. Use this…\n\nPARENT THREAD — forked from thread \"你好\" (mxn1o9ig94994xx4fg1).]";
+        assert_eq!(shell_context(turn), alma(Some("mxn3fgukwz7iz0moynr")));
+        // 用户自己这么写的话、Codex 的 guardian 审查转述的整段对话,都不是
+        assert_eq!(shell_context("[Context: 我自己写的]"), None);
+        assert_eq!(shell_context("你好"), None);
+        assert_eq!(shell_context(&format!("[1] user: {prompt}")), None);
+    }
 
     /// 戳没变给缓存;读不出报错、不交回旧内容(旧内容配上新戳入库就再也不会重读);文件不在给空的
     #[test]
@@ -2215,6 +2385,33 @@ mod tests {
         assert_eq!(unwrap_file_preamble(ide), None);
         assert_eq!(clean_title_candidate(ide), "修一下登录按钮");
         assert_eq!(clean_prompt_line(ide), "修一下登录按钮");
+    }
+
+    /// My prompts 的全文只剥像标签的东西:泛型、比较式原样留着;注入标签照剥
+    #[test]
+    fn prompt_text_keeps_generics_and_comparisons() {
+        assert_eq!(
+            clean_prompt_text("解释 Vec<u8> 的行为"),
+            "解释 Vec<u8> 的行为"
+        );
+        assert_eq!(
+            clean_prompt_text("if a < b && c > d {\n    x<y>z\n}"),
+            "if a < b && c > d {\n    x<y>z\n}"
+        );
+        assert_eq!(
+            clean_prompt_text("HashMap<String, i64> 怎么排序"),
+            "HashMap<String, i64> 怎么排序"
+        );
+        assert_eq!(
+            clean_prompt_text(
+                "<system-reminder>注入</system-reminder>看看 <ide_opened_file>a.rs</ide_opened_file>\n<br/>好"
+            ),
+            "看看  a.rs\n 好"
+        );
+        assert_eq!(
+            clean_prompt_text("<foo bar=\"1\">保留正文</foo>"),
+            "保留正文"
+        );
         let ordinary = "为什么 <image src=\"avatar.png\"></image> 没有显示？";
         assert_eq!(strip_image_tags(ordinary), ordinary);
         assert_eq!(clean_title_candidate("[image] 看看这里"), "看看这里");

@@ -7,17 +7,37 @@
 //   lucide 单线图标、SF 系统字体 14px 基准;agent 品牌色仅作识别圆点。
 // STORY: 打开即见全部会话按时间流动;左栏收窄范围,中栏定位会话,右栏读全文;
 //   ⌘K 直达任意一句话;一键回到终端继续。
-// FIRST VIEWPORT: 全高三栏——224px 侧栏(全局搜索/全部/收藏/智能体/项目)、
-//   336px 会话列表(上下文标题+会话数量+双行列表)，余宽为详情阅读器。
+// FIRST VIEWPORT(2026-12-17 改版):左列 = 52px 横带(红绿灯、折叠钮、搜索框)+ 48px
+//   图标窄栏(后改 54)+ 356px 列表(上方筛选栏),余宽为阅读区;搜索是 ⌘K 弹窗(试过列表里
+//   原位出结果,用户看过实机后定回弹窗)。
 // FORM: brief-pinned canon(用户指定"现代 macOS 设计规范",对标 Things/Bear);
 //   concept tournament 依规跳过,canon at full fidelity。
 // FINISH: unreviewed and undocumented is unfinished; this build ends with the
 //   finish review, the verdict, and DESIGN.md
 // ============================================================================
 use crate::i18n::t;
+use crate::ui::TruncateCjk as _;
 mod cleanup;
+mod filter_bar;
+mod header;
+mod home;
 mod memory;
+mod open_in;
+mod prompts;
+mod shell;
+mod side;
+/// main.rs 绑定用的键位串(与 tooltip 同源)
+pub(crate) use shell::{
+    REFRESH_KEYSTROKE, SETTINGS_KEYSTROKE, SHOW_INSIGHTS_KEYSTROKE, SHOW_MEMORY_KEYSTROKE,
+    SHOW_SESSIONS_KEYSTROKE, SHOW_SKILLS_KEYSTROKE, TOGGLE_RAIL_KEYSTROKE,
+};
+pub(crate) use side::TOGGLE_SIDE_KEYSTROKE;
 mod skills;
+mod spacing;
+mod tools;
+mod year_review;
+use header::detail_header_frame;
+use shell::RailItem;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -38,13 +58,12 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::Notification;
-use gpui_component::progress::Progress;
 use gpui_component::scroll::{AutoScroll, ScrollableElement as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IndexPath, Root, Sizable as _,
-    StyledExt as _, TitleBar, WindowExt as _,
+    h_flex, v_flex, ActiveTheme as _, Icon, IndexPath, Root, Sizable as _, StyledExt as _,
+    TitleBar, WindowExt as _,
 };
 
 use wake_core::adapters::{
@@ -61,8 +80,8 @@ use wake_core::skills::{SkillHit, SkillScan};
 use wake_core::watcher::{start_watcher, SessionWatcher};
 
 use crate::format::{
-    abs_date, clip_display, expand_tilde, fmt_tokens, month_year, one_line, smart_time, thousands,
-    tilde_path,
+    abs_date, clip_display, expand_tilde, fmt_tokens, is_yesterday, list_time, month_year,
+    one_line, smart_time, thousands, tilde_path,
 };
 use crate::settings::{SettingsPage, SettingsView};
 use crate::ui::*;
@@ -80,7 +99,13 @@ actions!(
         PaletteUp,
         PaletteDown,
         PaletteNextTab,
-        PalettePrevTab
+        PalettePrevTab,
+        ShowSessions,
+        ShowMemory,
+        ShowSkills,
+        ShowInsights,
+        ToggleRail,
+        ToggleSide
     ]
 );
 
@@ -89,32 +114,35 @@ pub const KEY_CONTEXT: &str = "Workbench";
 pub const PALETTE_CONTEXT: &str = "WakePalette";
 /// ⌘K 面板内容总高(输入行 + 结果列表 + footer);列表 flex_1 吃剩余空间
 const PALETTE_HEIGHT: Zpx = Zpx(492.);
+/// ⌘K 结果行文字的宽度上限(单行截断留空按它数标点,给上限)
+const PALETTE_MAX_WIDTH: Zpx = Zpx(720.);
 /// ⌘K 面板顶距(放大后面板高度夹进窗口时同读这个数)
 const PALETTE_TOP: Zpx = Zpx(72.);
 /// location 表单标签列宽(Agent/Folder 两行共用)
 const FORM_LABEL_W: Zpx = Zpx(52.);
-/// 左栏顶部由 44px 窗口控制区 + 44px 品牌行组成；中栏标题区共享总高度。
-const LIBRARY_IDENTITY_HEIGHT: Zpx = Zpx(88.);
-/// 侧栏底部常态工具栏内容高；加上父容器 1px 顶部分隔线，总高 44px。
-const SIDEBAR_FOOTER_ROW_HEIGHT: Zpx = Zpx(43.);
-/// 三栏固定结构宽度(100% 档);实际宽度走 `Workbench::columns`。工具摘要需要从窗口宽度
-/// 反算真实可用空间。
-const SIDEBAR_WIDTH: Zpx = Zpx(224.);
-const SESSION_STREAM_WIDTH: Zpx = Zpx(336.);
-const READER_MAX_WIDTH: Zpx = Zpx(720.);
-/// FONT_MSG_THINKING 使用等宽字体时，一个 ASCII 显示格的实测近似宽度。
-const TOOL_MONO_CELL_WIDTH: Zpx = Zpx(6.9);
+/// 正文最宽 680 居中(2026-12-17 改版前是 720)
+const READER_MAX_WIDTH: Zpx = Zpx(680.);
+/// 左列的列表(会话、记忆、技能)底下留的空:面板左下角是圆角,最后一行不顶到角上
+const LIST_BOTTOM_GAP: Zpx = Zpx(12.);
+
+#[cfg(test)]
+mod week_delta_tests {
+    use super::week_delta;
+
+    #[test]
+    fn deltas_read_as_arrows_without_colour_or_suffix() {
+        assert_eq!(week_delta(34, 18).as_deref(), Some("↑ 89%"));
+        assert_eq!(week_delta(24, 25).as_deref(), Some("↓ 4%"));
+        assert_eq!(week_delta(5, 5).as_deref(), Some("0%"));
+        assert_eq!(week_delta(3, 0).as_deref(), Some("New"));
+        assert_eq!(week_delta(0, 0), None);
+    }
+}
 
 #[cfg(test)]
 mod week_grid_tests {
-    use super::{sidebar_footer_width, WeekGrid, SIDEBAR_WIDTH};
+    use super::WeekGrid;
     use gpui::px;
-
-    #[test]
-    fn the_footer_fits_the_sidebar_at_100_percent() {
-        // 下限只在放大档位下起作用;100% 档侧栏仍是 224
-        assert!(sidebar_footer_width() < SIDEBAR_WIDTH.get());
-    }
 
     #[test]
     fn week_grid_keeps_its_size_in_the_narrowest_window_at_100_percent() {
@@ -130,65 +158,13 @@ mod week_grid_tests {
     }
 }
 /// Insights 主区块间距，明确落在 4px 网格上。
-const INSIGHTS_SECTION_GAP: Zpx = Zpx(32.);
+const INSIGHTS_SECTION_GAP: Zpx = Zpx(30.);
 
 type SharedAdapters = Arc<Vec<Box<dyn AgentAdapter>>>;
 type SharedLocations = Arc<Vec<AdapterLocation>>;
 
 fn icon(path: &'static str) -> Icon {
     Icon::empty().path(path)
-}
-
-/// Shared identity header for library and full-page views.
-/// Each view supplies its existing horizontal inset; type, height and action alignment stay shared.
-fn library_header(
-    id: &'static str,
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    inset: impl Into<Pixels>,
-    actions: Option<AnyElement>,
-    cx: &App,
-) -> impl IntoElement {
-    let inset: Pixels = inset.into();
-    let title: SharedString = title.into();
-    let subtitle: SharedString = subtitle.into();
-    v_flex()
-        .id(id)
-        .w_full()
-        .h(LIBRARY_IDENTITY_HEIGHT)
-        .flex_shrink_0()
-        .px(inset)
-        .justify_center()
-        .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap(SPACE_SM)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(zpx(2.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(FONT_TITLE)
-                                .font_semibold()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(FONT_LABEL)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        ),
-                )
-                .when_some(actions, |row, actions| {
-                    row.child(div().flex_shrink_0().pt(zpx(2.)).child(actions))
-                }),
-        )
 }
 
 /// 起一条后台扫描线程。启动时的自动扫描(full=false)与用户主动重扫(full=true)
@@ -275,9 +251,6 @@ impl ScanEvents for ChannelEvents {
 
 // ---------------- 会话列表 delegate ----------------
 
-/// 336px 会话流在 14px 系统字体下约容纳 42 个西文显示单元；CJK 字符由
-/// unicode-width 按两个单元计算。尾部每个状态图标再预留三个单元。
-const SESSION_TITLE_MAX_WIDTH: usize = 42;
 /// 会话流首批与后续每页的条数。列表组件会在距末尾 20 行时预取下一页。
 const SESSION_PAGE_SIZE: i64 = 100;
 static SESSION_PAGINATION_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -286,6 +259,8 @@ static SESSION_PAGINATION_GENERATION: AtomicU64 = AtomicU64::new(1);
 struct SessionGroup {
     label: SharedString,
     range: Range<usize>,
+    /// 按日期分的组(Today / Yesterday / 本周 / 月份):组标题本身说明了日期。Pinned 与平铺不是
+    by_date: bool,
 }
 
 struct SessionPagination {
@@ -354,6 +329,7 @@ fn build_row_groups_at(
         return vec![SessionGroup {
             label: "".into(),
             range: 0..rows.len(),
+            by_date: false,
         }];
     }
 
@@ -363,6 +339,7 @@ fn build_row_groups_at(
         groups.push(SessionGroup {
             label: t("Pinned").into(),
             range: 0..pinned_count,
+            by_date: false,
         });
     }
     let mut start = pinned_count;
@@ -375,6 +352,7 @@ fn build_row_groups_at(
         groups.push(SessionGroup {
             label,
             range: start..end,
+            by_date: true,
         });
         start = end;
     }
@@ -428,6 +406,9 @@ pub struct SessionsDelegate {
     sort: SortKey,
     ascending: bool,
     pagination: Option<SessionPagination>,
+    /// 当前选中的行(ListState 每次改选中都会告诉 delegate):行自己画悬停底时要知道,
+    /// 选中的行不盖掉 `list_active`
+    selected: Option<IndexPath>,
 }
 
 impl SessionsDelegate {
@@ -453,6 +434,7 @@ impl SessionsDelegate {
             sort,
             ascending,
             pagination: None,
+            selected: None,
         };
         delegate.rebuild_rows_at(grouped_on);
         delegate
@@ -699,50 +681,48 @@ impl ListDelegate for SessionsDelegate {
         let s = &row.meta;
         let theme = cx.theme();
         let shown_ts = session_group_timestamp(s, self.sort);
-        let shown_time: SharedString = smart_time(shown_ts).into();
-        let shown_tooltip: SharedString = abs_date(shown_ts).into();
-        let title_tooltip: SharedString = s.title.clone().into();
+        // Yesterday 组里的行只写钟点(组标题已经说了是昨天);组按根行的时间分,子行跟着根
+        let in_yesterday_group = self.groups.get(ix.section).is_some_and(|g| g.by_date)
+            && is_yesterday(row.group_timestamp);
+        let shown_time: SharedString = list_time(shown_ts, in_yesterday_group).into();
         let show_chevron = self.tree_mode() && row.child_count > 0;
-        let icon_width =
-            3 * (usize::from(s.pinned) + usize::from(s.favorite) + usize::from(show_chevron));
-        let title: SharedString =
-            clip_display(&s.title, SESSION_TITLE_MAX_WIDTH.saturating_sub(icon_width)).into();
+        // 标题格最宽多宽(truncate_cjk 数标点用):有子会话时减去箭头那一格
+        let title_max = Zpx(shell::LIST_WIDTH.0 - if show_chevron { 20. } else { 0. });
         let key = s.key.clone();
         let open_key = key.clone();
         let toggle_key = key.clone();
         let child_count = row.child_count;
         let expanded = row.expanded;
         let depth = row.depth;
-        let child_line_color = theme.muted_foreground.opacity(0.38);
-        // 2px 线的中心与上一层行 15px 图标的 11.5px 中轴一致;每深一层右移一级缩进
+        // 子行每深一层右移一级缩进;左侧原有一根竖线,用户 2026-12-18 定不要
         let indent = zpx(20.) * f32::from(depth);
-        let child_line_left = SPACE_XS + zpx(6.5) + (indent - zpx(20.));
+        // 中间这列的悬停底与窄栏同一档灰(用户 2026-12-18;置顶的行试过平时铺这档灰、悬停
+        // 再深一档,用户看过觉得怪,定为与其他行一致)。选中的行留给 ListItem 画 `list_active`,
+        // 这里不盖
+        let selected = self.selected.is_some_and(|sel| sel.eq_row(ix));
+        let hover_bg = theme.sidebar;
 
         Some(
             // 稳定元素身份必须是 session key：展开插入孩子后，IndexPath 会整体
             // 位移；继续拿下标当 id 会复用到另一会话的点击状态。
+            // ListItem 自带的内边距(px_3 = 10.5、py_1 = 3.5)挪到行内容上:内容铺满整行,
+            // 悬停底由它自己画,盖住 ListItem 内置的悬停色(那是全局 token,⌘K 也用)
             ListItem::new(SharedString::from(key.clone()))
                 .rounded(theme.radius)
                 .mx(SPACE_SM)
+                .p_0()
                 .child(
                     v_flex()
                         .id(SharedString::from(format!("session-row:{key}")))
                         .relative()
                         .w_full()
-                        .px(SPACE_XS)
-                        .py(SPACE_SM)
-                        .gap(SPACE_XS)
-                        .when(depth > 0, |this| {
-                            this.pl(indent).child(
-                                div()
-                                    .absolute()
-                                    .left(child_line_left)
-                                    .top(SPACE_SM)
-                                    .bottom(SPACE_SM)
-                                    .w(zpx(2.))
-                                    .rounded_full()
-                                    .bg(child_line_color),
-                            )
+                        .rounded(theme.radius)
+                        .px(row_pad_x())
+                        .py(row_pad_y())
+                        .gap(ROW_GAP)
+                        .when(depth > 0, |this| this.pl(zpx(10.5) + indent))
+                        .when(!selected, |this| {
+                            this.hover(move |style| style.bg(hover_bg))
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -779,144 +759,134 @@ impl ListDelegate for SessionsDelegate {
                         .child(
                             h_flex()
                                 .gap(zpx(6.))
-                                .when(show_chevron, |this| {
-                                    this.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "session-expand:{toggle_key}"
-                                            )))
-                                            .size(zpx(16.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(zpx(4.))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(theme.muted))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let selected_key = this
-                                                        .selected_index()
-                                                        .and_then(|selected| {
-                                                            this.delegate()
-                                                                .row_key(selected)
-                                                                .map(str::to_string)
-                                                        });
-                                                    if !this.delegate_mut().toggle(&toggle_key) {
-                                                        return;
-                                                    }
-                                                    let selected_path = selected_key
-                                                        .as_deref()
-                                                        .and_then(|key| {
-                                                            this.delegate().row_index(key).and_then(
-                                                                |flat| {
-                                                                    this.delegate().index_path(flat)
-                                                                },
-                                                            )
-                                                        })
-                                                        .or_else(|| {
-                                                            this.delegate()
-                                                                .row_index(&toggle_key)
-                                                                .and_then(|flat| {
-                                                                    this.delegate().index_path(flat)
-                                                                })
-                                                        });
-                                                    this.set_selected_index(
-                                                        selected_path,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                icon("icons/chevron-right.svg")
-                                                    .with_size(zpx(13.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .when(expanded, |icon| {
-                                                        icon.rotate(Radians(
-                                                            std::f32::consts::FRAC_PI_2,
-                                                        ))
-                                                    }),
-                                            ),
-                                    )
-                                })
                                 .child(
-                                    div()
-                                        .id(("session-title", flat_ix))
+                                    // 标题 → 箭头(有子会话时,紧跟标题,截断时紧跟省略号)→ 弹性空白;
+                                    // 置顶 / 收藏标记在最右。标题先截断,箭头与标记不缩(2026-12-18,
+                                    // 箭头原在标题前,有子会话的行标题因此缩进)
+                                    h_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(FONT_BODY)
-                                        .font_medium()
-                                        .text_color(theme.foreground)
-                                        .child(title)
-                                        .tooltip(move |window, cx| {
-                                            gpui_component::tooltip::Tooltip::new(
-                                                title_tooltip.clone(),
+                                        .child(
+                                            // 按实际可用宽度截断;曾按 unicode-width 字数截断,列宽、字号一变
+                                            // 就截早了(2026-12-17)。全角标点被 gpui 少算的宽度留在右内边距里,
+                                            // 见 cjk_punct_slack_em
+                                            row_title(
+                                                ("session-title", flat_ix),
+                                                &s.title,
+                                                title_max,
+                                                theme,
+                                            ),
+                                        )
+                                        .when(show_chevron, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "session-expand:{toggle_key}"
+                                                    )))
+                                                    .size(zpx(20.))
+                                                    // 点击区 20 见方,箭头 12;上下 -2 让行高不变。按钮与
+                                                    // 标题之间留 4(用户 2026-12-18:悬停底不能贴着标题字)
+                                                    .my(zpx(-2.))
+                                                    .ml(zpx(4.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(zpx(5.))
+                                                    .cursor_pointer()
+                                                    .text_color(theme.muted_foreground)
+                                                    // 悬停是一颗圆角小按钮(用户 2026-12-18):前景色 8%
+                                                    // 的底,压在普通 / 悬停 / 选中的行上都看得出
+                                                    .hover(|style| {
+                                                        style
+                                                            .bg(theme.foreground.opacity(0.08))
+                                                            .text_color(theme.foreground)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            let selected_key = this
+                                                                .selected_index()
+                                                                .and_then(|selected| {
+                                                                    this.delegate()
+                                                                        .row_key(selected)
+                                                                        .map(str::to_string)
+                                                                });
+                                                            if !this
+                                                                .delegate_mut()
+                                                                .toggle(&toggle_key)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let selected_path = selected_key
+                                                                .as_deref()
+                                                                .and_then(|key| {
+                                                                    this.delegate()
+                                                                        .row_index(key)
+                                                                        .and_then(|flat| {
+                                                                            this.delegate()
+                                                                                .index_path(flat)
+                                                                        })
+                                                                })
+                                                                .or_else(|| {
+                                                                    this.delegate()
+                                                                        .row_index(&toggle_key)
+                                                                        .and_then(|flat| {
+                                                                            this.delegate()
+                                                                                .index_path(flat)
+                                                                        })
+                                                                });
+                                                            this.set_selected_index(
+                                                                selected_path,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        icon("icons/chevron-right.svg")
+                                                            .with_size(zpx(12.))
+                                                            .when(expanded, |icon| {
+                                                                icon.rotate(Radians(
+                                                                    std::f32::consts::FRAC_PI_2,
+                                                                ))
+                                                            }),
+                                                    ),
                                             )
-                                            .build(window, cx)
                                         }),
                                 )
+                                // 置顶 / 收藏标记与标题同大(13);原先 11 太小(用户 2026-12-18)
                                 .when(s.pinned, |this| {
-                                    this.child(
-                                        icon("icons/pin-filled.svg")
-                                            .with_size(zpx(11.))
-                                            .text_color(theme.primary),
-                                    )
+                                    this.child(div().flex_shrink_0().child(pin_mark(theme)))
                                 })
                                 .when(s.favorite, |this| {
-                                    this.child(
-                                        icon("icons/star-filled.svg")
-                                            .with_size(zpx(11.))
-                                            .text_color(rgb(crate::theme::STAR_YELLOW)),
-                                    )
+                                    this.child(div().flex_shrink_0().child(star_mark()))
                                 }),
                         )
                         .child(
-                            h_flex()
-                                .gap(ICON_TEXT_GAP)
-                                .text_size(FONT_LABEL)
-                                .text_color(theme.muted_foreground)
-                                .child(brand_img(s.agent, zpx(15.), theme.mode.is_dark()))
-                                .child(badge(
-                                    s.project_name.clone(),
-                                    theme.muted,
-                                    theme.muted_foreground,
-                                ))
+                            row_meta(theme)
+                                .child(brand_img(s.agent, ROW_BRAND, theme.mode.is_dark()))
+                                // 项目名不再套徽章底(2026-12-17 改版)
+                                .child(row_meta_text(s.project_name.clone()))
+                                // 远程会话的 @host:纯文字,与记忆、技能行同一套(用户 2026-12-19 去掉了蓝色
+                                // 淡底;⌘K 结果、阅读头、右边栏里的 host 不变)
                                 .when(!s.host.is_empty(), |this| {
-                                    this.child(host_badge(&s.host, &theme))
+                                    this.child(row_meta_tag(format!("@{}", s.host)))
                                 })
+                                // 子会话数:前面一颗 11px 的拐角箭头(lucide corner-down-right),悬停看
+                                // "N sub-sessions"(用户 2026-12-19;先用过子代理工具行的 git-fork,
+                                // 用户嫌像"分支")
                                 .when(show_chevron, |this| {
-                                    this.child(
-                                        div()
-                                            .id(("session-child-count", flat_ix))
-                                            .flex_shrink_0()
-                                            .child(format!("{child_count}"))
-                                            .tooltip(move |window, cx| {
-                                                gpui_component::tooltip::Tooltip::new(nested_tally(
-                                                    child_count,
-                                                ))
-                                                .build(window, cx)
-                                            }),
-                                    )
+                                    this.child(nested_count(
+                                        ("session-child-count", flat_ix),
+                                        child_count,
+                                        sub_session_tally,
+                                    ))
                                 })
                                 .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .id(("session-time", flat_ix))
-                                        .flex_shrink_0()
-                                        .child(shown_time)
-                                        .tooltip(move |window, cx| {
-                                            gpui_component::tooltip::Tooltip::new(
-                                                shown_tooltip.clone(),
-                                            )
-                                            .build(window, cx)
-                                        }),
-                                ),
+                                .child(row_time(("session-time", flat_ix), shown_ts, shown_time)),
                         ),
                 ),
         )
@@ -928,11 +898,36 @@ impl ListDelegate for SessionsDelegate {
         _window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<impl IntoElement> {
-        let label = self.groups.get(section)?.label.clone();
-        if label.is_empty() {
+        let group = self.groups.get(section)?;
+        if group.label.is_empty() {
             return None;
         }
-        Some(section_header_row(label, cx.theme()))
+        // 只数顶层行(展开出来的子会话不算),与列表此刻实际显示的一致
+        let count = self
+            .rows
+            .get(group.range.clone())
+            .map_or(0, |rows| rows.iter().filter(|r| r.depth == 0).count());
+        // List 只量第 0 组的组头、所有组头同高:组头一律按第一组的上留白 8 画,组与组之间
+        // 多出来的 10 由每组末尾的组脚补(见 render_section_footer)
+        Some(section_header_row(
+            ("session-section", section),
+            group.label.clone(),
+            count,
+            SECTION_FIRST_TOP,
+            cx.theme(),
+        ))
+    }
+
+    /// 组脚:只是一段 10 高的空白,让第二组起的组头上方留白合成 18(组头自带 8)。List 同样
+    /// 只量第 0 组的组脚、各组同高;平铺(没有组标签)时没有组脚
+    fn render_section_footer(
+        &mut self,
+        section: usize,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let group = self.groups.get(section)?;
+        (!group.label.is_empty()).then(|| div().h(SECTION_TOP - SECTION_FIRST_TOP))
     }
 
     // 还有下一页时返回 true。失败后停住，等待用户刷新重建 delegate，
@@ -1010,10 +1005,11 @@ impl ListDelegate for SessionsDelegate {
     // 点击/回车走 ListEvent::Confirm(ix),无需自存选中态
     fn set_selected_index(
         &mut self,
-        _ix: Option<IndexPath>,
+        ix: Option<IndexPath>,
         _window: &mut Window,
         _cx: &mut Context<ListState<Self>>,
     ) {
+        self.selected = ix;
     }
 }
 
@@ -1029,13 +1025,13 @@ mod session_group_tests {
     use wake_core::db::Store;
     use wake_core::models::{
         AgentId, ParsedSession, ParsedTranscript, SessionFileRef, SessionFilter, SessionMeta,
-        SortKey, ToolCallView,
+        SortKey,
     };
 
     use super::{
         clip_tool_text, load_visible_transcript, non_blank_tool_text, same_session_query,
-        session_group_label, session_matches_filter, toggle_expanded_row, tool_cluster_heading,
-        visible_git_branch, SessionsDelegate, SESSION_PAGE_SIZE,
+        session_group_label, session_matches_filter, toggle_expanded_row, visible_git_branch,
+        SessionsDelegate, SESSION_PAGE_SIZE,
     };
 
     struct FailingAdapter;
@@ -1096,18 +1092,6 @@ mod session_group_tests {
             spawned: false,
             favorite: false,
             pinned,
-        }
-    }
-
-    fn tool_call(name: &str, input_preview: &str) -> ToolCallView {
-        ToolCallView {
-            id: name.to_string(),
-            name: name.to_string(),
-            input_preview: input_preview.to_string(),
-            input: Some(input_preview.to_string()),
-            output: None,
-            is_error: false,
-            child_id: None,
         }
     }
 
@@ -1396,15 +1380,7 @@ mod session_group_tests {
     }
 
     #[test]
-    fn tool_summaries_use_unicode_width_and_long_sections_are_marked() {
-        let calls = vec![tool_call("Bash", "搜索中文项目路径")];
-        let (name, argument) = tool_cluster_heading(&calls, 8);
-        assert_eq!(name.as_ref(), "Bash");
-        assert_eq!(
-            argument.as_ref().map(|value| value.as_ref()),
-            Some("搜索中…")
-        );
-
+    fn long_tool_sections_are_marked() {
         let (shown, truncated) = clip_tool_text("abcdef", 3);
         assert_eq!(shown, "abc…");
         assert!(truncated);
@@ -1711,7 +1687,7 @@ impl PaletteRow {
                                 .min_w_0()
                                 .font_medium()
                                 .text_color(theme.foreground)
-                                .truncate()
+                                .truncate_cjk(&self.title, FONT_CAPTION, PALETTE_MAX_WIDTH)
                                 .child(self.title),
                         )
                         .child(div().flex_1())
@@ -1735,7 +1711,7 @@ impl PaletteRow {
                     div()
                         .text_size(FONT_CAPTION)
                         .text_color(theme.muted_foreground)
-                        .truncate()
+                        .truncate_cjk(&snippet, FONT_CAPTION, PALETTE_MAX_WIDTH)
                         .child(snippet),
                 ),
         )
@@ -2038,9 +2014,10 @@ fn load_visible_transcript(
         .collect())
 }
 
-fn toggle_expanded_row(rows: &mut HashSet<usize>, ix: usize) {
-    if !rows.insert(ix) {
-        rows.remove(&ix);
+/// 集合里有就拿掉、没有就放进去(各处的展开 / 收起、勾选共用)
+fn toggle_expanded_row<T: Eq + std::hash::Hash>(rows: &mut HashSet<T>, key: T) {
+    if !rows.remove(&key) {
+        rows.insert(key);
     }
 }
 
@@ -2054,7 +2031,8 @@ fn fold_toggle<'a>(
     cx.listener(move |this, _, _window, cx| {
         if let Some(detail) = &mut this.detail {
             toggle_expanded_row(expanded(detail), ix);
-            detail.msg_list.splice(ix..ix + 1, 1);
+            // 最后一块在行与清单之间变了,下一行的顶距跟着变:连它一起重测
+            detail.remeasure_from(ix);
         }
         cx.notify();
     })
@@ -2074,8 +2052,6 @@ struct DetailState {
     meta: SessionMeta,
     /// Resolved in the background independently of the transcript; None while pending.
     source_path: Option<String>,
-    /// Its lifetime is also the inline copy feedback; copying again resets the timer.
-    copy_path_reset: Option<Task<()>>,
     /// 过滤后的可见消息。Rc 让行渲染以引用计数克隆代替整条消息深拷贝
     transcript: Rc<Vec<TranscriptMessage>>,
     loading: bool,
@@ -2083,8 +2059,15 @@ struct DetailState {
     error: Option<SharedString>,
     /// 逐消息不等高列表(gpui 原生 ListState,惰性测量)
     msg_list: gpui::ListState,
-    /// 展开的工具簇(按消息在 transcript 里的下标)
+    /// 展开的工具簇(按簇头消息在 transcript 里的下标)
     expanded_tools: HashSet<usize>,
+    /// 工具簇清单里展开了详情的行、详情点了 "Show all" 的行:(消息下标, 第几个调用)
+    expanded_tool_rows: HashSet<(usize, usize)>,
+    full_tool_rows: HashSet<(usize, usize)>,
+    /// 工具簇索引(归类、概括、差异,加载时算好;连续的纯工具消息并成一簇)
+    tools: Rc<tools::ToolIndex>,
+    /// 每行前后最近的可见行(块间距按前一可见行的最后一块算)
+    links: Rc<spacing::RowLinks>,
     /// 展开的 Thinking。与工具簇分开存，避免其中一个把另一个一起展开。
     expanded_thinking: HashSet<usize>,
     /// 展开的"已隐藏的系统内容"(按那一串里第一条的下标)
@@ -2100,6 +2083,23 @@ struct DetailState {
     image_action_feedback: [Option<ImageActionFeedback>; 2],
     /// 挂在哪条会话下面(key, 标题):头部那行"回到父会话"。打开时查一次,不在 render 里查库
     parent: Option<(String, SharedString)>,
+    /// 用户自己的每一问(头部 "My prompts"):转录解析时算一次,换会话即换
+    prompts: Rc<Vec<header::PromptEntry>>,
+    /// My prompts 视图开着(换会话即关:新的 DetailState 从 None 起)
+    prompts_view: Option<prompts::PromptsView>,
+    /// 从 My prompts 跳回对话后短暂高亮的那一问,与清掉它的计时器
+    flash_seq: Option<i64>,
+    flash_reset: Option<Task<()>>,
+    /// 挂在它下面的子会话:右边栏 Sub-sessions 段列出来、可点。打开时查一次
+    children: Vec<ChildSession>,
+}
+
+/// 右边栏 Sub-sessions 段的一行
+struct ChildSession {
+    key: String,
+    title: SharedString,
+    agent: AgentId,
+    messages: i64,
 }
 
 impl DetailState {
@@ -2108,7 +2108,6 @@ impl DetailState {
         Self {
             load_id: NEXT_LOAD.fetch_add(1, Ordering::Relaxed),
             source_path: None,
-            copy_path_reset: None,
             meta,
             transcript: Rc::new(Vec::new()),
             loading: true,
@@ -2116,6 +2115,10 @@ impl DetailState {
             // Bottom 对齐 = 聊天语义:打开落在最新消息,向上翻历史
             msg_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, zpx(512.)),
             expanded_tools: HashSet::new(),
+            expanded_tool_rows: HashSet::new(),
+            full_tool_rows: HashSet::new(),
+            tools: Rc::new(tools::ToolIndex::default()),
+            links: Rc::new(spacing::RowLinks::default()),
             expanded_thinking: HashSet::new(),
             expanded_hidden: HashSet::new(),
             jump_seq,
@@ -2123,6 +2126,11 @@ impl DetailState {
             zoom: None,
             image_action_feedback: [None; 2],
             parent: None,
+            prompts: Rc::new(Vec::new()),
+            prompts_view: None,
+            flash_seq: None,
+            flash_reset: None,
+            children: Vec::new(),
         }
     }
 }
@@ -2194,44 +2202,139 @@ impl ImageSlot {
     }
 }
 
-fn take_image_slots(messages: &mut [TranscriptMessage]) -> Vec<Vec<ImageSlot>> {
-    const TRANSCRIPT_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-    const TRANSCRIPT_DECODED_PIXELS: u64 = 96_000_000;
-    let mut remaining_bytes = TRANSCRIPT_IMAGE_BYTES;
-    let mut remaining_pixels = TRANSCRIPT_DECODED_PIXELS;
+/// 图片解码预算:整段转录最多这么多原始字节、这么多解码后像素
+const TRANSCRIPT_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const TRANSCRIPT_DECODED_PIXELS: u64 = 96_000_000;
 
-    messages
-        .iter_mut()
-        .map(|message| {
-            std::mem::take(&mut message.images)
-                .into_iter()
-                .map(|attachment| {
-                    let text_offset = attachment.text_offset.min(message.text.len());
-                    if attachment.bytes.len() > remaining_bytes {
-                        return ImageSlot::Omitted { text_offset };
-                    }
-                    remaining_bytes -= attachment.bytes.len();
-                    match image_format_of(&attachment.media_type).and_then(|format| {
-                        image_probe(&attachment.bytes, format).map(|probe| (format, probe))
-                    }) {
-                        Some((format, probe)) if probe.decoded_pixels <= remaining_pixels => {
-                            remaining_pixels -= probe.decoded_pixels;
-                            ImageSlot::Ready {
-                                image: Arc::new(gpui::Image::from_bytes(format, attachment.bytes)),
-                                dims: Some(probe.dims),
-                                text_offset,
-                            }
+/// 把图片从消息里挪进槽位,同时分配解码预算。用户自己发的图(主线上用户写的正文)先占预算,
+/// 其余(工具读回来的截图之类)再按出现顺序分——否则一条会话里先读了一百多张截图,用户后来
+/// 贴的那张就分不到像素(2026-12-17 用户报:My prompts 里只有占位图标)。格式认得、只是预算
+/// 用完的写 Omitted("Image omitted · Transcript limit reached"),格式认不出的才是 Unsupported
+/// ("Preview unavailable"),两种原因别混
+fn take_image_slots(messages: &mut [TranscriptMessage]) -> Vec<Vec<ImageSlot>> {
+    take_image_slots_within(messages, TRANSCRIPT_IMAGE_BYTES, TRANSCRIPT_DECODED_PIXELS)
+}
+
+fn take_image_slots_within(
+    messages: &mut [TranscriptMessage],
+    mut remaining_bytes: usize,
+    mut remaining_pixels: u64,
+) -> Vec<Vec<ImageSlot>> {
+    let own =
+        |m: &TranscriptMessage| matches!(m.role, MessageRole::User) && m.kind == MessageKind::Text;
+    let order: Vec<usize> = (0..messages.len())
+        .filter(|&ix| own(&messages[ix]))
+        .chain((0..messages.len()).filter(|&ix| !own(&messages[ix])))
+        .collect();
+    let mut slots: Vec<Vec<ImageSlot>> = (0..messages.len()).map(|_| Vec::new()).collect();
+    for ix in order {
+        let message = &mut messages[ix];
+        let text_len = message.text.len();
+        slots[ix] = std::mem::take(&mut message.images)
+            .into_iter()
+            .map(|attachment| {
+                let text_offset = attachment.text_offset.min(text_len);
+                if attachment.bytes.len() > remaining_bytes {
+                    return ImageSlot::Omitted { text_offset };
+                }
+                match image_format_of(&attachment.media_type).and_then(|format| {
+                    image_probe(&attachment.bytes, format).map(|probe| (format, probe))
+                }) {
+                    Some((format, probe)) if probe.decoded_pixels <= remaining_pixels => {
+                        remaining_bytes -= attachment.bytes.len();
+                        remaining_pixels -= probe.decoded_pixels;
+                        ImageSlot::Ready {
+                            image: Arc::new(gpui::Image::from_bytes(format, attachment.bytes)),
+                            dims: Some(probe.dims),
+                            text_offset,
                         }
-                        _ => ImageSlot::Unsupported {
+                    }
+                    // 认得的格式,只是像素预算用完了
+                    Some(_) => ImageSlot::Omitted { text_offset },
+                    None => {
+                        remaining_bytes -= attachment.bytes.len();
+                        ImageSlot::Unsupported {
                             media_type: attachment.media_type.into(),
                             bytes: Arc::new(attachment.bytes),
                             text_offset,
-                        },
+                        }
                     }
-                })
-                .collect()
-        })
-        .collect()
+                }
+            })
+            .collect();
+    }
+    slots
+}
+
+#[cfg(test)]
+mod image_slot_tests {
+    use super::{take_image_slots_within, ImageSlot, MessageKind, MessageRole, TranscriptMessage};
+    use wake_core::models::ImageAttachment;
+
+    fn png(width: u32, height: u32) -> ImageAttachment {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(width, height)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("png fixture");
+        ImageAttachment {
+            media_type: "image/png".into(),
+            bytes: out.into_inner(),
+            text_offset: 0,
+        }
+    }
+
+    fn message(role: MessageRole, images: Vec<ImageAttachment>) -> TranscriptMessage {
+        TranscriptMessage {
+            seq: 0,
+            role,
+            kind: MessageKind::Text,
+            text: String::new(),
+            truncated: false,
+            tool_calls: Vec::new(),
+            thinking: None,
+            timestamp: None,
+            model: None,
+            images,
+        }
+    }
+
+    fn kinds(slots: &[ImageSlot]) -> Vec<&'static str> {
+        slots
+            .iter()
+            .map(|slot| match slot {
+                ImageSlot::Ready { .. } => "ready",
+                ImageSlot::Unsupported { .. } => "unsupported",
+                ImageSlot::Omitted { .. } => "omitted",
+            })
+            .collect()
+    }
+
+    /// 2026-12-17 用户报的那条会话:前面工具读回来的截图把像素预算用完,用户后来贴的图分不到,
+    /// 还被写成 "Preview unavailable"。用户的图要先占预算;截图分不到时写 Omitted
+    #[test]
+    fn the_users_own_images_are_budgeted_before_tool_screenshots() {
+        let mut messages = vec![
+            message(MessageRole::Assistant, vec![png(10, 10), png(10, 10)]),
+            message(MessageRole::User, vec![png(10, 10)]),
+        ];
+        // 只够两张 10×10 的像素
+        let slots = take_image_slots_within(&mut messages, usize::MAX, 200);
+        assert_eq!(kinds(&slots[1]), vec!["ready"]);
+        assert_eq!(kinds(&slots[0]), vec!["ready", "omitted"]);
+        assert!(messages.iter().all(|m| m.images.is_empty()));
+    }
+
+    #[test]
+    fn unreadable_images_stay_unsupported_and_keep_their_bytes() {
+        let broken = ImageAttachment {
+            media_type: "image/png".into(),
+            bytes: b"not a png".to_vec(),
+            text_offset: 0,
+        };
+        let mut messages = vec![message(MessageRole::User, vec![broken])];
+        let slots = take_image_slots_within(&mut messages, usize::MAX, u64::MAX);
+        assert_eq!(kinds(&slots[0]), vec!["unsupported"]);
+    }
 }
 
 #[cfg(test)]
@@ -2589,8 +2692,6 @@ pub struct Workbench {
     /// 后台算、经 RemoteCacheBytes 送达,None = 还没算完
     remote_cache_bytes: Option<u64>,
     projects: Vec<ProjectInfo>,
-    agents_collapsed: bool,
-    projects_collapsed: bool,
     starred_count: i64,
     /// 后台扫描的最新状态,启动时的自动扫描与用户主动重扫共用。整份留存而不是
     /// 摊成几个字段:刷新入口的守卫、侧栏状态文案、按钮 busy 态全部从它派生,
@@ -2625,6 +2726,19 @@ pub struct Workbench {
     total_sessions: i64,
 
     list_state: Entity<ListState<SessionsDelegate>>,
+    /// 窄栏折叠(⌘\,跨启动记住)
+    rail_collapsed: bool,
+    /// 阅读区右边栏的开关(⌥⌘B,跨启动记住;阅读区够宽、放进版面时才看它)
+    side_open: bool,
+    /// 阅读区不够宽时右栏浮在正文上:这一次的临时开关,不写进记住的那个
+    side_overlay: bool,
+    /// 浮层被"点外面"收起的时刻:同一下点击落在开关上时别又打开
+    side_overlay_closed_at: Option<std::time::Instant>,
+    /// 窄栏收放的动画(宽度,设计尺寸)与右栏收放的动画(露出的比例 0–1);空 = 不在动
+    rail_anim: Option<shell::PanelAnim>,
+    side_anim: Option<shell::PanelAnim>,
+    /// 会话、记忆、技能三页筛选栏的面板(Projects / Agents 两页)
+    filter_panel: filter_bar::FilterPanel,
     palette_list: Entity<ListState<SearchDelegate>>,
     /// ⌘K 搜索输入框(自管,不用 List 内置 searchable:清除钮可控)
     palette_input: Entity<InputState>,
@@ -2669,6 +2783,15 @@ pub struct Workbench {
     insights_lookup_view: LookupView,
     /// 进行中的统计查询;新查询覆盖旧值即取消,扫描风暴下不堆积读锁竞争
     insights_task: Option<Task<()>>,
+    /// 会话页没选会话时阅读区的数据(`home::reload_home` 在后台取)
+    home: Option<Rc<home::HomeSummary>>,
+    /// 上次取空白页数据之后会话有变(`reload_page` 置上);看得见时才去重取(`sync_home`)
+    home_stale: bool,
+    /// 空白页那份数据是按哪一天取的:跨过午夜要重取(滚动 7 天、streak 都跟着日期走)
+    home_day: Option<chrono::NaiveDate>,
+    home_task: Option<Task<()>>,
+    /// 年度总结:12 月与 1 月里后台算好的数据与首页卡片的缩略图(`year_review.rs`)
+    year_review: Option<year_review::YearReviewState>,
 
     scan_events: Arc<dyn ScanEvents>,
     watcher: Option<SessionWatcher>,
@@ -2678,8 +2801,9 @@ pub struct Workbench {
     /// Open In 上次选择,按 agent 分记:agent 专属目标(两家 desktop、Kooky)
     /// 只对自家会话有意义,单一全局值会被后选的专属目标冲掉,回头另一家
     /// 会话就回退 Terminal(2026-09-01 用户反馈)。跨 agent 的次级回退走
-    /// `last_terminal`
-    preferred_terminal: HashMap<AgentId, terminal::TerminalApp>,
+    /// `last_terminal`。再按会话来源分两类记(桌面端开的 / 其余,`open_in`,2026-12-18):
+    /// 给桌面端会话选的目标不影响这家的命令行会话,反过来也一样
+    preferred_terminal: HashMap<(AgentId, open_in::OpenInClass), terminal::TerminalApp>,
     /// 最近一次显式选择(不分 agent),per-agent 无记录时若仍在该会话的
     /// 可用列表内则用它——让"一直用 Ghostty"的人不用每家 agent 都选一遍
     last_terminal: Option<terminal::TerminalApp>,
@@ -3031,6 +3155,7 @@ impl Workbench {
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Search everything — prose or code"))
         });
+        let filter_panel = filter_bar::FilterPanel::new(window, cx);
 
         // 后台:全量扫描线程 + 文件监听 + 远程同步(彼此独立并行)
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<BgEvent>();
@@ -3082,7 +3207,15 @@ impl Workbench {
             cx.subscribe_in(&list_state, window, Self::on_list_event),
             cx.subscribe_in(&palette_list, window, Self::on_palette_event),
             cx.subscribe_in(&palette_input, window, Self::on_palette_input_event),
+            cx.subscribe(&filter_panel.input, |this, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.filter_panel.query = input.read(cx).value().trim().to_string();
+                    cx.notify();
+                }
+            }),
         ];
+        let rail_collapsed = store.pref_get(shell::RAIL_PREF).as_deref() == Some("1");
+        let side_open = store.pref_get(side::SIDE_PREF).as_deref() == Some("1");
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -3097,8 +3230,6 @@ impl Workbench {
             agent_counts: Vec::new(),
             remote_cache_bytes: None,
             projects: Vec::new(),
-            agents_collapsed: false,
-            projects_collapsed: false,
             starred_count: 0,
             // 扫描线程已在上面 spawn,首个 Progress 事件到达前先占位为"扫描中",
             // 否则这个窗口内按 ⌘R 会起第二条并发全量扫描
@@ -3118,6 +3249,13 @@ impl Workbench {
             hidden: HiddenSessions::default(),
             total_sessions: 0,
             list_state,
+            rail_collapsed,
+            side_open,
+            side_overlay: false,
+            side_overlay_closed_at: None,
+            rail_anim: None,
+            side_anim: None,
+            filter_panel,
             palette_list,
             palette_input,
             lang_generation: crate::i18n::generation(),
@@ -3140,6 +3278,11 @@ impl Workbench {
             insights_metrics: [InsightsMetric::Sessions; 3],
             insights_lookup_view: LookupView::All,
             insights_task: None,
+            home: None,
+            home_stale: false,
+            home_day: None,
+            home_task: None,
+            year_review: None,
             scan_events,
             watcher,
             terminal_icons: HashMap::new(),
@@ -3280,21 +3423,6 @@ impl Workbench {
         });
     }
 
-    /// 侧栏与会话流(Memory 页的列表栏同宽)的实际宽度:随界面缩放放大,窗口不够宽时
-    /// 让位给阅读区(`ui::rails_factor`)。侧栏不窄于底部工具条——它的按钮不收缩,放大档位
-    /// 下按比例收窄的侧栏装不下,Settings 会挤进会话流;差额由会话流让出(它的标题与行
-    /// 都会截断),两栏合计不变。100% 档下恒为 224 / 336
-    fn columns(&self) -> (Pixels, Pixels) {
-        let rails = SIDEBAR_WIDTH.0 + SESSION_STREAM_WIDTH.0;
-        let scale = rails_factor(
-            rails,
-            self.viewport_width,
-            crate::main_window::MAIN_MIN_SIZE.width,
-        );
-        let sidebar = px(SIDEBAR_WIDTH.0 * scale).max(sidebar_footer_width());
-        (sidebar, px(rails * scale) - sidebar)
-    }
-
     /// 阅读栏宽度:窗口减去它左边的栏(`beside`)与两侧留白,封顶阅读宽
     fn reader_width(&self, beside: Pixels) -> Pixels {
         READER_MAX_WIDTH
@@ -3347,12 +3475,19 @@ impl Workbench {
     /// 底部工具条的页切换(不是开关:再点当前页不退出)。回会话列表不动筛选;去整页
     /// 目的地时清掉三个会话筛选、Memory 的侧栏筛选也从全部开始——互斥单选,点任意
     /// 导航行都退回会话列表(`set_scope`)
-    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let left_cleanup = self.cleanup.open;
         self.leave_cleanup(cx);
         if self.page == page {
+            if left_cleanup {
+                self.focus_handle.focus(window, cx);
+            }
             cx.notify();
             return;
         }
+        // 换版面会卸掉原来拿着焦点的列表;焦点留在卸掉的节点上,按键从根派发,
+        // 挂在工作台上的 ⌘1 / ⌘K 就不响了(Codex review 2026-12-20)
+        self.focus_handle.focus(window, cx);
         self.page = page;
         if page != Page::Sessions {
             self.selected_agent = None;
@@ -3370,8 +3505,15 @@ impl Workbench {
     /// "扫描中且已有数据"的情形
     fn reload_page(&mut self, cx: &mut Context<Self>) {
         match self.page {
+            // 会话页:没选会话时阅读区那几个数与本周的项目
+            // 只记一笔,看得见时(render 里 `sync_home`)才取:读着会话、在清理模式里时空白页
+            // 看不见,每次 refresh 都跑一遍整套 insights 是白费(Codex review 2026-12-20)
+            Page::Sessions => {
+                self.home_stale = true;
+                cx.notify();
+            }
             // Skills:skill 与会话无关,会话扫描的事件不重扫,进页与页头 Refresh 才扫
-            Page::Sessions | Page::Skills => {}
+            Page::Skills => {}
             Page::Insights => self.reload_insights(cx),
             Page::Memory => self.reload_memories(cx),
         }
@@ -5085,6 +5227,8 @@ impl Workbench {
                 // 扫描期间排队的记忆同步也在这里补
                 if !self.scan.scanning {
                     self.reload_page(cx);
+                    // 刷新、远程同步收工、增删数据源都以一轮扫描收尾:年度数据跟着重算
+                    self.year_review_stale();
                     self.drain_pending_memory_sync(cx);
                     // 等着这轮扫描收尾的 wake:// 链接:再找一次(`open_link`)
                     if let Some(scanned) = self.link_after_scan.take() {
@@ -5096,6 +5240,7 @@ impl Workbench {
             }
             BgEvent::Changed => {
                 self.refresh(cx);
+                self.year_review_stale();
                 None
             }
             BgEvent::RescanNeeded => {
@@ -5411,8 +5556,8 @@ impl Workbench {
         window.close_dialog(cx);
         match target {
             PaletteTarget::Session { key, seq } => self.reveal_session(&key, Some(seq), window, cx),
-            PaletteTarget::Memory(key) => self.reveal_memory(key, cx),
-            PaletteTarget::Skill { name, dir } => self.reveal_skill(&name, dir, cx),
+            PaletteTarget::Memory(key) => self.reveal_memory(key, window, cx),
+            PaletteTarget::Skill { name, dir } => self.reveal_skill(&name, dir, window, cx),
         }
     }
 
@@ -5441,34 +5586,15 @@ impl Workbench {
 
     // ---------- 详情 ----------
 
-    fn copy_session_path(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = &mut self.detail else {
+    fn copy_session_path(&self, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
             return;
         };
         let Some(path) = detail.source_path.as_ref().filter(|path| !path.is_empty()) else {
             return;
         };
+        // 改版后拷贝路径在"更多"菜单里,没有"已拷贝"的勾要过一会儿复原,原先那个 1.6 秒的计时器去掉
         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        let key = detail.meta.key.clone();
-        let load_id = detail.load_id;
-        detail.copy_path_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1_600))
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(detail) = detail_for_load(
-                    &mut this.detail,
-                    &mut this.cleanup.saved_detail,
-                    &key,
-                    load_id,
-                ) {
-                    detail.copy_path_reset = None;
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
-        cx.notify();
     }
 
     /// 打开一条 `wake://` 链接(#82):会话就打开它、带序号就跳到那条消息(与 ⌘K 打开搜索命中
@@ -5517,7 +5643,7 @@ impl Workbench {
     fn show_link(&mut self, link: WakeRef, window: &mut Window, cx: &mut Context<Self>) {
         match link {
             WakeRef::Session { key, seq } => self.reveal_session(&key, seq, window, cx),
-            WakeRef::Memory { key } => self.reveal_memory(key, cx),
+            WakeRef::Memory { key } => self.reveal_memory(key, window, cx),
         }
     }
 
@@ -5550,6 +5676,24 @@ impl Workbench {
         detail.parent = self
             .visible_parent(key)
             .map(|parent| (parent.key, parent.title.into()));
+        detail.children = self
+            .store
+            .list_children(
+                key,
+                &SessionFilter {
+                    sort: SortKey::Updated,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .map(|child| ChildSession {
+                key: child.key,
+                title: child.title.into(),
+                agent: child.agent,
+                messages: child.message_count,
+            })
+            .collect();
         let load_id = detail.load_id;
         self.detail = Some(detail);
         cx.notify();
@@ -5603,8 +5747,12 @@ impl Workbench {
                         }
                     }
                 }
+                // 提问目录与工具簇在挪走图片之前算:只有图片的提问要靠它认出来,带图片的工具消息
+                // 不并进前面那一簇
+                let prompts = header::prompt_entries(&messages);
+                let tool_index = tools::ToolIndex::build(&messages, &meta.project_path);
                 let images = take_image_slots(&mut messages);
-                (messages, images)
+                (messages, images, prompts, tool_index)
             });
             (meta.key.clone(), result)
         });
@@ -5620,7 +5768,8 @@ impl Workbench {
                 if let Some(detail) = detail {
                     detail.loading = false;
                     match result {
-                        Ok((messages, images)) => {
+                        Ok((messages, images, prompts, tool_index)) => {
+                            detail.prompts = Rc::new(prompts);
                             detail.msg_list = gpui::ListState::new(
                                 messages.len(),
                                 gpui::ListAlignment::Bottom,
@@ -5638,11 +5787,29 @@ impl Workbench {
                                     .position(|m| m.seq >= seq && m.kind != MessageKind::Meta)
                                 {
                                     detail.jump_seq = Some(messages[ix].seq);
+                                    // 落点在并进前面一簇的纯工具消息上:钉簇头,并把簇与那一行
+                                    // 展开(命中多半在工具的输入输出里)
+                                    let owner = tool_index.owner_of(ix);
+                                    let head = owner.unwrap_or(ix);
+                                    if messages[ix].text.trim().is_empty() {
+                                        if let Some(run) = tool_index.run(head) {
+                                            detail.expanded_tools.insert(head);
+                                            if run.rows.len() > 1 {
+                                                detail.expanded_tool_rows.insert((ix, 0));
+                                            }
+                                        }
+                                    }
                                     // 紧挨在落点前面的"已隐藏"卡一起露出来:钉它,落点紧跟在
                                     // 下面,高亮仍在落点上
-                                    pin_list_row(&detail.msg_list, hidden_run_start(&messages, ix));
+                                    pin_list_row(
+                                        &detail.msg_list,
+                                        hidden_run_start(&messages, head),
+                                    );
                                 }
                             }
+                            detail.links =
+                                Rc::new(spacing::RowLinks::build(&messages, &images, &tool_index));
+                            detail.tools = Rc::new(tool_index);
                             detail.transcript = Rc::new(messages);
                             detail.images = images;
                             detail.zoom = None;
@@ -5949,29 +6116,46 @@ impl Workbench {
 
     // ---------- Open In 目标记忆 ----------
 
-    /// Open In 目标解析:本 agent 的记忆 → 最近全局选择(仍可用时)→
-    /// 列表首项
-    fn open_in_target(
-        &self,
-        agent: AgentId,
-        terms: &[terminal::TerminalApp],
-    ) -> Option<terminal::TerminalApp> {
-        self.preferred_terminal
-            .get(&agent)
-            .copied()
-            .filter(|t| terms.contains(t))
-            .or_else(|| self.last_terminal.filter(|t| terms.contains(t)))
-            .or_else(|| terms.first().copied())
+    /// 这条会话能打开到的本机 app(远程的 Copy SSH command 不算)
+    fn open_in_apps(&self, meta: &SessionMeta) -> Vec<terminal::TerminalApp> {
+        terminal::resume_targets(&self.adapters, meta)
+            .into_iter()
+            .filter_map(|t| match t {
+                terminal::ResumeTarget::App(app) => Some(app),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Open In 记忆持久化(prefs 表,key `open_in`):
-    /// `{"agents":{"claude-code":"claude-desktop",…},"last":"ghostty"}`。
+    /// 这条会话在 Open In 记忆里归哪一类(桌面端开的 / 其余),见 `open_in`
+    fn open_in_class(meta: &SessionMeta, terms: &[terminal::TerminalApp]) -> open_in::OpenInClass {
+        open_in::session_class(meta.source.as_deref(), terms, |t| t.is_agent_app())
+    }
+
+    /// Open In 左段的默认目标:优先这条会话原本的打开方式(桌面端开的回桌面 app),否则终端
+    /// 一类(记住的 → 最近的 → 首项,跳过桌面 app);这家在这一类里显式选过的说了算(`open_in`)
+    fn open_in_target(
+        &self,
+        meta: &SessionMeta,
+        terms: &[terminal::TerminalApp],
+    ) -> Option<terminal::TerminalApp> {
+        let class = Self::open_in_class(meta, terms);
+        open_in::resolve(
+            class,
+            terms,
+            |t| t.is_agent_app(),
+            self.preferred_terminal.get(&(meta.agent, class)).copied(),
+            self.last_terminal,
+        )
+    }
+
+    /// Open In 记忆持久化(prefs 表,key `open_in`;格式与老格式迁移见 `open_in::OpenInPrefs`)。
     /// 读取时按 id 对回本机已装终端——卸载/换平台后的残值静默丢弃
     fn load_open_in_prefs(&mut self) {
         let Some(raw) = self.store.pref_get("open_in") else {
             return;
         };
-        let Ok(prefs) = serde_json::from_str::<OpenInPrefs>(&raw) else {
+        let Ok(prefs) = serde_json::from_str::<open_in::OpenInPrefs>(&raw) else {
             return;
         };
         let by_id = |s: &str| {
@@ -5980,30 +6164,30 @@ impl Workbench {
                 .find(|t| t.id() == s)
                 .copied()
         };
-        for (k, val) in &prefs.agents {
-            if let (Some(agent), Some(term)) = (AgentId::from_str(k), by_id(val)) {
-                self.preferred_terminal.insert(agent, term);
+        for (agent, class, target) in
+            prefs.entries(|id| by_id(id).is_some_and(|t| t.is_agent_app()))
+        {
+            if let (Some(agent), Some(term)) = (AgentId::from_str(&agent), by_id(&target)) {
+                self.preferred_terminal.insert((agent, class), term);
             }
         }
         self.last_terminal = prefs.last.as_deref().and_then(by_id);
     }
 
     fn save_open_in_prefs(&self) {
-        let prefs = OpenInPrefs {
-            agents: self
-                .preferred_terminal
+        let prefs = open_in::OpenInPrefs::from_entries(
+            self.preferred_terminal
                 .iter()
-                .map(|(a, t)| (a.as_str().to_string(), t.id().to_string()))
-                .collect(),
-            last: self.last_terminal.map(|t| t.id().to_string()),
-        };
+                .map(|((a, class), t)| (a.as_str().to_string(), *class, t.id().to_string())),
+            self.last_terminal.map(|t| t.id().to_string()),
+        );
         if let Ok(raw) = serde_json::to_string(&prefs) {
             let _ = self.store.pref_set("open_in", &raw);
         }
     }
 
-    /// 下拉里显式选的(explicit)写 per-agent 记忆与全局 last_terminal;左段点击只补上这个
-    /// agent 还没有的记忆、不覆盖——左段显示的可能是回退值(记着的目标不在这条会话的列表里:
+    /// 下拉里显式选的(explicit)写 (agent, 会话来源那一类) 的记忆与全局 last_terminal;左段点击只
+    /// 补上这一格还没有的记忆、不覆盖——左段显示的可能是回退值(记着的目标不在这条会话的列表里:
     /// 带 CODEX_HOME 的 Codex 会话不列 Codex Desktop,#83;dsh 会话不列 Kooky),写进去就会
     /// 把用户的选择冲成 Terminal。
     /// 非 App 目标(Copy SSH command)不进记忆:远程/本地列表不相交,记了
@@ -6017,13 +6201,14 @@ impl Workbench {
     ) {
         let Some(detail) = &self.detail else { return };
         if let terminal::ResumeTarget::App(term) = target {
+            // 按 (agent, 会话来源那一类) 记:桌面端会话里选的不影响命令行会话
+            let class = Self::open_in_class(&detail.meta, &self.open_in_apps(&detail.meta));
+            let key = (detail.meta.agent, class);
             if explicit {
-                self.preferred_terminal.insert(detail.meta.agent, term);
+                self.preferred_terminal.insert(key, term);
                 self.last_terminal = Some(term);
             } else {
-                self.preferred_terminal
-                    .entry(detail.meta.agent)
-                    .or_insert(term);
+                self.preferred_terminal.entry(key).or_insert(term);
             }
             self.save_open_in_prefs();
             cx.notify(); // split 按钮左段立即切到本次选择
@@ -6297,555 +6482,19 @@ impl Workbench {
         });
     }
 
-    fn context_title(&self) -> String {
-        if self.favorite_only {
-            return t("Starred").to_string();
-        }
-        if let Some(p) = &self.selected_project {
-            // 项目显示名以侧栏列表(store 的 ProjectInfo)为准,不再重推
-            return self
-                .projects
-                .iter()
-                .find(|info| info.path == *p)
-                .map(|info| info.name.clone())
-                .unwrap_or_else(|| t("Projects").to_string());
-        }
-        match self.selected_agent {
-            None => t("All Sessions").to_string(),
-            Some(one) => one.display_name().to_string(),
-        }
-    }
-
     // ---------- 渲染 ----------
 
-    fn render_sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        // Memory 页标题换成 Memory:侧栏顶上就说明现在管的是什么,不另加模式标题行(用户 2026-09-21)
-        let title = match self.page {
-            Page::Memory => t("Memory"),
-            Page::Skills => t("Skills"),
-            _ => "Wake",
-        };
-        let all_active = self.selected_agent.is_none()
-            && self.selected_project.is_none()
-            && !self.favorite_only
-            && self.page == Page::Sessions
-            && !self.cleanup.open;
-        // 常态沉默,仅刷新中/监听失效时出现;None 时状态栏整行不渲染。
-        // 文案在此按 scan 现算,不另存字段——存下来就会有第二个写入点要维护
-        // 进行中的活动(会话扫描 / 记忆同步 / 远程同步):行首转圈——与页头 Refresh 按钮
-        // loading 态同一个 Spinner;出错的那句行首是静态图标
-        let busy = self.scan.scanning || self.memory.syncing || !self.syncing_hosts.is_empty();
-        let note = if self.scan.scanning {
-            Some(match self.scan.total {
-                0 => t("Refreshing…").to_string(),
-                total => crate::tf!("Refreshing {}/{}", self.scan.done, total),
-            })
-        } else if self.memory.syncing {
-            Some(t("Refreshing memory…").to_string())
-        } else if let [only] = self.syncing_hosts.as_slice() {
-            // rsync 与扫描并行;扫描先收工时这里接着展示同步状态
-            Some(crate::tf!("Syncing {}…", only))
-        } else if !self.syncing_hosts.is_empty() {
-            Some(crate::tf!(
-                "Syncing {} remote hosts…",
-                self.syncing_hosts.len()
-            ))
-        } else {
-            self.scan
-                .error
-                .as_ref()
-                .map(|e| crate::tf!("Refresh failed: {}", e))
-        };
-        // 文字下方一条进度条(用户 2026-09-22 要的):会话扫描按 done/total 定值;总数
-        // 未知、记忆同步与远程同步报不出进度,走不定值滑动
-        let progress = busy.then(|| {
-            let bar = Progress::new("refresh-progress")
-                .with_size(zpx(3.))
-                .color(theme.primary);
-            let bar = if self.scan.scanning && self.scan.total > 0 {
-                bar.value(self.scan.done as f32 / self.scan.total as f32 * 100.)
-            } else {
-                bar.loading(true)
-            };
-            bar.into_any_element()
-        });
-        let status = match note {
-            Some(note) if busy => Some((
-                Spinner::new()
-                    .with_size(STATUS_LEAD)
-                    .color(theme.muted_foreground)
-                    .into_any_element(),
-                note,
-            )),
-            Some(note) => Some((
-                icon("icons/refresh-cw.svg")
-                    .with_size(STATUS_LEAD)
-                    .into_any_element(),
-                note,
-            )),
-            None if self.watcher.is_none() => Some((
-                div()
-                    .size(zpx(7.))
-                    .rounded_full()
-                    .bg(theme.warning)
-                    .into_any_element(),
-                t("Live updates off").to_string(),
-            )),
-            None => None,
-        }
-        .map(|(lead, text)| {
-            h_flex()
-                .w_full()
-                .gap(ICON_TEXT_GAP)
-                .text_color(theme.muted_foreground)
-                .child(lead_slot(STATUS_LEAD, lead))
-                .child(div().min_w_0().truncate().child(text))
-                .into_any_element()
-        });
-
-        // macOS 恒挂 TitleBar(traffic light 占位 + 拖拽区);Linux/Windows 按
-        // 运行时装饰状态:系统给了标题栏(Server)就不挂——TitleBar 的非 mac
-        // 实现无条件画 min/max/close 三按钮,会与系统标题栏成双套控制;系统
-        // 不给(GNOME Wayland 无 SSD 回落 Client)才挂,此时它是唯一的拖拽区
-        // 与窗口按钮(按钮图标 window-*.svg 在 assets 注册表,缺了就是隐形
-        // 热区)。Windows 走 appears_transparent=false 的原生 caption,装饰
-        // 恒报 Server,这里天然不挂。
-        let show_titlebar = cfg!(target_os = "macos")
-            || matches!(window.window_decorations(), Decorations::Client { .. });
-        v_flex()
-            .w(self.columns().0)
-            .h_full()
-            .flex_shrink_0()
-            .bg(theme.sidebar)
-            // 压平 titlebar 靠 theme.rs 的 title_bar/title_bar_border token；主窗口
-            // 使用 44px 高度，与详情顶部行共享同一垂直节奏。
-            .when(show_titlebar, |this| {
-                this.child(TitleBar::new().h(WINDOW_TITLEBAR_HEIGHT).on_close_window(
-                    |_, window, cx| {
-                        crate::main_window::close(window, cx);
-                    },
-                ))
-            })
-            .child(
-                sidebar_title(title, window)
-                    .flex_shrink_0()
-                    .h(WINDOW_TITLEBAR_HEIGHT)
-                    .pt(SPACE_XS)
-                    .pb(SPACE_LG)
-                    .pr(SIDEBAR_EDGE * 2.)
-                    .text_color(theme.foreground),
-            )
-            // 搜索框三页都有(⌘K 同一个面板),下面的导航按页切换:Memory / Skills 页是各自的
-            // 导航(按记忆文件 / skill 计数),其余是会话的
-            .child(self.render_sidebar_search(cx))
-            .child(match self.page {
-                Page::Memory => self.render_memory_nav(cx),
-                Page::Skills => self.render_skills_nav(cx),
-                _ => self.render_sessions_nav(all_active, cx),
-            })
-            // 底部工具条:次要操作(数据源、刷新)与扫描状态同处一区,与上方
-            // 导航行只用一条 border 分隔。按钮透明底、hover 才出色,不跟导航
-            // 行的选中态抢注意力;图标-only 元素改 text_color 不丢字号
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(theme.sidebar_border)
-                    .when_some(status, |this, status| {
-                        this.child(
-                            v_flex()
-                                .pl(STATUS_LEAD_INSET)
-                                .pr(SPACE_XL)
-                                .pt(SPACE_MD)
-                                .gap(SPACE_SM)
-                                .text_size(FONT_LABEL)
-                                .child(status)
-                                .children(progress),
-                        )
-                    })
-                    // 两端分置的图标条(Zed 状态栏 / Xcode 导航条那种,不带盒子):左端
-                    // 页切换 Sessions / Memory / Insights,当前页那颗用侧栏选中色做底;
-                    // 右端只有 Settings。Refresh 不在这里——它住在各页页头右端(会话页整库
-                    // 重扫、Memory 页只同步记忆;用户 2026-09-21 三轮反馈:六个一样的图标挤
-                    // 一排不行、刷新不该放这里、带边框的分段盒子也不行)
-                    .child(
-                        h_flex()
-                            .h(SIDEBAR_FOOTER_ROW_HEIGHT)
-                            .pl(FOOTER_LEAD_INSET)
-                            .pr(SIDEBAR_EDGE)
-                            .items_center()
-                            .justify_between()
-                            .child(self.render_page_switch(cx))
-                            .child(h_flex().gap(zpx(2.)).child(sidebar_tool_btn(
-                                "settings",
-                                t("Settings"),
-                                false,
-                                "icons/settings.svg",
-                                cx.listener(|this, _, _window, cx| this.open_settings(cx)),
-                                cx,
-                            ))),
-                    ),
-            )
-    }
-
-    /// 侧栏顶部的搜索框,三页都画:点它与 ⌘K 是同一个面板,面板停在当前页那一栏,所以
-    /// 文案按页点名(用户 2026-10-24 定)
-    fn render_sidebar_search(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let label = SearchTab::for_page(self.page).prompt();
-        div().flex_shrink_0().px(SIDEBAR_EDGE).pb(SPACE_MD).child(
-            h_flex().gap(SPACE_SM).child(
-                search_field_frame(cx)
-                    .id("sidebar-search")
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .active(|s| {
-                        s.bg(theme.secondary_active)
-                            .text_colored(theme.foreground, FONT_CAPTION)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_search(&ToggleSearch, window, cx)
-                    }))
-                    .child(icon("icons/search.svg").with_size(zpx(13.)).flex_shrink_0())
-                    // flex_1 + min_w_0 + truncate:空间不足时压文案,右侧的 ⌘K
-                    // 提示不被挤出侧栏
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(FONT_LABEL)
-                            .child(search_key_hint()),
-                    ),
-            ),
-        )
-    }
-
-    /// 会话导航(Insights 页也画它——点任何一行都回会话列表):All Sessions / Starred 两行,再接
-    /// Agents / Projects 两组
-    fn render_sessions_nav(&self, all_active: bool, cx: &Context<Self>) -> AnyElement {
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .px(SIDEBAR_EDGE)
-                    .pb(SPACE_XS)
-                    .gap(SPACE_XS)
-                    .child(sidebar_row(
-                        "all",
-                        RowLead::Icon(icon("icons/layers.svg")),
-                        t("All Sessions"),
-                        Some(self.session_total()),
-                        all_active,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, window, cx| {
-                            this.show_all_sessions(window, cx);
-                        }),
-                        cx,
-                    ))
-                    .child(sidebar_row(
-                        "fav",
-                        RowLead::Icon(icon("icons/star.svg")),
-                        t("Starred"),
-                        if self.starred_count > 0 {
-                            Some(self.starred_count)
-                        } else {
-                            None
-                        },
-                        self.favorite_only && !self.cleanup.open,
-                        RowLevel::Primary,
-                        cx.listener(|this, _, _window, cx| {
-                            // 取消收藏过滤时 agent/project 必已是 None(互斥),
-                            // 两个方向都归 set_scope
-                            let favorite = this.cleanup.open || !this.favorite_only;
-                            this.set_scope(None, None, favorite, cx);
-                        }),
-                        cx,
-                    )),
-            )
-            .child(self.sidebar_groups(
-                "sidebar-scroll",
-                None,
-                self.agent_counts.iter().map(|(agent, count)| {
-                    (
-                        *agent,
-                        *count,
-                        self.selected_agent == Some(*agent) && !self.cleanup.open,
-                    )
-                }),
-                self.projects.iter().map(|p| {
-                    (
-                        p.path.clone(),
-                        SharedString::from(p.name.clone()),
-                        p.session_count,
-                        self.selected_project.as_deref() == Some(p.path.as_str())
-                            && !self.cleanup.open,
-                    )
-                }),
-                |this, next, cx| this.set_scope(next, None, false, cx),
-                |this, next, cx| this.set_scope(None, next, false, cx),
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    /// 侧栏的 Agents / Projects 两组(会话、Memory、Skills 三页的导航同一套行组件、同一个
-    /// 单选模型,折叠状态共用)。每行给 (身份, 计数, 是否当前);点击回调收到切换后的
-    /// 目标——点当前项就是 None(回全部)。`lead_agent_row` 排在 agent 行之前(Skills 页
-    /// 的共享目录那一行,它不是一家 agent)
-    fn sidebar_groups(
-        &self,
-        id: &'static str,
-        lead_agent_row: Option<AnyElement>,
-        agents: impl IntoIterator<Item = (AgentId, i64, bool)>,
-        projects: impl IntoIterator<Item = (String, SharedString, i64, bool)>,
-        on_agent: fn(&mut Self, Option<AgentId>, &mut Context<Self>),
-        on_project: fn(&mut Self, Option<String>, &mut Context<Self>),
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let dark = cx.theme().mode.is_dark();
-        // 上面的导航块自带 SPACE_XS 下边距,这里不再加上边距:Starred 到 Agents 与导航行
-        // 之间同一个间距
-        v_flex()
-            .id(id)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(SIDEBAR_EDGE)
-            .pb(SPACE_LG)
-            .gap(SPACE_XS)
-            .child(group_header(
-                "agents-header",
-                t("Agents"),
-                self.agents_collapsed,
-                cx.listener(|this, _, _window, cx| {
-                    this.agents_collapsed = !this.agents_collapsed;
-                    cx.notify();
-                }),
-                cx,
-            ))
-            .when(!self.agents_collapsed, |this| {
-                this.children(lead_agent_row)
-                    .children(agents.into_iter().map(|(agent, count, active)| {
-                        sidebar_row(
-                            agent.as_str(),
-                            RowLead::Brand(agent.brand_icon(dark)),
-                            agent.display_name(),
-                            Some(count),
-                            active,
-                            RowLevel::Sub,
-                            cx.listener(move |this, _, _window, cx| {
-                                on_agent(this, (!active).then_some(agent), cx)
-                            }),
-                            cx,
-                        )
-                    }))
-            })
-            .child(group_header(
-                "projects-header",
-                t("Projects"),
-                self.projects_collapsed,
-                cx.listener(|this, _, _window, cx| {
-                    this.projects_collapsed = !this.projects_collapsed;
-                    cx.notify();
-                }),
-                cx,
-            ))
-            .when(!self.projects_collapsed, |this| {
-                this.children(projects.into_iter().enumerate().map(
-                    |(ix, (path, label, count, active))| {
-                        sidebar_row(
-                            ("proj", ix),
-                            RowLead::Icon(icon("icons/folder.svg")),
-                            label,
-                            Some(count),
-                            active,
-                            RowLevel::Sub,
-                            cx.listener(move |this, _, _window, cx| {
-                                on_project(this, (!active).then(|| path.clone()), cx)
-                            }),
-                            cx,
-                        )
-                    },
-                ))
-            })
-    }
-
-    /// 侧栏底部左端的一组:四颗页切换 + Clean up,同尺寸图标钮,当前页那颗 `active`
-    /// (侧栏选中色圆角底)。Sessions 也是一颗——否则从 Memory 回来只能"再点一次
-    /// Memory"。Clean up 打开时四颗页都不亮、它自己亮(它是叠在会话视图上的模式,
-    /// 不是页;用户 2026-09-21 定它也靠左,右端只留 Settings)
-    fn render_page_switch(&self, cx: &Context<Self>) -> AnyElement {
-        let current = (!self.cleanup.open).then_some(self.page);
-        let button = |id: &'static str, tooltip: &'static str, glyph: &'static str, page: Page| {
-            sidebar_tool_btn(
-                id,
-                tooltip,
-                current == Some(page),
-                glyph,
-                cx.listener(move |this, _, _window, cx| this.show_page(page, cx)),
-                cx,
-            )
-        };
-        h_flex()
-            .gap(zpx(2.))
-            .child(button(
-                "page-sessions",
-                t("Sessions"),
-                "icons/messages-square.svg",
-                Page::Sessions,
-            ))
-            .child(button(
-                "page-memory",
-                t("Memory"),
-                "icons/brain.svg",
-                Page::Memory,
-            ))
-            .child(button(
-                "page-skills",
-                t("Skills"),
-                "icons/puzzle.svg",
-                Page::Skills,
-            ))
-            .child(button(
-                "page-insights",
-                t("Insights"),
-                "icons/chart-column.svg",
-                Page::Insights,
-            ))
-            .child(sidebar_tool_btn(
-                "cleanup",
-                t("Clean Up Sessions"),
-                self.cleanup.open,
-                "icons/brush-cleaning.svg",
-                cx.listener(|this, _, window, cx| this.toggle_cleanup(window, cx)),
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    /// 页头右端的 Refresh(三页同一外形,各刷各的——用户 2026-09-22 定):会话页与
-    /// Insights 走整库重扫(`refresh_sessions`,Insights 的数字全是会话派生的),Memory
-    /// 页只同步记忆来源(`refresh_memories`)。进行中 `loading` + 禁用
-    fn refresh_button(
-        &self,
-        busy: bool,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        Button::new("refresh")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/refresh-cw.svg").with_size(zpx(16.)))
-            .loading(busy)
-            .disabled(busy)
-            .tooltip(t("Refresh"))
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            .into_any_element()
-    }
-
+    /// 会话页的列表列:筛选栏 + 会话列表
     fn render_session_list(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let shown = self.list_state.read(cx).delegate().rows.len();
         let library_empty = self.session_total() == 0;
-        let listed_count = self.total_sessions.max(0);
-        let shown_label: SharedString = format!(
-            "{} {}",
-            listed_count,
-            if listed_count == 1 {
-                "session"
-            } else {
-                "sessions"
-            }
-        )
-        .into();
-        let sort_key = self.sort_key;
-        let sort_ascending = self.sort_ascending;
-        let sort_entity = cx.entity();
-        let sort_label = match sort_key {
-            SortKey::Updated => t("Date updated"),
-            SortKey::Created => t("Date created"),
-            SortKey::Messages => t("Message count"),
-        };
-        let sort_tooltip = crate::tf!(
-            "Sort by {} · {}",
-            sort_label,
-            if sort_ascending {
-                t("Ascending")
-            } else {
-                t("Descending")
-            }
-        );
-        // 与详情工具栏统一：icon-only ghost，常态透明、hover 才出现背景。
-        let sort_menu = Button::new("sort-sessions")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/arrow-up-down.svg").with_size(zpx(16.)))
-            .tooltip(sort_tooltip)
-            .dropdown_menu(move |menu, _, _| {
-                let mk_key = |label: &'static str, key: SortKey| {
-                    let entity = sort_entity.clone();
-                    PopupMenuItem::new(label).checked(sort_key == key).on_click(
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                let selected =
-                                    this.detail.as_ref().map(|detail| detail.meta.key.clone());
-                                this.sort_key = key;
-                                this.refresh(cx);
-                                if let Some(selected) = selected {
-                                    this.select_list_key(&selected, true, window, cx);
-                                }
-                            });
-                        },
-                    )
-                };
-                let mk_dir = |label: &'static str, ascending: bool| {
-                    let entity = sort_entity.clone();
-                    PopupMenuItem::new(label)
-                        .checked(sort_ascending == ascending)
-                        .on_click(move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                let selected =
-                                    this.detail.as_ref().map(|detail| detail.meta.key.clone());
-                                this.sort_ascending = ascending;
-                                this.refresh(cx);
-                                if let Some(selected) = selected {
-                                    this.select_list_key(&selected, true, window, cx);
-                                }
-                            });
-                        })
-                };
-                menu.min_w(zpx(180.))
-                    .item(mk_key(t("Date updated"), SortKey::Updated))
-                    .item(mk_key(t("Date created"), SortKey::Created))
-                    .item(mk_key(t("Message count"), SortKey::Messages))
-                    .separator()
-                    .item(mk_dir(t("Descending"), false))
-                    .item(mk_dir(t("Ascending"), true))
-            })
-            .anchor(Anchor::TopRight);
         v_flex()
-            .w(self.columns().1)
+            // 宽度由外层面板给(窄栏 + 列表 = 左列宽,面板左边那条线占 1px)
+            .flex_1()
+            .min_w_0()
             .h_full()
-            .flex_shrink_0()
-            .bg(theme.colors.list)
-            .child(library_header(
-                "list-header",
-                self.context_title(),
-                shown_label,
-                SPACE_LG,
-                Some(
-                    h_flex()
-                        .gap(SPACE_XS)
-                        .child(self.refresh_button(self.scan.scanning, Self::refresh_sessions, cx))
-                        .child(sort_menu)
-                        .into_any_element(),
-                ),
-                cx,
-            ))
+            .child(self.render_session_filters(cx))
             .child(if shown == 0 {
                 if library_empty && self.scan.scanning {
                     v_flex()
@@ -6912,10 +6561,12 @@ impl Workbench {
                         .into_any_element()
                 }
             } else {
+                // 底下留 12:列表面板左下角是圆角(2026-12-17),最后一行别顶到圆角上
                 List::new(&self.list_state)
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .mb(LIST_BOTTOM_GAP)
                     .into_any_element()
             })
     }
@@ -7210,12 +6861,6 @@ impl Workbench {
     /// gpui::list 的行渲染。在布局阶段经 entity.update 调用(render 已返回,
     /// lease 已释放,无 double-lease 风险——与 dialog builder 的时机不同)。
     fn render_msg_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        // 详情宽度随窗口变化；工具头要用当前可用像素反算显示格数，再交给
-        // unicode-width 截断，避免窄窗口溢出、宽窗口仍停在固定长度。
-        let (sidebar, stream) = self.columns();
-        let reader_width = self.reader_width(sidebar + stream).max(zpx(220.));
-        let tool_summary_width = (reader_width - zpx(156.)).max(zpx(80.));
-        let tool_arg_cells = ((tool_summary_width / TOOL_MONO_CELL_WIDTH.get()) as usize).max(8);
         let theme = cx.theme();
         let dark = theme.mode.is_dark();
         // 尾部要用的 Copy 值提前取出,theme 借用不跨越 inner 构建期的 &mut cx
@@ -7227,8 +6872,6 @@ impl Workbench {
         let Some(detail) = &self.detail else {
             return div().into_any_element();
         };
-        let total = detail.transcript.len();
-        let tools_open = detail.expanded_tools.contains(&ix);
         let thinking_open = detail.expanded_thinking.contains(&ix);
         let jump_seq = detail.jump_seq;
         // Rc 克隆只加引用计数;逐行借用,避免每帧深拷贝整条消息(text 可达 32KB)
@@ -7247,6 +6890,12 @@ impl Workbench {
         {
             return div().into_any_element();
         }
+        // 并进前面一簇的纯工具消息不占高度,由簇头那一行画整簇
+        let tools = detail.tools.clone();
+        if tools.owner_of(ix).is_some() {
+            return div().into_any_element();
+        }
+        let run = tools.run(ix);
         // 连着的几条系统内容只在第一条的位置画一张"已隐藏 N 条"的折叠卡,后面几条不占高度
         let hidden_run = if m.kind == MessageKind::Meta {
             if hidden_run_start(&transcript, ix) < ix {
@@ -7259,9 +6908,19 @@ impl Workbench {
         } else {
             0
         };
-        let last = ix + hidden_run.max(1) == total;
-        // 搜索跳转的落点消息:淡 primary 底色保持高亮,直到换会话
-        let is_jump_target = jump_seq == Some(m.seq);
+        let last = detail.links.is_last(ix);
+        let first = detail.links.is_first(ix);
+        let started_at = detail.meta.created_at;
+        let top = detail.row_top_gap(ix);
+        // 搜索跳转的落点消息:淡 primary 底色保持高亮,直到换会话;从 My prompts 跳回来的那一问
+        // 同一种底色,一会儿就褪(flash_seq)
+        let is_jump_target = jump_seq == Some(m.seq)
+            || detail.flash_seq == Some(m.seq)
+            || run.is_some_and(|r| {
+                transcript[ix + 1..=r.last]
+                    .iter()
+                    .any(|m| jump_seq == Some(m.seq))
+            });
 
         let inner: AnyElement = if hidden_run > 0 {
             hidden_panel(
@@ -7285,11 +6944,11 @@ impl Workbench {
                         .rounded(theme.radius_lg)
                         .bg(theme.muted)
                         .text_size(FONT_MSG_USER)
-                        .line_height(relative(1.85));
+                        .line_height(relative(MSG_LINE_HEIGHT));
                     bubble = if !shots.is_empty() && !has_text {
                         bubble.p(zpx(7.))
                     } else {
-                        bubble.px(zpx(14.)).py(SPACE_SM)
+                        bubble.px(zpx(15.)).py(zpx(11.))
                     };
                     // 气泡靠内容撑宽,各段直接挂在气泡上、中间不加任何包装层
                     //(原因见 message_content 的文档注释)
@@ -7315,7 +6974,9 @@ impl Workbench {
                         .into_any_element()
                 }
                 MessageRole::Assistant => {
-                    let mut col = v_flex().w_full().min_w_0().gap(SPACE_SM);
+                    // 一条回答里的几块(思考行、正文、工具段)之间的距离也由 spacing::gap 定
+                    let mut col = v_flex().w_full().min_w_0();
+                    let mut prev: Option<spacing::Block> = None;
                     if let Some(thinking) = &m.thinking {
                         col = col.child(thinking_panel(
                             ix,
@@ -7324,6 +6985,11 @@ impl Workbench {
                             fold_toggle(ix, |detail| &mut detail.expanded_thinking, cx),
                             cx,
                         ));
+                        prev = Some(if thinking_open {
+                            spacing::Block::List
+                        } else {
+                            spacing::Block::Line
+                        });
                     }
                     let parts = message_content(
                         ix,
@@ -7332,7 +6998,7 @@ impl Workbench {
                         &detail.meta,
                         &shots,
                         FONT_MSG_BODY,
-                        gpui::rems(0.6),
+                        spacing::paragraph_gap(),
                         dark,
                         image_border,
                         image_panel,
@@ -7346,22 +7012,26 @@ impl Workbench {
                         // 与用户气泡"不加包装层"的约束不冲突
                         col = col.child(
                             v_flex()
-                                .gap(SPACE_SM)
+                                .when_some(prev, |d, p| {
+                                    d.mt(spacing::gap(Some(p), spacing::Block::Text))
+                                })
+                                .gap(spacing::PARAGRAPH.get())
                                 .text_size(FONT_MSG_BODY)
-                                .line_height(relative(1.9))
+                                .line_height(relative(MSG_LINE_HEIGHT))
                                 .children(parts),
                         );
+                        prev = Some(spacing::Block::Text);
                     }
-                    if !m.tool_calls.is_empty() {
-                        col = col.child(tool_cluster(
-                            ix,
-                            &m.tool_calls,
-                            tool_arg_cells,
-                            tools_open,
-                            fold_toggle(ix, |detail| &mut detail.expanded_tools, cx),
-                            cx.entity(),
-                            cx,
-                        ));
+                    if let Some(run) = run {
+                        col = col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(prev, |d, p| {
+                                    d.mt(spacing::gap(Some(p), spacing::Block::Line))
+                                })
+                                .child(self.render_tool_run(ix, run, &transcript, cx)),
+                        );
                     }
                     col.into_any_element()
                 }
@@ -7372,12 +7042,18 @@ impl Workbench {
         div()
             .w_full()
             .flex()
-            .justify_center()
-            // 与详情头共用 24px 阅读轴，正文、标题和元信息形成一条竖线。
+            .flex_col()
+            .items_center()
+            // 与详情头共用 24px 阅读轴，正文、标题和元信息形成一条竖线。上下只在顶上留距离,
+            // 按前一可见行的最后一块与这一行的第一块定(spacing),底下不留,免得两项叠加
             .px(SPACE_XXL)
-            .py(SPACE_SM)
-            .when(ix == 0, |d| d.pt(SPACE_LG))
-            .when(last, |d| d.pb(SPACE_XXL))
+            .pt(top)
+            .when(last, |d| d.pb(spacing::BOTTOM))
+            // 第一条上面标出"对话从这里开始":打开会话停在最新处,往上翻到头时让人知道前面
+            // 没有了(用户 2026-12-18)。放在搜索命中的高亮底之外
+            .when(first, |d| {
+                d.child(conversation_start_marker(started_at, cx))
+            })
             .child(
                 div()
                     .w_full()
@@ -7422,19 +7098,7 @@ impl Workbench {
                 .justify_center()
                 .child(Spinner::new())
                 .into_any_element(),
-            _ => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(empty_state_card(
-                    "icons/chart-column.svg",
-                    zpx(58.),
-                    zpx(24.),
-                    t("No activity yet"),
-                    t("Refresh sessions to see your activity here."),
-                    cx,
-                ))
-                .into_any_element(),
+            _ => self.render_insights_empty(cx),
         };
 
         v_flex()
@@ -7442,15 +7106,48 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .bg(theme.background)
-            .child(library_header(
+            // 一行页头(与阅读头同高、同一条底线;2026-12-19 用户定,取代 88 高的大标题)。
+            // 刷新在窄栏底部(设置上面)
+            .child(header::page_header(
                 "insights-header",
+                None,
                 t("Insights"),
-                subtitle,
-                SPACE_XXL,
-                Some(self.refresh_button(self.scan.scanning, Self::refresh_sessions, cx)),
-                cx,
+                Some(subtitle),
+                None,
+                theme,
             ))
             .child(body)
+            .into_any_element()
+    }
+
+    /// Insights 的 "No activity yet" 空态。列表里没有活动时,12 月与 1 月年度总结的横幅照样在
+    /// 顶上(同有活动时的位置):年度数据连归档的会话、从输入历史补回的提问一起算,只有这些的人也有
+    fn render_insights_empty(&self, cx: &Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .children(self.year_review_banner(cx).map(|banner| {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px(SPACE_XXL)
+                    .pt(zpx(26.))
+                    .child(v_flex().w_full().max_w(READER_MAX_WIDTH).child(banner))
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(empty_state_card(
+                        "icons/chart-column.svg",
+                        zpx(58.),
+                        zpx(24.),
+                        t("No activity yet"),
+                        t("Refresh sessions to see your activity here."),
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -7461,12 +7158,11 @@ impl Workbench {
         // ---- 概览大数字行 ----
         // 序:Sessions / Tokens / Prompts / Agents / Projects / Active days
         // (用户钉的)
-        let stat =
-            |value: String, label: &'static str| stat_cell(value, label, FONT_TITLE, None, cx);
+        let stat = |value: String, label: &'static str| stat_cell(value, label, zpx(20.), None, cx);
         // 放不下就换行(放大档位 + 窄窗口);100% 档的宽度下仍是一行
         let overview = h_flex()
             .flex_wrap()
-            .gap_x(zpx(40.))
+            .gap_x(zpx(44.))
             .gap_y(SPACE_LG)
             .child(stat(thousands(d.sessions), t("Sessions")))
             .when(d.tokens > 0, |row| {
@@ -7504,9 +7200,11 @@ impl Workbench {
                     v_flex()
                         .w_full()
                         .max_w(READER_MAX_WIDTH)
-                        .pt(SPACE_SM)
+                        .pt(zpx(26.))
                         .pb(zpx(40.))
                         .gap(INSIGHTS_SECTION_GAP)
+                        // 12 月与 1 月:年度总结的横幅(首页卡片点掉后也在)
+                        .children(self.year_review_banner(cx))
                         .child(overview)
                         .child(render_week_section(d, cx))
                         .child(
@@ -7795,28 +7493,10 @@ impl Workbench {
     fn render_detail(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let Some(detail) = &self.detail else {
-            return v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .bg(theme.background)
-                .child(empty_state_card(
-                    "icons/message-square.svg",
-                    zpx(58.),
-                    zpx(26.),
-                    t("No session selected"),
-                    crate::tf!(
-                        "Pick one from the list, or press {} to search.",
-                        search_key_hint()
-                    ),
-                    cx,
-                ))
-                .into_any_element();
+            // 没选会话:本周的几个数与项目(`home.rs`)
+            return self.render_home(cx);
         };
         let meta = &detail.meta;
-        let path_copied = detail.copy_path_reset.is_some();
         let copy_path_hint = match (
             !meta.host.is_empty(),
             detail
@@ -7829,24 +7509,10 @@ impl Workbench {
             (true, false) => t("Copy Session Path (local copy)"),
             (true, true) => t("Copy Session Path (local copy of shared database)"),
         };
-        let copy_path = Button::new("copy-session-path")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(
-                icon(if path_copied {
-                    "icons/check.svg"
-                } else {
-                    "icons/copy.svg"
-                })
-                .with_size(zpx(16.)),
-            )
-            .tooltip(if path_copied {
-                t("Copied")
-            } else {
-                copy_path_hint
-            })
-            .disabled(detail.source_path.as_deref().is_none_or(str::is_empty))
-            .on_click(cx.listener(|this, _, _, cx| this.copy_session_path(cx)));
+        let copy_path_disabled = detail.source_path.as_deref().is_none_or(str::is_empty);
+        let pinned = meta.pinned;
+        let pin_entity = cx.entity();
+        let copy_entity = cx.entity();
         let session_id = meta.id.clone();
         let session_key = meta.key.clone();
         let session_title = meta.title.clone();
@@ -7864,7 +7530,34 @@ impl Workbench {
                 let export_entity = export_entity.clone();
                 let reveal_entity = reveal_entity.clone();
                 let delete_entity = delete_entity.clone();
+                let pin_entity = pin_entity.clone();
+                let copy_entity = copy_entity.clone();
                 menu.min_w(zpx(210.))
+                    // 置顶与拷贝会话路径原是头部的两颗独立图标钮,改版并进"更多"
+                    .item(
+                        PopupMenuItem::new(if pinned { t(" Unpin") } else { t(" Pin") })
+                            .icon(
+                                icon(if pinned {
+                                    "icons/pin-filled.svg"
+                                } else {
+                                    "icons/pin.svg"
+                                })
+                                .with_size(zpx(15.)),
+                            )
+                            .on_click(move |_, window, cx| {
+                                pin_entity
+                                    .update(cx, |this, cx| this.toggle_flag(true, window, cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!(" {}", copy_path_hint))
+                            .icon(icon("icons/copy.svg").with_size(zpx(15.)))
+                            .disabled(copy_path_disabled)
+                            .on_click(move |_, _, cx| {
+                                copy_entity.update(cx, |this, cx| this.copy_session_path(cx));
+                            }),
+                    )
+                    .separator()
                     .item(
                         PopupMenuItem::new(t(" Export as Markdown"))
                             .icon(icon("icons/download.svg").with_size(zpx(15.)))
@@ -7931,87 +7624,115 @@ impl Workbench {
                         )
                     })
             })
-            .anchor(Anchor::TopRight);
+            // 钮贴着标题、在头部偏左:菜单往右下展开
+            .anchor(Anchor::TopLeft);
 
-        let detail_path: SharedString = if meta.project_path.is_empty() {
-            t("Unknown project").to_string()
-        } else {
-            meta.project_path.clone()
-        }
-        .into();
-        let mut detail_facts: Vec<String> = Vec::new();
-        if meta.message_count > 0 {
-            detail_facts.push(crate::tf!("{} messages", meta.message_count));
-        }
-        if let Some(tokens) = meta.tokens_used {
-            detail_facts.push(crate::tf!("{} tokens", fmt_tokens(Some(tokens))));
-        }
-        let has_detail_facts = !detail_facts.is_empty();
-        let detail_fact_line: SharedString = detail_facts.join(" · ").into();
-        let created_time: Option<(SharedString, SharedString)> = (meta.created_at > 0).then(|| {
-            (
-                crate::tf!("Created {}", smart_time(meta.created_at)).into(),
-                crate::tf!("Created {}", abs_date(meta.created_at)).into(),
-            )
-        });
+        // 头部只有一行;其余元信息进右边栏(2026-12-17 定稿)。有才显示那一行,原头部的信息
+        // 一项不丢:agent 与来源、项目与目录、分支、模型、起止时间、消息数与 token、远程主机、
+        // 归档、父会话、清理预览的本地文件、会话文件
+        let dark = theme.mode.is_dark();
         let updated_at = self
             .cleanup_preview()
             .map_or(meta.updated_at, |c| c.updated_at);
-        let updated_time: Option<(SharedString, SharedString)> = (updated_at > 0).then(|| {
-            (
-                crate::tf!("Updated {}", smart_time(updated_at)).into(),
-                crate::tf!("Updated {}", abs_date(updated_at)).into(),
-            )
+        let mut details: Vec<side::SideRow> = vec![side::SideRow::lead(
+            brand_img(meta.agent, zpx(15.), dark).into_any_element(),
+            meta.agent.display_name(),
+        )
+        .sub(meta.source.clone().unwrap_or_default())];
+        details.push(if meta.project_path.is_empty() {
+            side::SideRow::icon("icons/folder.svg", t("Unknown project"))
+        } else {
+            side::SideRow::icon("icons/folder.svg", meta.project_name.clone())
+                .sub(tilde_path(&meta.project_path))
+                .tooltip(show_in_fm())
+                .copy(meta.project_path.clone())
+                .action(side::SideAction::Reveal {
+                    path: meta.project_path.clone(),
+                    select: false,
+                })
         });
-        let branch: Option<SharedString> =
-            visible_git_branch(meta.git_branch.as_deref()).map(|branch| branch.to_string().into());
-
-        let project_badge = project_badge(
-            "detail-project",
-            &meta.project_path,
-            meta.project_name.clone(),
-            theme,
-        );
-        let mut lead: Vec<AnyElement> = Vec::new();
-        if self.cleanup.open {
-            lead.push(
-                Button::new("cleanup-back")
-                    .ghost()
-                    .h(zpx(28.))
-                    .px(SPACE_SM)
-                    .text_size(FONT_CAPTION)
-                    .rounded(RADIUS_BUTTON)
-                    .icon(icon("icons/chevron-left.svg").with_size(zpx(15.)))
-                    .label(t("Back"))
-                    .tooltip(t("Back to cleanup list"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_cleanup_preview(window, cx);
-                    }))
-                    .into_any_element(),
+        if let Some(branch) = visible_git_branch(meta.git_branch.as_deref()) {
+            details.push(side::SideRow::icon(
+                "icons/git-branch.svg",
+                branch.to_string(),
+            ));
+        }
+        if let Some(model) = meta.model.clone() {
+            details.push(side::SideRow::icon("icons/cpu.svg", model));
+        }
+        if meta.created_at > 0 || updated_at > 0 {
+            let start = if meta.created_at > 0 {
+                meta.created_at
+            } else {
+                updated_at
+            };
+            details.push(side::time_row(start, updated_at));
+        }
+        if meta.message_count > 0 || meta.tokens_used.is_some() {
+            let tokens = fmt_tokens(meta.tokens_used);
+            details.push(
+                side::SideRow::icon(
+                    "icons/message-square.svg",
+                    crate::tf!("{} messages", meta.message_count),
+                )
+                .sub(if tokens.is_empty() {
+                    String::new()
+                } else {
+                    crate::tf!("{} tokens", tokens)
+                }),
             );
         }
-        lead.push(brand_img(meta.agent, zpx(15.), theme.mode.is_dark()).into_any_element());
-        lead.push(
-            div()
-                .flex_shrink_0()
-                .child(meta.agent.display_name())
-                .into_any_element(),
-        );
-        lead.push(project_badge);
-        if let Some(branch) = branch {
-            lead.push(
-                h_flex()
-                    .min_w_0()
-                    .gap(ICON_TEXT_GAP)
-                    .child(
-                        icon("icons/git-branch.svg")
-                            .with_size(zpx(11.))
-                            .flex_shrink_0(),
-                    )
-                    .child(div().min_w_0().truncate().child(branch))
-                    .into_any_element(),
+        if !meta.host.is_empty() {
+            details.push(
+                side::SideRow::icon("icons/server.svg", format!("@{}", meta.host))
+                    .sub(t("Remote host")),
             );
         }
+        if meta.archived {
+            details.push(side::SideRow::icon("icons/archive.svg", t("Archived")));
+        }
+        if let Some((parent_key, parent_title)) = detail.parent.clone() {
+            details.push(
+                side::SideRow::icon("icons/corner-left-up.svg", parent_title)
+                    .sub(t("Parent session"))
+                    .tooltip(t("Open parent session"))
+                    .action(side::SideAction::Session(parent_key)),
+            );
+        }
+        if let Some(c) = self.cleanup_preview() {
+            details.push(side::SideRow::icon(
+                "icons/hard-drive.svg",
+                cleanup::cleanup_facts(c),
+            ));
+        }
+        if let Some(path) = detail.source_path.clone().filter(|p| !p.is_empty()) {
+            details.push(side::file_row(&path));
+        }
+        let children: Vec<side::SideRow> = detail
+            .children
+            .iter()
+            .map(|child| {
+                side::SideRow::lead(
+                    brand_img(child.agent, zpx(15.), dark).into_any_element(),
+                    child.title.clone(),
+                )
+                .sub(if child.messages > 0 {
+                    crate::tf!("{} messages", child.messages)
+                } else {
+                    String::new()
+                })
+                .tooltip(t("Open subagent session"))
+                .action(side::SideAction::Session(child.key.clone()))
+            })
+            .collect();
+        let side_sections = vec![
+            side::SideSection::new(t("Details"), details),
+            side::SideSection {
+                title: t("Sub-sessions"),
+                count: Some(children.len()),
+                rows: children,
+            },
+        ];
         // 能不能单独恢复(子代理)、要不要带环境变量(#83)都由 resume_targets 问 roster
         let resume_targets = terminal::resume_targets(&self.adapters, meta);
         let open_in: AnyElement = if resume_targets.is_empty() {
@@ -8019,21 +7740,25 @@ impl Workbench {
             // key 开会话):不画 Open In,别给一组点了才报错的死按钮
             div().into_any_element()
         } else if let [terminal::ResumeTarget::CopySshCommand] = resume_targets.as_slice() {
-            // 远程会话(阶段 1 只有 Copy SSH command):单段控件用
-            // 现成 Button,无 chevron 无记忆(split 按钮手搓只因它
-            // 要双段共壳)。本地会话即便只剩一个终端也走 split
-            // 按钮,品牌图标与 per-agent 记忆不丢
-            crate::settings::settings_button(Button::new("open-in-single"), cx)
-                .h(zpx(28.))
-                .icon(icon("icons/terminal.svg").with_size(zpx(13.)))
-                .label(t("Copy SSH command"))
-                .tooltip(t(
-                    "Copy the SSH command that resumes this session on its host",
-                ))
+            // 远程会话(阶段 1 只有 Copy SSH command):只有一段,无 chevron 无记忆;与本地会话
+            // 的按钮同一个浅底外壳、同样只有图标,是什么全靠 tooltip 说清。本地会话即便只剩一个
+            // 终端也走两段的,品牌图标与 per-agent 记忆不丢
+            resume_shell(
+                vec![resume_segment(
+                    "open-in-single",
+                    icon("icons/terminal.svg")
+                        .with_size(zpx(16.))
+                        .into_any_element(),
+                    t("Copy the SSH command that resumes this session on its host").into(),
+                    cx,
+                )
+                .rounded(RADIUS_BUTTON)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.do_resume(terminal::ResumeTarget::CopySshCommand, false, window, cx);
                 }))
-                .into_any_element()
+                .into_any_element()],
+                theme,
+            )
         } else {
             // Open In split 按钮(Codex/kooky 风):左段 = 上次
             // 目标的应用图标,点击直开;右段 chevron 展开列表。
@@ -8046,86 +7771,68 @@ impl Workbench {
                     _ => None,
                 })
                 .collect();
-            let current = self.open_in_target(meta.agent, &terms);
+            let current = self.open_in_target(meta, &terms);
             let current_icon = current.and_then(|t| self.terminal_icons.get(t.id()).cloned());
             let term_items: Vec<(terminal::TerminalApp, Option<PathBuf>)> = terms
                 .iter()
                 .map(|t| (*t, self.terminal_icons.get(t.id()).cloned()))
                 .collect();
             let menu_entity = cx.entity();
-            // 无常显分隔线,hover 分段高亮暗示两段(Codex 同款);
-            // 右段 Button 用 custom variant 与左段 hover 完全一致
-            h_flex()
-                .h(zpx(28.))
-                .rounded(RADIUS_BUTTON)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .overflow_hidden()
-                .child(
+            // 只有图标(2026-12-17 定稿):左段 = 上次目标的应用图标(18px 原色),点了直开;一条
+            // 细分隔线;右段 chevron 选别的应用。"Resume in …" 在 tooltip 里,按钮不随应用名变宽
+            let accents = crate::theme::accents(theme.mode.is_dark());
+            let main = resume_segment(
+                "open-in-main",
+                open_in_icon(
+                    current,
+                    current_icon.as_ref(),
+                    icon("icons/terminal.svg")
+                        .with_size(zpx(16.))
+                        .text_color(accents.resume_fg),
+                    zpx(18.),
+                ),
+                match current {
+                    Some(term) => crate::tf!("Resume in {}", term.display_name()).into(),
+                    None => t("Resume").into(),
+                },
+                cx,
+            )
+            .rounded_l(RADIUS_BUTTON)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(term) = current {
+                    this.do_resume(terminal::ResumeTarget::App(term), false, window, cx);
+                } else {
+                    // 空列表在 macOS 不可能(Terminal.app 恒在),Windows/Linux 上 PATH 被启动器
+                    // 改写时会发生——静默无操作是死按钮,至少说一声为什么
+                    window.push_notification(
+                        Notification::warning(t("No terminal application found on PATH")),
+                        cx,
+                    );
+                }
+            }));
+            resume_shell(
+                vec![
+                    main.into_any_element(),
                     div()
-                        .id("open-in-main")
-                        .h_full()
-                        .px(zpx(7.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.secondary_hover))
-                        .active(|s| s.bg(theme.secondary_active))
-                        .child(open_in_icon(
-                            current,
-                            current_icon.as_ref(),
-                            icon("icons/terminal.svg")
-                                .with_size(zpx(13.))
-                                .text_color(theme.secondary_foreground),
-                        ))
-                        .tooltip({
-                            let label: SharedString = match current {
-                                Some(t) => {
-                                    crate::tf!("Open this session in {}", t.display_name()).into()
-                                }
-                                None => t("Open this session").into(),
-                            };
-                            move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(label.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(term) = current {
-                                this.do_resume(
-                                    terminal::ResumeTarget::App(term),
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                // 空列表在 macOS 不可能(Terminal.app 恒在),
-                                // Windows/Linux 上 PATH 被启动器改写时会发生
-                                // ——静默无操作是死按钮,至少说一声为什么
-                                window.push_notification(
-                                    Notification::warning(t(
-                                        "No terminal application found on PATH",
-                                    )),
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(div().w(px(1.)).h_full().flex_shrink_0().bg(theme.border))
-                .child(
+                        .w(px(1.))
+                        .h(zpx(14.))
+                        .flex_shrink_0()
+                        .bg(accents.resume_divider)
+                        .into_any_element(),
                     Button::new("open-in-more")
                         .custom(
                             ButtonCustomVariant::new(cx)
-                                .foreground(theme.muted_foreground)
-                                .hover(theme.secondary_hover)
-                                .active(theme.secondary_active),
+                                .color(accents.resume)
+                                .foreground(accents.resume_chevron)
+                                .hover(accents.resume_hover)
+                                .active(accents.resume_hover),
                         )
                         .rounded(px(0.))
-                        .h(zpx(26.))
+                        .rounded_r(RADIUS_BUTTON)
+                        .h(zpx(28.))
                         .w(zpx(22.))
                         .icon(icon("icons/chevron-down.svg").with_size(zpx(12.)))
-                        .tooltip(t("Open this session in…"))
+                        .tooltip(t("Choose another app"))
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu.min_w(zpx(170.));
                             for (term, icon_path) in term_items.clone() {
@@ -8139,6 +7846,7 @@ impl Workbench {
                                                 Some(term),
                                                 icon_path.as_ref(),
                                                 icon("icons/terminal.svg").with_size(zpx(15.)),
+                                                zpx(16.),
                                             ))
                                             .child(term.display_name())
                                     })
@@ -8158,12 +7866,24 @@ impl Workbench {
                             }
                             menu
                         })
-                        .anchor(Anchor::TopRight),
-                )
-                .into_any_element()
+                        .anchor(Anchor::TopRight)
+                        .into_any_element(),
+                ],
+                theme,
+            )
         };
-        let actions: Vec<AnyElement> = vec![
-            open_in,
+        // 标题后紧跟"更多"(置顶与拷贝路径并在里面;照 Claude 对话,用户 2026-12-18)。右侧依次:
+        // My prompts、收藏、信息区开关、恢复(最右)。清理页的预览直接画在阅读区里,不再有 Back
+        let mut actions: Vec<AnyElement> = Vec::new();
+        let prompts_toggle = self.my_prompts_button(cx);
+        // 两段切换比一颗图标钮宽:多出的部分(含到收藏钮多出的 6)先从标题能用的宽里减掉
+        let toggle_extra = if prompts_toggle.is_some() {
+            header::PROMPTS_TOGGLE_WIDTH.0 + header::PROMPTS_TOGGLE_GAP.0 - 2. - 28.
+        } else {
+            0.
+        };
+        actions.extend(prompts_toggle);
+        actions.extend([
             tool_btn(
                 "fav",
                 "icons/star.svg",
@@ -8178,299 +7898,102 @@ impl Workbench {
                 cx.listener(|this, _, window, cx| this.toggle_flag(false, window, cx)),
             )
             .into_any_element(),
-            tool_btn(
-                "pin",
-                "icons/pin.svg",
-                "icons/pin-filled.svg",
-                theme.primary,
-                if meta.pinned { t("Unpin") } else { t("Pin") },
-                meta.pinned,
-                cx.listener(|this, _, window, cx| this.toggle_flag(true, window, cx)),
-            )
-            .into_any_element(),
-            copy_path.into_any_element(),
-            more_menu.into_any_element(),
-        ];
-        let mut meta_rows: Vec<AnyElement> = vec![
+            self.side_toggle_button(cx),
+            open_in,
+        ]);
+        let header = detail_header_frame(
+            "detail-header",
+            brand_img(meta.agent, zpx(16.), theme.mode.is_dark()).into_any_element(),
+            meta.title.clone().into(),
+            Some(more_menu.into_any_element()),
+            actions,
+            Zpx(self.header_width().0 - toggle_extra),
+            theme,
+        );
+        let prompts_view = self.render_prompts_view(cx);
+        let theme = cx.theme();
+        let body: AnyElement = if detail.loading {
             h_flex()
-                .w_full()
-                .min_w_0()
-                .gap(SPACE_MD)
+                .flex_1()
+                .bg(theme.background)
                 .items_center()
-                .when_some(meta.model.clone(), |this, model| {
-                    this.child(outline_badge(
-                        model,
-                        rgb(crate::theme::MODEL_BADGE_BG).into(),
-                    ))
-                })
-                .when_some(
-                    meta.source.clone().filter(|s| !s.is_empty()),
-                    |this, source| {
-                        let color = if source == "opencode2" {
-                            theme.primary
-                        } else {
-                            theme.success
-                        };
-                        this.child(outline_badge(source, color))
-                    },
-                )
-                .when(!meta.host.is_empty(), |this| {
-                    // 详情页保持 model/source 同排的描边形态,色相与列表行的 host
-                    // 胶囊一致(primary);muted 描边用户否决 2026-09-03
-                    this.child(outline_badge(format!("@{}", meta.host), theme.primary))
-                })
-                .when(has_detail_facts, |this| {
-                    this.child(div().flex_1().min_w_0().truncate().child(detail_fact_line))
-                })
-                .into_any_element(),
-            h_flex()
-                .min_w_0()
+                .justify_center()
                 .gap(ICON_TEXT_GAP)
-                .child(icon("icons/folder.svg").with_size(zpx(12.)).flex_shrink_0())
-                .child(div().min_w_0().truncate().child(detail_path))
-                .into_any_element(),
-        ];
-        // 子会话:回到派它的(或它分出来的)那条会话
-        if let Some((parent_key, parent_title)) = self
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.parent.clone())
-        {
-            meta_rows.push(
-                h_flex()
-                    .id("detail-parent")
-                    .w_full()
-                    .min_w_0()
-                    .gap(ICON_TEXT_GAP)
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|style| style.text_colored(theme.foreground, FONT_LABEL))
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(t("Open parent session"))
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_related_session(&parent_key, window, cx);
-                    }))
-                    .child(
-                        icon("icons/corner-left-up.svg")
-                            .with_size(zpx(12.))
-                            .flex_shrink_0(),
-                    )
-                    .child(div().min_w_0().truncate().child(parent_title))
-                    .into_any_element(),
-            );
-        }
-        if self.cleanup.open {
-            meta_rows.push(self.render_cleanup_detail_facts(cx));
-        }
-        if created_time.is_some() || updated_time.is_some() {
-            meta_rows.push(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(ICON_TEXT_GAP)
-                    .items_center()
-                    .child(
-                        icon("icons/calendar.svg")
-                            .with_size(zpx(12.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap(SPACE_MD)
-                            .when_some(created_time.clone(), |row, (created, tooltip)| {
-                                row.child(
-                                    div()
-                                        .id("detail-created-time")
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(created)
-                                        .tooltip(move |window, cx| {
-                                            gpui_component::tooltip::Tooltip::new(tooltip.clone())
-                                                .build(window, cx)
-                                        }),
-                                )
-                            })
-                            .when(created_time.is_some() && updated_time.is_some(), |row| {
-                                row.child(div().flex_shrink_0().text_color(theme.border).child("·"))
-                            })
-                            .when_some(updated_time.clone(), |row, (updated, tooltip)| {
-                                row.child(
-                                    div()
-                                        .id("detail-updated-time")
-                                        .flex_shrink_0()
-                                        .child(updated)
-                                        .tooltip(move |window, cx| {
-                                            gpui_component::tooltip::Tooltip::new(tooltip.clone())
-                                                .build(window, cx)
-                                        }),
-                                )
-                            }),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(theme.background)
-            .child(detail_header_frame(
-                "detail-header",
-                lead,
-                actions,
-                meta.title.clone().into(),
-                meta_rows,
-                theme,
-            ))
-            .child(if detail.loading {
-                h_flex()
-                    .flex_1()
-                    .bg(theme.popover)
-                    .items_center()
-                    .justify_center()
-                    .gap(ICON_TEXT_GAP)
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().small())
-                    .child(div().text_size(FONT_BODY).child(t("Loading session…")))
-                    .into_any_element()
-            } else if let Some(error) = detail.error.clone() {
-                let reveal_path = meta.file_path.clone();
-                v_flex()
-                    .flex_1()
-                    .bg(theme.popover)
-                    .items_center()
-                    .justify_center()
-                    .px(SPACE_XXL)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(zpx(520.))
-                            .items_center()
-                            .gap(SPACE_MD)
-                            .child(
-                                icon("icons/circle-x.svg")
-                                    .with_size(zpx(24.))
-                                    .text_color(theme.danger),
-                            )
-                            .child(
-                                div()
-                                    .text_size(FONT_HEADING)
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child(t("Couldn't load this session")),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_center()
-                                    .text_size(FONT_CAPTION)
-                                    .text_color(theme.muted_foreground)
-                                    .child(error),
-                            )
-                            .child(
-                                Button::new("reveal-failed-session")
-                                    .outline()
-                                    .small()
-                                    .rounded(RADIUS_BUTTON)
-                                    .icon(icon("icons/folder.svg").with_size(zpx(13.)))
-                                    .label(reveal_in_fm())
-                                    .on_click(move |_, _, _| {
-                                        terminal::reveal_in_file_manager(&reveal_path)
-                                    }),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                let entity = cx.entity().downgrade();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(theme.popover)
-                    .relative()
-                    .child(
-                        gpui::list(detail.msg_list.clone(), move |ix, _, cx| {
-                            entity
-                                .upgrade()
-                                .map(|e| e.update(cx, |this, cx| this.render_msg_row(ix, cx)))
-                                .unwrap_or_else(|| div().into_any_element())
-                        })
-                        .size_full(),
-                    )
-                    .vertical_scrollbar(&detail.msg_list)
-                    .into_any_element()
-            })
-            .into_any_element()
-    }
-}
-
-/// 侧栏组头(Agents / Projects):行首是 15px 折叠 chevron(收起指右、展开指下;与导航行
-/// 图标同一档,描边粗细才一致),中心压 26.75 轴(用户 2026-09-22 定"箭头放到开头,对准
-/// 上面菜单的 icon 和红绿灯的红灯";原先 chevron 跟在文字后,靠首字母字形宽度反推的
-/// GROUP_HEAD_INSET 压轴,字号 / 字重 / 语言一变就失效)
-fn group_header(
-    id: &'static str,
-    text: &'static str,
-    collapsed: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &Context<Workbench>,
-) -> Stateful<Div> {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .flex_shrink_0()
-        // 与主导航行同高、文字居中:All Sessions / Starred / Agents / Projects 等距(用户
-        // 2026-10-12 "下面的明显更宽"——原先组头上留 12、下留 4,收起时比导航行疏一截)
-        .h(ROW_HEIGHT)
-        .flex()
-        .items_center()
-        // chevron 不占 18px 槽位、只按自己的框居中压轴:槽位居中再接统一间距,墨迹到
-        // 文字会比导航行空出一截(chevron 墨迹只有约 5px 宽,用户 2026-09-22 "间隔太大");
-        // 按框压轴后文字起点比导航行标签左 1.5px,墨迹到文字视觉约 10.9px、与导航行相当
-        .pl(axis_inset(NAV_ICON, SIDEBAR_EDGE))
-        .pr(SIDEBAR_EDGE)
-        .cursor_pointer()
-        .active(|s| s.opacity(0.7))
-        .on_click(on_click)
-        .child(
-            h_flex()
-                .gap(ICON_TEXT_GAP)
-                // 与主导航行同字号同字重(FONT_BODY / 常规),仅靠 muted 色区分——
-                // 加粗会让组头压过它统辖的行
-                .text_size(FONT_BODY)
                 .text_color(theme.muted_foreground)
-                .hover(|s| s.text_colored(theme.foreground, FONT_BODY))
+                .child(Spinner::new().small())
+                .child(div().text_size(FONT_BODY).child(t("Loading session…")))
+                .into_any_element()
+        } else if let Some(error) = detail.error.clone() {
+            let reveal_path = meta.file_path.clone();
+            v_flex()
+                .flex_1()
+                .bg(theme.background)
+                .items_center()
+                .justify_center()
+                .px(SPACE_XXL)
                 .child(
-                    icon("icons/chevron-right.svg")
-                        .with_size(NAV_ICON)
-                        .flex_shrink_0()
-                        .when(!collapsed, |ic| {
-                            ic.rotate(gpui::Radians(std::f32::consts::FRAC_PI_2))
-                        }),
+                    v_flex()
+                        .w_full()
+                        .max_w(zpx(520.))
+                        .items_center()
+                        .gap(SPACE_MD)
+                        .child(
+                            icon("icons/circle-x.svg")
+                                .with_size(zpx(24.))
+                                .text_color(theme.danger),
+                        )
+                        .child(
+                            div()
+                                .text_size(FONT_HEADING)
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(t("Couldn't load this session")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_center()
+                                .text_size(FONT_CAPTION)
+                                .text_color(theme.muted_foreground)
+                                .child(error),
+                        )
+                        .child(
+                            Button::new("reveal-failed-session")
+                                .outline()
+                                .small()
+                                .rounded(RADIUS_BUTTON)
+                                .icon(icon("icons/folder.svg").with_size(zpx(13.)))
+                                .label(reveal_in_fm())
+                                .on_click(move |_, _, _| {
+                                    terminal::reveal_in_file_manager(&reveal_path)
+                                }),
+                        ),
                 )
-                .child(text),
-        )
-}
-
-/// 侧栏行层级:Primary=固定主导航(32px/FONT_BODY),Sub=分组展开项(26px/FONT_CAPTION)。
-/// 行首元素一律对齐同一条中轴(见 ui.rs LEAD_BOX),子级不再缩进——
-/// 行高与字号是仅剩的层级来源,禁止把子级行改回主导航尺度。
-#[derive(Clone, Copy, PartialEq)]
-enum RowLevel {
-    Primary,
-    Sub,
-}
-
-/// 侧栏行首元素——每行必须有一个,槽位定宽,保证同组文字起点对齐。
-/// Lucide 图标随选中态着色;品牌 PNG 保留原色不着色。
-enum RowLead {
-    Icon(Icon),
-    /// Agent 品牌图标,取 `AgentId::brand_icon()`
-    Brand(&'static str),
+                .into_any_element()
+        } else if let Some(view) = prompts_view {
+            view
+        } else {
+            let entity = cx.entity().downgrade();
+            div()
+                .flex_1()
+                .min_h_0()
+                .bg(theme.background)
+                .relative()
+                .child(
+                    gpui::list(detail.msg_list.clone(), move |ix, _, cx| {
+                        entity
+                            .upgrade()
+                            .map(|e| e.update(cx, |this, cx| this.render_msg_row(ix, cx)))
+                            .unwrap_or_else(|| div().into_any_element())
+                    })
+                    .size_full(),
+                )
+                .vertical_scrollbar(&detail.msg_list)
+                .into_any_element()
+        };
+        self.reader_frame(header, body, side_sections, cx)
+    }
 }
 
 // ---------------- Insights 附件 ----------------
@@ -8518,8 +8041,8 @@ fn insight_arrows(
         )
 }
 
-/// Insights 区块头:标题 + 可选 caption + 可选右上角切换按钮组。
-/// caption 有则双行(按钮对齐首行),无则单行居中对齐
+/// Insights 一节的标题行(2026-12-19 用户定改成一行):标题 13 semibold,隔 10 跟一句 12 muted 的
+/// 说明(基线对齐,放不下截断);右端可选 ‹ 度量 › 切换
 fn switch_section_head(
     title: &'static str,
     caption: Option<SharedString>,
@@ -8527,22 +8050,19 @@ fn switch_section_head(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let two_line = caption.is_some();
     h_flex()
         .justify_between()
-        .map(|head| {
-            if two_line {
-                head.items_start()
-            } else {
-                head.items_center()
-            }
-        })
+        .items_center()
+        .gap(SPACE_MD)
         .child(
-            v_flex()
-                .gap(zpx(2.))
+            h_flex()
+                .min_w_0()
+                .items_baseline()
+                .gap(zpx(10.))
                 .child(
                     div()
-                        .text_size(FONT_BODY)
+                        .flex_shrink_0()
+                        .text_size(FONT_ROW_TITLE)
                         .font_semibold()
                         .text_color(theme.foreground)
                         .child(title),
@@ -8550,9 +8070,10 @@ fn switch_section_head(
                 .when_some(caption, |head, caption| {
                     head.child(
                         div()
+                            .min_w_0()
                             .text_size(FONT_CAPTION)
                             .text_color(theme.muted_foreground)
-                            .child(caption),
+                            .truncated_text(caption, FONT_CAPTION, READER_MAX_WIDTH),
                     )
                 }),
         )
@@ -8594,8 +8115,11 @@ fn usage_bar_row(
                 .min_w_0()
                 .text_size(FONT_CAPTION)
                 .text_color(theme.foreground)
-                .truncate()
-                .child(label),
+                .truncated_text(
+                    label,
+                    FONT_CAPTION,
+                    crate::ui::Zpx(f32::from(name_w) / crate::ui_zoom::factor()),
+                ),
         )
         .child(
             div()
@@ -8850,34 +8374,44 @@ fn month_ticks(start: chrono::NaiveDate, grid: WeekGrid, cx: &App) -> Div {
     months
 }
 
-/// Insights 大数字格:概览行(Title 22)与 Last 7 days(Heading 16)共用,
-/// 后者多一行相对变化(note)
+/// 一个数 + 下面的标签(11 muted)。`delta` 画在数字右边(11 muted,基线对齐):Last 7 days 的
+/// "↑ 89%" 一类
 fn stat_cell(
     value: String,
     label: &'static str,
     size: impl Into<Pixels>,
-    note: Option<(SharedString, Hsla)>,
+    delta: Option<String>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .gap(zpx(2.))
         .child(
-            div()
-                .text_size(size.into())
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child(value),
+            h_flex()
+                .items_baseline()
+                .gap(zpx(6.))
+                .child(
+                    div()
+                        .text_size(size.into())
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(value),
+                )
+                .when_some(delta, |row, delta| {
+                    row.child(
+                        div()
+                            .text_size(FONT_LABEL)
+                            .text_color(theme.muted_foreground)
+                            .child(delta),
+                    )
+                }),
         )
         .child(
             div()
-                .text_size(FONT_CAPTION)
+                .text_size(FONT_LABEL)
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
-        .when_some(note, |cell, (text, color)| {
-            cell.child(div().text_size(FONT_LABEL).text_color(color).child(text))
-        })
 }
 
 /// agent_id → 展示名。库里冒出未知 agent_id(降级防御)时裸名,比整行消失诚实
@@ -8918,7 +8452,7 @@ fn trend_layers(series: &[TrendSeries], cx: &App) -> Rc<Vec<TrendLayer>> {
         .map(|s| {
             // agent 用品牌色;库里冒出未知 agent_id(降级防御)退备选色
             let hex = AgentId::from_str(&s.name)
-                .map(crate::theme::agent_series_color)
+                .map(|a| a.series_color())
                 .unwrap_or(crate::theme::SERIES_FALLBACK);
             TrendLayer {
                 name: agent_label(&s.name),
@@ -8962,34 +8496,29 @@ fn trend_caption(layers: &[TrendLayer]) -> String {
     }
 }
 
-/// "Last 7 days" 对比行:三个度量各带与前 7 天的相对变化。上涨用 primary,
-/// 持平/下降 muted——不引入第四种文字色。Tokens 不在这里:会话级累计量没有
-/// 时间维度,按创建日切窗会颠倒结果(2026-09-03 Codex review)
-fn render_week_section(d: &InsightsData, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let (cur, prev) = d.last_week_pair();
-    let note = |now: i64, before: i64| -> (SharedString, Hsla) {
-        match (now, before) {
-            (0, 0) => (t("No activity").into(), theme.muted_foreground),
-            (_, 0) => (t("New this week").into(), theme.primary),
-            _ => {
-                let pct = ((now - before) as f64 * 100. / before as f64).round() as i64;
-                match pct {
-                    0 => (t("Same as last week").into(), theme.muted_foreground),
-                    p => (
-                        crate::tf!("{}% vs last week", format!("{p:+}")).into(),
-                        if p > 0 {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        },
-                    ),
-                }
-            }
+/// 与前 7 天比的变化,写在数字右边:"↑ 89%" / "↓ 4%";持平 "0%",前 7 天是 0 写 "New",
+/// 两边都是 0 不写。不用颜色、不写 "vs last week"(节标题的说明已经讲了;用户 2026-12-19)
+fn week_delta(now: i64, before: i64) -> Option<String> {
+    match (now, before) {
+        (0, 0) => None,
+        (_, 0) => Some(t("New").to_string()),
+        _ => {
+            let pct = ((now - before) as f64 * 100. / before as f64).round() as i64;
+            Some(match pct {
+                0 => "0%".to_string(),
+                p if p > 0 => format!("↑ {p}%"),
+                p => format!("↓ {}%", -p),
+            })
         }
-    };
-    let stat = |label: &'static str, now: i64, before: i64, fmt: &dyn Fn(i64) -> String| {
-        stat_cell(fmt(now), label, FONT_HEADING, Some(note(now, before)), cx)
+    }
+}
+
+/// "Last 7 days" 对比行:三个度量(数字 17 semibold)各带与前 7 天的变化。Tokens 不在这里:
+/// 会话级累计量没有时间维度,按创建日切窗会颠倒结果(2026-09-03 Codex review)
+fn render_week_section(d: &InsightsData, cx: &App) -> AnyElement {
+    let (cur, prev) = d.last_week_pair();
+    let stat = |label: &'static str, now: i64, before: i64| {
+        stat_cell(thousands(now), label, zpx(17.), week_delta(now, before), cx)
     };
     v_flex()
         .gap(SPACE_MD)
@@ -9003,14 +8532,9 @@ fn render_week_section(d: &InsightsData, cx: &App) -> AnyElement {
             h_flex()
                 .gap(zpx(40.))
                 .items_start()
-                .child(stat(t("Sessions"), cur.sessions, prev.sessions, &thousands))
-                .child(stat(t("Prompts"), cur.prompts, prev.prompts, &thousands))
-                .child(stat(
-                    t("Active days"),
-                    cur.active_days,
-                    prev.active_days,
-                    &thousands,
-                )),
+                .child(stat(t("Sessions"), cur.sessions, prev.sessions))
+                .child(stat(t("Prompts"), cur.prompts, prev.prompts))
+                .child(stat(t("Active days"), cur.active_days, prev.active_days)),
         )
         .into_any_element()
 }
@@ -9215,7 +8739,11 @@ fn render_heatmap(d: &InsightsData, grid: WeekGrid, cx: &App) -> AnyElement {
         .items_center()
         .text_size(FONT_LABEL)
         .text_color(theme.muted_foreground)
-        .child(div().min_w_0().truncate().child(notes.join(" · ")))
+        .child(div().min_w_0().truncated_text(
+            notes.join(" · "),
+            FONT_LABEL,
+            crate::ui::WIDE_LINE_MAX,
+        ))
         .child(
             h_flex()
                 .gap(gap)
@@ -9627,6 +9155,8 @@ fn image_strip(
                     .cursor_pointer()
                     .child(figure)
                     .on_click(move |_, _, cx| {
+                        // My prompts 的一行整行可点(跳回对话),点图只放大
+                        cx.stop_propagation();
                         entity.update(cx, |this, cx| {
                             if let Some(detail) = &mut this.detail {
                                 detail.zoom = Some((message_index, image_index));
@@ -9664,6 +9194,7 @@ fn image_strip(
                             .build(window, cx)
                     })
                     .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
                         let bytes = bytes_for_save.clone();
                         let name = format!(
                             "wake-image-{:016x}.{}",
@@ -9702,6 +9233,7 @@ fn image_strip(
                 .bg(panel)
                 .text_size(FONT_LABEL)
                 .text_color(muted)
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(t("Image omitted"))
                 .child(t("Transcript limit reached"))
                 .into_any_element(),
@@ -9722,9 +9254,111 @@ fn centered_pill(text: impl Into<SharedString>, cx: &App) -> Div {
             .text_size(FONT_LABEL)
             .text_color(theme.muted_foreground)
             .max_w(zpx(520.))
-            .truncate()
-            .child(text.into()),
+            .truncated_text(text.into(), FONT_LABEL, Zpx(520.)),
     )
+}
+
+/// 正文里紧贴在标识符后面的 `<名字>`(`Vec<u8>`、`Option<String>`、`Box<dyn Error>`)按
+/// CommonMark 是行内 HTML,组件认不出就整个丢掉,"解释 Vec<u8>" 只剩 "解释 Vec"(Codex review
+/// 2026-12-20 顺带发现,气泡、回答、记忆文档都这样)。给这种 `<` 加反斜杠转义,原样显示。
+/// 只动"标识符紧跟 `<` + 字母、且名字不是常见行内 HTML"的那一个:`a<br>b`(表格里换行)照旧
+/// 换行;行首或空格后的标签(包装标签、`<details>`)照旧交给渲染器;代码块、行内代码、缩进
+/// 四格以上的行里不动(那里 `<` 本来就原样,加了反斜杠反而多显示一个)
+fn escape_generic_angles(text: SharedString) -> SharedString {
+    const HTML_INLINE: [&str; 21] = [
+        "a", "b", "br", "code", "del", "em", "i", "img", "ins", "kbd", "mark", "q", "s", "small",
+        "span", "strong", "sub", "sup", "u", "var", "wbr",
+    ];
+    if !text.contains('<') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut changed = false;
+    let mut fence: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(open), Some(m)) if open == m => fence = None,
+            _ => {}
+        }
+        let indent = line.len() - trimmed.len();
+        if fence.is_some() || marker.is_some() || indent >= 4 {
+            out.push_str(line);
+            continue;
+        }
+        // 行内代码:反引号串开,同长的反引号串收;没收尾的余下部分当代码,不动
+        let mut code_run = 0usize;
+        let mut prev: Option<char> = None;
+        let mut chars = line.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c == '`' {
+                let mut run = 1;
+                while chars.peek().is_some_and(|(_, c)| *c == '`') {
+                    chars.next();
+                    run += 1;
+                }
+                out.push_str(&"`".repeat(run));
+                code_run = match code_run {
+                    0 => run,
+                    open if open == run => 0,
+                    open => open,
+                };
+                prev = Some('`');
+                continue;
+            }
+            if c == '<'
+                && code_run == 0
+                && prev.is_some_and(|p| p.is_alphanumeric() || p == '_')
+                && line[i + 1..].starts_with(|n: char| n.is_ascii_alphabetic())
+            {
+                let name: String = line[i + 1..]
+                    .chars()
+                    .take_while(|n| n.is_ascii_alphanumeric())
+                    .collect();
+                if !HTML_INLINE.contains(&name.as_str()) {
+                    out.push('\\');
+                    changed = true;
+                }
+            }
+            out.push(c);
+            prev = Some(c);
+        }
+    }
+    if changed {
+        out.into()
+    } else {
+        text
+    }
+}
+
+#[cfg(test)]
+mod escape_generic_angles_tests {
+    use super::escape_generic_angles;
+
+    fn esc(s: &str) -> String {
+        escape_generic_angles(s.to_string().into()).to_string()
+    }
+
+    #[test]
+    fn generics_are_escaped_and_html_is_left_alone() {
+        assert_eq!(esc("解释 Vec<u8> 的行为"), "解释 Vec\\<u8> 的行为");
+        assert_eq!(
+            esc("Option<String> 与 Box<dyn Error>"),
+            "Option\\<String> 与 Box\\<dyn Error>"
+        );
+        // 表格里的换行、行首的标签、比较式、行内代码与代码块都不动
+        assert_eq!(esc("| a<br>b |"), "| a<br>b |");
+        assert_eq!(esc("<details>x</details>"), "<details>x</details>");
+        assert_eq!(esc("if a < b && c > d"), "if a < b && c > d");
+        assert_eq!(esc("用 `Vec<u8>` 存"), "用 `Vec<u8>` 存");
+        assert_eq!(
+            esc("```rust\nlet v: Vec<u8>;\n```\nVec<u8>"),
+            "```rust\nlet v: Vec<u8>;\n```\nVec\\<u8>"
+        );
+        assert_eq!(esc("    let v: Vec<u8>;"), "    let v: Vec<u8>;");
+    }
 }
 
 /// 对话正文共用的 Markdown 视图。表格、引用块与分隔线由组件原生解析；
@@ -9749,7 +9383,7 @@ fn markdown_body(
     // 首次解析路径，避免代码块短暂保留上一种模式的颜色。
     let themed_id: SharedString = format!("{id}-{}", if dark { "dark" } else { "light" }).into();
 
-    let view = TextView::markdown(themed_id, text)
+    let view = TextView::markdown(themed_id, escape_generic_angles(text.into()))
         .style(
             TextViewStyle {
                 heading_base_font_size: base.into(),
@@ -9776,8 +9410,11 @@ fn markdown_body(
                     .border_color(code_border)
                     .rounded(code_radius)
                     .px(SPACE_LG)
-                    .py(SPACE_MD),
-            ),
+                    .py(SPACE_MD)
+                    // 段落间距之外再各加 2:代码块与表格上下约 14(spacing 那张表)
+                    .my(zpx(2.)),
+            )
+            .table(StyleRefinement::default().my(zpx(2.))),
         )
         .code_block_actions(|block, _window, cx| {
             let theme = cx.theme();
@@ -9812,12 +9449,11 @@ fn markdown_body(
     crate::markdown_links::with_session_links(view, host, project_path)
 }
 
-/// Thinking 与"已隐藏的系统内容"共用的折叠卡:标题行是 chevron + 标签,收起时接一行斜体摘要
-/// (摘要只在收起时算——隐藏内容动辄几十 KB),展开后由调用方接上正文
-fn fold_card(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    summary_of: &str,
+/// 思考:收起是一行 "Thought"(13px 灰字、右边小箭头,与工具簇同一种样式;时长从消息时间
+/// 算不准,不写),展开后在下面接完整原文(左边一条竖线)
+fn thinking_panel(
+    ix: usize,
+    text: &str,
     expanded: bool,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
@@ -9826,83 +9462,37 @@ fn fold_card(
     v_flex()
         .w_full()
         .min_w_0()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted.opacity(0.45))
-        .child(
-            h_flex()
-                .id(id)
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap(ICON_TEXT_GAP)
-                .px(SPACE_MD)
-                .py(SPACE_SM)
-                .cursor_pointer()
-                .text_size(FONT_MSG_THINKING)
-                .text_color(theme.muted_foreground)
-                .hover(|style| style.text_colored(theme.foreground, FONT_MSG_THINKING))
-                .child(
-                    icon("icons/chevron-right.svg")
-                        .with_size(zpx(11.))
-                        .flex_shrink_0()
-                        .when(expanded, |icon| {
-                            icon.rotate(gpui::Radians(std::f32::consts::FRAC_PI_2))
-                        }),
-                )
-                .child(div().flex_shrink_0().font_medium().child(label.into()))
-                .when(!expanded, |header| {
-                    header.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .italic()
-                            .child(clip_display(&one_line(summary_of, 400), 88)),
-                    )
-                })
-                .on_click(on_toggle),
-        )
+        .items_start()
+        .gap(spacing::LINE_TO_LIST.get())
+        .child(tools::fold_line(
+            ("thinking", ix),
+            tools::THOUGHT_ICON,
+            t("Thought"),
+            None,
+            expanded,
+            on_toggle,
+            cx,
+        ))
+        .when(expanded, |panel| {
+            panel.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(SPACE_MD)
+                    .border_l_2()
+                    .border_color(theme.border)
+                    .whitespace_normal()
+                    .text_size(FONT_MSG_THINKING)
+                    .line_height(relative(1.7))
+                    .text_color(theme.muted_foreground)
+                    .child(text.to_string()),
+            )
+        })
 }
 
-/// Thinking 折叠面板：收起是一行摘要，展开后显示完整原文。
-fn thinking_panel(
-    ix: usize,
-    text: &str,
-    expanded: bool,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Div {
-    let muted = cx.theme().muted_foreground;
-    fold_card(
-        ("thinking", ix),
-        t("Thinking"),
-        text,
-        expanded,
-        on_toggle,
-        cx,
-    )
-    .when(expanded, |panel| {
-        panel.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .pl(zpx(30.))
-                .pr(SPACE_MD)
-                .pb(SPACE_MD)
-                .whitespace_normal()
-                .text_size(FONT_MSG_THINKING)
-                .line_height(relative(1.7))
-                .text_color(muted)
-                .child(text.to_string()),
-        )
-    })
-}
-
-/// 阅读视图里隐藏的系统内容(注入的上下文、hook 输出、桌面端垫在提问前面的状态等):与 Thinking
-/// 同一张折叠卡,收起时"已隐藏 N 条系统内容"加第一条的摘要,展开后逐条显示——与工具调用的输入
-/// 输出同一种段落(前 600 字、复制原文)。`run` 是连着的那一串,至少一条
+/// 阅读视图里隐藏的系统内容(注入的上下文、hook 输出、桌面端垫在提问前面的状态等):与工具簇、
+/// 思考同一行样式,文案照旧——"已隐藏 N 条系统内容"加第一条的摘要;展开后是一张圆角框,逐条
+/// 显示(与工具调用的输入输出同一种段落:前 600 字、复制原文)。`run` 是连着的那一串,至少一条
 fn hidden_panel(
     ix: usize,
     run: &[TranscriptMessage],
@@ -9915,23 +9505,42 @@ fn hidden_panel(
         "{} hidden system messages",
         run.len()
     );
-    let card = fold_card(("hidden", ix), label, &run[0].text, expanded, on_toggle, cx);
-    if !expanded {
-        return card;
-    }
+    let summary: SharedString = clip_display(&one_line(&run[0].text, 400), 88).into();
     let theme = cx.theme();
+    let line = tools::fold_line(
+        ("hidden", ix),
+        tools::HIDDEN_ICON,
+        format!("{label}  {summary}"),
+        None,
+        expanded,
+        on_toggle,
+        cx,
+    );
+    let block = v_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(spacing::LINE_TO_LIST.get())
+        .child(line);
+    if !expanded {
+        return block;
+    }
     let mono = theme.mono_font_family.clone();
-    card.child(
+    let code = crate::theme::accents(theme.mode.is_dark()).code;
+    block.child(
         v_flex()
             .w_full()
             .min_w_0()
-            .border_t_1()
+            .rounded(zpx(10.))
+            .border_1()
             .border_color(theme.border)
+            .overflow_hidden()
+            .bg(code)
             .children(run.iter().enumerate().map(|(n, message)| {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .px(SPACE_MD)
+                    .px(zpx(14.))
                     .py(zpx(10.))
                     .when(n > 0, |item| item.border_t_1().border_color(theme.border))
                     .child(tool_section(
@@ -9948,31 +9557,6 @@ fn hidden_panel(
 
 const TOOL_TEXT_PREVIEW_LIMIT: usize = 600;
 
-fn tool_cluster_heading(
-    calls: &[ToolCallView],
-    arg_cells: usize,
-) -> (SharedString, Option<SharedString>) {
-    match calls {
-        [] => (t("No tool calls").into(), None),
-        [only] => {
-            let arg = (!only.input_preview.trim().is_empty())
-                .then(|| clip_display(&only.input_preview, arg_cells).into());
-            (only.name.clone().into(), arg)
-        }
-        many => {
-            let names = many
-                .iter()
-                .map(|call| call.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            (
-                crate::tf!("{} tool calls", many.len()).into(),
-                Some(clip_display(&names, arg_cells).into()),
-            )
-        }
-    }
-}
-
 fn clip_tool_text(text: &str, limit: usize) -> (String, bool) {
     let mut chars = text.chars();
     let mut shown: String = chars.by_ref().take(limit).collect();
@@ -9981,197 +9565,6 @@ fn clip_tool_text(text: &str, limit: usize) -> (String, bool) {
         shown.push('…');
     }
     (shown, truncated)
-}
-
-/// 工具调用折叠卡：收起显示名称/数量、Unicode 宽度感知的参数摘要和失败数；
-/// 展开显示可用的完整 Input 与成功/失败 Output。正文只展示前 600 字符，
-/// 但复制按钮始终复制完整内容，不使用会抢主阅读区滚轮的嵌套滚动容器。
-fn tool_cluster(
-    ix: usize,
-    calls: &[ToolCallView],
-    arg_cells: usize,
-    expanded: bool,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    workbench: Entity<Workbench>,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
-    let failed = calls.iter().filter(|c| c.is_error).count();
-    // 收起时标题行上也给一个入口——只在这一簇恰好派了一个子会话时(派了几个就展开了挑)
-    let mut children = calls.iter().filter_map(|c| c.child_id.as_deref());
-    let only_child = match (expanded, children.next(), children.next()) {
-        (false, Some(id), None) => Some(id.to_string()),
-        _ => None,
-    };
-    let (head_name, head_arg) = tool_cluster_heading(calls, arg_cells);
-    let mono = theme.mono_font_family.clone();
-    let panel_border = theme.border;
-
-    let mut cluster = v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(panel_border)
-        .bg(theme.muted.opacity(0.35))
-        .child(
-            h_flex()
-                .id(("tool-cluster", ix))
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap(ICON_TEXT_GAP)
-                .px(SPACE_MD)
-                .py(SPACE_SM)
-                .cursor_pointer()
-                .text_size(FONT_MSG_THINKING)
-                .text_color(theme.muted_foreground)
-                .hover(|style| style.text_colored(theme.foreground, FONT_MSG_THINKING))
-                .child(
-                    icon("icons/chevron-right.svg")
-                        .with_size(zpx(11.))
-                        .flex_shrink_0()
-                        .when(expanded, |icon| {
-                            icon.rotate(gpui::Radians(std::f32::consts::FRAC_PI_2))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_medium()
-                        .text_color(theme.foreground)
-                        .child(head_name),
-                )
-                .when_some(head_arg, |header, arg| {
-                    header.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .font_family(mono.clone())
-                            .child(arg),
-                    )
-                })
-                .child(div().flex_1())
-                .when_some(only_child, |header, child| {
-                    header.child(open_child_button(
-                        ("tool-open-child", ix),
-                        child,
-                        workbench.clone(),
-                        false,
-                        theme,
-                    ))
-                })
-                .when(failed > 0, |header| {
-                    header.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(zpx(7.))
-                            .rounded(RADIUS_BADGE)
-                            .text_size(FONT_LABEL)
-                            .text_color(theme.danger)
-                            .bg(theme.danger.opacity(0.12))
-                            .child(crate::tf!("{} failed", failed)),
-                    )
-                })
-                .on_click(on_toggle),
-        );
-
-    if expanded {
-        let mut items = v_flex()
-            .w_full()
-            .min_w_0()
-            .border_t_1()
-            .border_color(panel_border);
-        for (call_ix, call) in calls.iter().enumerate() {
-            let mut item = v_flex()
-                .w_full()
-                .min_w_0()
-                .px(SPACE_MD)
-                .py(zpx(10.))
-                .gap(zpx(6.))
-                .when(call_ix > 0, |item| {
-                    item.border_t_1().border_color(panel_border)
-                });
-
-            if calls.len() > 1 {
-                item = item.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(zpx(7.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(FONT_MSG_THINKING)
-                                .font_medium()
-                                .text_color(if call.is_error {
-                                    theme.danger
-                                } else {
-                                    theme.foreground
-                                })
-                                .child(call.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(FONT_MSG_THINKING)
-                                .font_family(mono.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(clip_display(&call.input_preview, arg_cells)),
-                        ),
-                );
-            }
-
-            if let Some(id) = call.child_id.clone() {
-                item = item.child(h_flex().child(open_child_button(
-                    SharedString::from(format!("tool-open-child-{ix}-{call_ix}")),
-                    id,
-                    workbench.clone(),
-                    true,
-                    theme,
-                )));
-            }
-
-            let input = call.input.as_deref().and_then(non_blank_tool_text);
-            if let Some(input) = input {
-                item = item.child(tool_section(
-                    format!("tool-copy-{ix}-{call_ix}-input").into(),
-                    t("Input"),
-                    input,
-                    false,
-                    mono.clone(),
-                    cx,
-                ));
-            } else if let Some(input_preview) = non_blank_tool_text(&call.input_preview) {
-                item = item.child(tool_section(
-                    format!("tool-copy-{ix}-{call_ix}-input-preview").into(),
-                    t("Input preview"),
-                    input_preview,
-                    false,
-                    mono.clone(),
-                    cx,
-                ));
-            }
-
-            if let Some(output) = call.output.as_deref().and_then(non_blank_tool_text) {
-                item = item.child(tool_section(
-                    format!("tool-copy-{ix}-{call_ix}-output").into(),
-                    t("Output"),
-                    output,
-                    call.is_error,
-                    mono.clone(),
-                    cx,
-                ));
-            }
-
-            items = items.child(item);
-        }
-        cluster = cluster.child(items);
-    }
-    cluster
 }
 
 /// 空白只参与“是否有内容”的判断；展示与复制必须保留工具原始输出的边界空白。
@@ -10325,14 +9718,15 @@ pub(crate) fn file_tally(n: i64) -> String {
     crate::tp!("{} file", "{} files", n)
 }
 
-/// "N nested sessions"(会话行的子会话数提示、Clean up 的树、Data 页已隐藏的会话)
+/// "N nested sessions"(Data 页已隐藏的那一组的说明;会话行与清理行的 "↳ N" 各有自己的提示)
 pub(crate) fn nested_tally(n: i64) -> String {
     crate::tp!("{} nested session", "{} nested sessions", n)
 }
 
 /// 远程会话的 @host 徽章:填充胶囊但用 primary 淡底 + primary 字,与紧邻的 muted
-/// 项目胶囊拉开(描边版、muted 填充版都试过,用户否决 2026-09-03)。列表行与 ⌘K
-/// 结果行共用;详情页的描边版是有意的第三种
+/// 项目胶囊拉开(描边版、muted 填充版都试过,用户否决 2026-09-03)。现在只有 ⌘K 结果行用:
+/// 三页列表行的 @host 2026-12-19 起是元信息行里的纯文字(`row_meta_tag`);详情页的描边版是
+/// 有意的另一种
 fn host_badge(host: &str, theme: &gpui_component::Theme) -> impl IntoElement {
     badge(
         format!("@{host}"),
@@ -10350,7 +9744,7 @@ fn badge(name: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElement 
         .bg(bg)
         .text_color(fg)
         .font_medium()
-        .child(div().truncate().child(name.into()))
+        .child(div().truncated_text(name.into(), FONT_LABEL, shell::LIST_WIDTH))
 }
 
 /// outline 变体(model/source 用):透明底,边框与文字同色
@@ -10364,12 +9758,115 @@ fn outline_badge(name: impl Into<SharedString>, color: Hsla) -> impl IntoElement
         .border_color(color)
         .text_color(color)
         .font_medium()
-        .child(div().truncate().child(name.into()))
+        .child(div().truncated_text(name.into(), FONT_LABEL, shell::LIST_WIDTH))
 }
 
-/// 记忆流与 Skills 列表的行盒(逐项照会话行:ListItem 自带 px_3 / py_1(12 / 4)再套行内容的
-/// SPACE_XS / SPACE_SM(4 / 8),高亮面 mx = SPACE_SM——这里没有 ListItem,两层加成一层写死同样
-/// 的数);选中 `list_active`、悬停 `list_hover`,内容由调用方给
+// ---- 列表行(会话、记忆、技能三页共用一套数:用户 2026-12-19 定记忆、技能行向会话行看齐) ----
+
+/// 行内容的左右内边距:会话行原是 ListItem 自带的 px_3(10.5)再加 SPACE_XS
+fn row_pad_x() -> Pixels {
+    zpx(10.5) + SPACE_XS.get()
+}
+
+/// 行内容的上下内边距:ListItem 的 py_1(3.5)再加 SPACE_SM
+fn row_pad_y() -> Pixels {
+    zpx(3.5) + SPACE_SM.get()
+}
+
+/// 标题行与元信息行之间(技能行的说明夹在中间,同一个间距)
+const ROW_GAP: Zpx = SPACE_XS;
+/// 元信息行里的品牌图(技能的归属图标同尺寸)
+const ROW_BRAND: Zpx = Zpx(14.);
+
+/// 行标题:13 medium 正文色,单行按可用宽度截断(`max` 给 truncate_cjk 数标点用),悬停看全名
+fn row_title(
+    id: impl Into<ElementId>,
+    title: &str,
+    max: Zpx,
+    theme: &gpui_component::Theme,
+) -> Stateful<Div> {
+    let full: SharedString = title.to_string().into();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate_cjk(title, FONT_ROW_TITLE, max)
+        .text_size(FONT_ROW_TITLE)
+        .font_medium()
+        .text_color(theme.foreground)
+        .child(full.clone())
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+        })
+}
+
+/// 元信息行:11 muted,各项之间 ICON_TEXT_GAP。附加信息(记忆的 session memory、@host,技能的
+/// 拷贝数、differs 这类)都是这一行里的纯文字,不套底
+fn row_meta(theme: &gpui_component::Theme) -> Div {
+    h_flex()
+        .gap(ICON_TEXT_GAP)
+        .text_size(FONT_LABEL)
+        .text_color(theme.muted_foreground)
+}
+
+/// 元信息行里一段可收窄的文字(项目名这类,放不下先截它)
+fn row_meta_text(text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .flex_shrink(1.)
+        .truncated_text(text.into(), FONT_LABEL, shell::LIST_WIDTH)
+}
+
+/// 元信息行里一段不收窄的短文字(session memory、2 copies 这类)
+fn row_meta_tag(text: impl Into<SharedString>) -> Div {
+    div().flex_shrink_0().child(text.into())
+}
+
+/// 元信息行右端的时间(`label` 由调用方按分组算好:`list_time`),悬停看精确时间(悬停时才格式化)
+fn row_time(id: impl Into<ElementId>, ts: i64, label: impl Into<SharedString>) -> AnyElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .child(label.into())
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(abs_date(ts)).build(window, cx)
+        })
+        .into_any_element()
+}
+
+/// 会话行子会话数的提示
+fn sub_session_tally(n: i64) -> String {
+    crate::tp!("{} sub-session", "{} sub-sessions", n)
+}
+
+/// 元信息行里的子会话数 "↳ N"(corner-down-right 11 + 数字,间距 3;会话行与清理行共用)。两处数的
+/// 含义不同(会话行是有几条子会话,清理行是会一起清理几条),悬停的话由调用方给,悬停时才拼
+fn nested_count(id: impl Into<ElementId>, n: i64, tip: fn(i64) -> String) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .gap(zpx(3.))
+        .child(icon("icons/corner-down-right.svg").with_size(zpx(11.)))
+        .child(n.to_string())
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip(n)).build(window, cx))
+}
+
+/// 行标题后的置顶标记(13,primary;会话行与清理行共用)
+fn pin_mark(theme: &gpui_component::Theme) -> impl IntoElement {
+    icon("icons/pin-filled.svg")
+        .with_size(zpx(13.))
+        .text_color(theme.primary)
+}
+
+/// 行标题后的收藏标记(13,收藏黄;会话行与清理行共用)
+fn star_mark() -> impl IntoElement {
+    icon("icons/star-filled.svg")
+        .with_size(zpx(13.))
+        .text_color(rgb(crate::theme::STAR_YELLOW))
+}
+
+/// 记忆流与 Skills 列表的行盒:会话行同一组数(行内容内边距 `row_pad_x` / `row_pad_y`、
+/// 行距 `ROW_GAP`,高亮面左右缩进 SPACE_SM——会话行那里是 ListItem 的 mx,这里没有
+/// ListItem,外面套一层);选中 `list_active`、悬停窄栏那档灰(`sidebar`),内容由调用方给
 fn library_row(
     id: impl Into<ElementId>,
     selected: bool,
@@ -10386,52 +9883,16 @@ fn library_row(
                 .w_full()
                 .min_w_0()
                 .rounded(theme.radius)
-                .px(SPACE_MD + SPACE_XS)
-                .py(SPACE_XS + SPACE_SM)
-                .gap(SPACE_XS)
+                .px(row_pad_x())
+                .py(row_pad_y())
+                .gap(ROW_GAP)
                 .cursor_pointer()
                 .when(selected, |row| row.bg(theme.list_active))
-                .when(!selected, |row| {
-                    row.hover(|style| style.bg(theme.list_hover))
-                })
+                // 中间这列的悬停底与窄栏同一档灰(用户 2026-12-18)
+                .when(!selected, |row| row.hover(|style| style.bg(theme.sidebar)))
                 .on_click(on_click)
                 .children(children),
         )
-        .into_any_element()
-}
-
-/// 行盒里的标题:Body 14 medium 一行,按显示宽度截断,悬停看全名
-fn library_row_title(
-    id: impl Into<ElementId>,
-    title: &str,
-    theme: &gpui_component::Theme,
-) -> AnyElement {
-    let full: SharedString = title.to_string().into();
-    div()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_size(FONT_BODY)
-        .font_medium()
-        .text_color(theme.foreground)
-        .child(clip_display(title, SESSION_TITLE_MAX_WIDTH))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
-        })
-        .into_any_element()
-}
-
-/// 行盒元信息行右端的时间:智能时间,悬停看精确时间(悬停时才格式化)
-fn library_row_time(id: impl Into<ElementId>, ts: i64) -> AnyElement {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .child(smart_time(ts))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(abs_date(ts)).build(window, cx)
-        })
         .into_any_element()
 }
 
@@ -10446,6 +9907,7 @@ fn library_list(
         .flex_1()
         .min_h_0()
         .w_full()
+        .mb(LIST_BOTTOM_GAP)
         .relative()
         .child(
             gpui::list(state.clone(), move |ix, _window, cx| {
@@ -10479,69 +9941,41 @@ fn replace_list_rows(state: &gpui::ListState, old_len: usize, new_len: usize, to
     }
 }
 
-/// 阅读面头部右端的 Reveal / Copy path,与路径、更新时间两行元信息(记忆与 Skills 阅读面
-/// 共用;两页从不同时渲染,元素 id 共用一套)
-fn file_reader_parts(path: &str, updated_at: i64) -> (Vec<AnyElement>, Vec<AnyElement>) {
+/// 记忆与 Skills 阅读面的"更多"(贴着标题,照会话头部:拷贝路径与在 Finder 中显示都在里面,
+/// 用户 2026-12-19 定三页头部同一个次序),与右边栏里的路径、更新时间两行。两页从不同时渲染,
+/// 元素 id 共用一套
+fn file_reader_parts(path: &str, updated_at: i64) -> (AnyElement, Vec<side::SideRow>) {
     let reveal_path = path.to_string();
     let copy_path = path.to_string();
-    let updated: SharedString = crate::tf!("Updated {}", smart_time(updated_at)).into();
-    let actions = vec![
-        Button::new("reader-reveal")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/folder.svg").with_size(zpx(16.)))
-            .tooltip(reveal_in_fm())
-            .on_click(move |_, _, _| {
-                terminal::reveal_in_file_manager(&reveal_path);
-            })
-            .into_any_element(),
-        Button::new("reader-copy-path")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/copy.svg").with_size(zpx(16.)))
-            .tooltip(t("Copy path"))
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
-            })
-            .into_any_element(),
-    ];
-    let meta_rows = vec![
-        h_flex()
-            .min_w_0()
-            .gap(ICON_TEXT_GAP)
-            .child(
-                icon("icons/file-text.svg")
-                    .with_size(zpx(12.))
-                    .flex_shrink_0(),
-            )
-            .child(div().min_w_0().truncate().child(tilde_path(path)))
-            .into_any_element(),
-        h_flex()
-            .min_w_0()
-            .gap(ICON_TEXT_GAP)
-            .items_center()
-            .child(
-                icon("icons/calendar.svg")
-                    .with_size(zpx(12.))
-                    .flex_shrink_0(),
-            )
-            .child(
-                div()
-                    .id("reader-updated")
-                    .min_w_0()
-                    .truncate()
-                    .child(updated)
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(crate::tf!(
-                            "Updated {}",
-                            abs_date(updated_at)
-                        ))
-                        .build(window, cx)
-                    }),
-            )
-            .into_any_element(),
-    ];
-    (actions, meta_rows)
+    let more = Button::new("reader-more")
+        .ghost()
+        .rounded(RADIUS_BUTTON)
+        .icon(icon("icons/more-horizontal.svg").with_size(zpx(16.)))
+        .dropdown_menu(move |menu, _, _| {
+            let copy_path = copy_path.clone();
+            let reveal_path = reveal_path.clone();
+            // 与会话"更多"同一个次序:拷贝路径在前,在 Finder 中显示在后
+            menu.min_w(zpx(210.))
+                .item(
+                    PopupMenuItem::new(format!(" {}", t("Copy path")))
+                        .icon(icon("icons/copy.svg").with_size(zpx(15.)))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(format!(" {}", reveal_in_fm()))
+                        .icon(icon("icons/folder.svg").with_size(zpx(15.)))
+                        .on_click(move |_, _, _| {
+                            terminal::reveal_in_file_manager(&reveal_path);
+                        }),
+                )
+        })
+        .anchor(Anchor::TopLeft)
+        .into_any_element();
+    // 路径与更新时间进右边栏(2026-12-17)
+    let rows = vec![side::file_row(path), side::updated_row(updated_at)];
+    (more, rows)
 }
 
 /// 记忆与 Skills 页右侧没有选中项时:列表还在读就转圈,读完是空的就给空态卡
@@ -10577,314 +10011,167 @@ fn reader_loading() -> AnyElement {
         .into_any_element()
 }
 
-/// 记忆与 Skills 的阅读面:详情页同款头部 + popover 底的正文,720 阅读宽居中,与详情正文
-/// 同一组数(24px 阅读轴,上留 16、下留 24)
-fn reader_pane(
+/// 记忆与 Skills 阅读面的正文(头部与右边栏由 `reader_frame` 包):680 阅读宽居中,与详情
+/// 正文同一组数(24px 阅读轴,上留 16、下留 24)
+fn reader_body(
     id: &'static str,
-    header: impl IntoElement,
     content: impl IntoElement,
     theme: &gpui_component::Theme,
 ) -> AnyElement {
-    v_flex()
+    div()
+        .id(id)
         .flex_1()
-        .min_w_0()
-        .h_full()
+        .min_h_0()
+        .overflow_y_scroll()
         .bg(theme.background)
-        .child(header)
+        .px(SPACE_XXL)
+        .pt(spacing::TOP.get())
+        .pb(SPACE_XXL)
         .child(
             div()
-                .id(id)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .bg(theme.popover)
-                .px(SPACE_XXL)
-                .pt(SPACE_LG)
-                .pb(SPACE_XXL)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(div().w_full().max_w(READER_MAX_WIDTH).child(content)),
-                ),
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(READER_MAX_WIDTH).child(content)),
         )
         .into_any_element()
 }
 
-/// 列表流里的分组头(会话流的时间分割线、记忆流的项目组头共用):Label 11 medium
-/// muted 的标签 + 右侧低对比度 hairline,32px 高、px 12
-fn section_header_row(label: impl Into<SharedString>, theme: &gpui_component::Theme) -> Div {
+/// 对话开头的标记:两侧细线、中间 "Start of conversation · 开始时间"(Label 11 muted),
+/// 阅读宽内居中,与下面第一条隔 20
+fn conversation_start_marker(started_at: i64, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let label: SharedString = if started_at > 0 {
+        format!(
+            "{} · {}",
+            t("Start of conversation"),
+            crate::format::day_time_labeled(started_at)
+        )
+        .into()
+    } else {
+        t("Start of conversation").into()
+    };
     h_flex()
-        .h(zpx(32.))
+        .w_full()
+        .max_w(READER_MAX_WIDTH)
+        .mb(zpx(20.))
+        .gap(zpx(10.))
+        .items_center()
+        .text_size(FONT_LABEL)
+        .text_color(theme.muted_foreground)
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+        .child(div().flex_shrink_0().child(label))
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+}
+
+/// 分组头的上留白:第一组 8,其余 18(用户 2026-12-18 定)
+const SECTION_FIRST_TOP: Zpx = Zpx(8.);
+const SECTION_TOP: Zpx = Zpx(18.);
+/// 分组头左右内缩:与行里标题文字的左缘、时间的右缘对齐 = 行外边距 8 + ListItem 自带的
+/// px_3(0.75rem = 10.5)+ 行内容的 4
+const SECTION_INSET: Zpx = Zpx(8. + 10.5 + 4.);
+const SECTION_HOVER_GROUP: &str = "section-header";
+
+/// 列表流里的分组头(会话流的时间分割线、记忆流的组头共用;用户 2026-12-18 定):Label 11
+/// medium muted 的标签 + 隔 10 一条 1px 细线(分隔线那档)拉到右端。悬停这一行时标签变正文色、
+/// 右端出现这一组的条数(11 regular muted,细线在数字前 10 收住);不悬停时数字不占位。
+/// 上留白 `top`(第一组 8、其余 18),下 4。
+///
+/// 悬停不改布局:数字一直绝对定位在右端,平时不透明度 0;悬停时显出来,并铺上面板底色把它
+/// 左边 10 与身下那段细线盖住。用 hover 切 display 会让布局在 prepaint 与 paint 之间变了,
+/// gpui 直接 panic("must call prepaint before paint",2026-12-18 实机踩到)。文字颜色在
+/// 排版时就定了,而组悬停(group_hover)在排版时还不知道:所以标签变色用这一行自己的
+/// `.hover()`(悬停状态跨帧记着,排版时读得到),数字的显隐用画的时候才生效的不透明度与底色
+fn section_header_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    count: usize,
+    top: Zpx,
+    theme: &gpui_component::Theme,
+) -> Stateful<Div> {
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let panel = theme.colors.list;
+    h_flex()
+        .id(id)
+        .group(SECTION_HOVER_GROUP)
+        .hover(move |s| s.text_color(fg))
+        .relative()
         .w_full()
         .items_center()
-        .gap(SPACE_SM)
-        .px(SPACE_MD)
-        .pt(SPACE_XS)
+        .gap(zpx(10.))
+        .px(SECTION_INSET)
+        .pt(top)
+        .pb(zpx(4.))
         .text_size(FONT_LABEL)
-        .font_medium()
-        .text_color(theme.muted_foreground)
-        .child(div().flex_shrink_0().child(label.into()))
-        .child(div().h(px(1.)).flex_1().bg(theme.border.opacity(0.72)))
+        .text_color(muted)
+        .child(div().flex_shrink_0().font_medium().child(label.into()))
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+        .child(
+            div()
+                .absolute()
+                .right(SECTION_INSET)
+                .top(top)
+                .bottom(zpx(4.))
+                .flex()
+                .items_center()
+                .pl(zpx(10.))
+                .text_color(muted)
+                .opacity(0.)
+                .group_hover(SECTION_HOVER_GROUP, move |s| s.opacity(1.).bg(panel))
+                .child(count.to_string()),
+        )
 }
 
-/// 阅读面头部上下文行里的项目胶囊(会话详情与记忆阅读面共用):有路径就可点、在
-/// 文件管理器里打开;没有(Unknown project)就是静态胶囊
-fn project_badge(
-    id: &'static str,
-    path: &str,
-    label: impl Into<SharedString>,
-    theme: &gpui_component::Theme,
-) -> AnyElement {
-    let badge = badge(label, theme.muted, theme.muted_foreground);
-    // 包装层也要能收缩,徽章自己的省略号才轮得到出场(头部右侧按钮多、栏窄时)
-    if path.is_empty() {
-        return div().min_w_0().child(badge).into_any_element();
-    }
-    let path = path.to_string();
-    div()
-        .id(id)
-        .min_w_0()
-        .cursor_pointer()
-        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(show_in_fm()).build(window, cx))
-        .on_click(move |_, _, _| terminal::open_in_file_manager(&path))
-        .child(badge)
+/// Resume 按钮的外壳:深浅两种模式都是浅底(用户 2026-12-17),高 28、圆角 6。边框画在最上面
+/// 一层、不占位,两段的点击区就是整整 28 高。gpui 的 `overflow_hidden` 只按矩形裁、不认圆角,
+/// 所以贴着外沿的段要自己圆外侧的角,不然段的底色(悬停时最明显)会把外壳的圆角填方
+fn resume_shell(children: Vec<AnyElement>, theme: &gpui_component::Theme) -> AnyElement {
+    let accents = crate::theme::accents(theme.mode.is_dark());
+    h_flex()
+        .relative()
+        .h(zpx(28.))
+        .ml(SPACE_XS)
+        .flex_shrink_0()
+        .items_center()
+        .rounded(RADIUS_BUTTON)
+        .bg(accents.resume)
+        .text_color(accents.resume_fg)
+        .overflow_hidden()
+        .children(children)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(RADIUS_BUTTON)
+                .border_1()
+                .border_color(accents.resume_border),
+        )
         .into_any_element()
 }
 
-/// 阅读面头部的骨架(会话详情与记忆阅读面共用):44px 上下文行(左 `lead`:Label muted
-/// 的品牌图 + agent + 归属;右 `actions`)→ 可换行的 22px 标题(整题挂 tooltip)→
-/// Label 的元信息行。不挂 `window_control_area(Drag)`:它只在 Windows 上起作用,而 Windows 用的是系统
-/// 标题栏,挂上只会在下面多出一块拖窗区、吞掉里面按钮的点击(gpui 只要鼠标下有拖拽区就回 HTCAPTION,#65);
-/// macOS / Linux 的后端本来就不理它
-fn detail_header_frame(
+/// Resume 按钮里只有图标的一段:32 宽、整高(点击区不小于 28×28),说明在 tooltip
+fn resume_segment(
     id: &'static str,
-    lead: Vec<AnyElement>,
-    actions: Vec<AnyElement>,
-    title: SharedString,
-    meta_rows: Vec<AnyElement>,
-    theme: &gpui_component::Theme,
+    glyph: AnyElement,
+    tooltip: SharedString,
+    cx: &App,
 ) -> Stateful<Div> {
-    let title_tooltip = title.clone();
-    v_flex()
-        .id(id)
-        .flex_shrink_0()
-        .px(SPACE_XXL)
-        .pb(SPACE_SM)
-        .border_b_1()
-        .border_color(theme.border)
-        .child(
-            h_flex()
-                .w_full()
-                .h(WINDOW_TITLEBAR_HEIGHT)
-                .items_center()
-                .justify_between()
-                .gap(SPACE_MD)
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        // 放不下时裁掉,别画到右侧按钮底下(放大档位下窄栏常见)
-                        .overflow_hidden()
-                        .gap(ICON_TEXT_GAP)
-                        .items_center()
-                        .text_size(FONT_LABEL)
-                        .text_color(theme.muted_foreground)
-                        .children(lead),
-                )
-                .child(h_flex().flex_shrink_0().gap(SPACE_XS).children(actions)),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_h(WINDOW_TITLEBAR_HEIGHT)
-                .min_w_0()
-                .py(SPACE_SM)
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .id((ElementId::from(id), "title"))
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(FONT_TITLE)
-                        .line_height(relative(1.15))
-                        .font_semibold()
-                        .child(title)
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(title_tooltip.clone())
-                                .build(window, cx)
-                        }),
-                ),
-        )
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .pt(SPACE_SM)
-                .gap(SPACE_SM)
-                .text_size(FONT_LABEL)
-                .text_color(theme.muted_foreground)
-                .children(meta_rows),
-        )
-}
-
-/// 底部工具条按钮的边长:比导航行(32)小一档
-const FOOTER_BTN: Zpx = Zpx(28.);
-
-/// 底部工具条的最小宽度:左内边距 + 四颗(三页 + 清理)+ Settings + 按钮间距 + 两组之间
-/// 至少一个 SPACE_SM + 右内边距。100% 档约 177,侧栏 224 绰绰有余;放大后侧栏收窄时
-/// 以它为下限(`Workbench::columns`)
-fn sidebar_footer_width() -> Pixels {
-    FOOTER_LEAD_INSET + FOOTER_BTN * 6. + zpx(2.) * 4. + SPACE_SM + SIDEBAR_EDGE
-}
-/// 工具条左内边距 = 26.75(侧栏中轴,红绿灯红灯中心)− 14(按钮半宽),工具条贴着侧栏左缘、
-/// 没有容器边距:最左那颗图标的中心压在与导航行行首同一条轴上(用户 2026-09-21)
-const FOOTER_LEAD_INSET: Zpx = axis_inset(FOOTER_BTN, Zpx(0.));
-/// 侧栏底部状态行的行首槽位(`lead_slot`):转圈、出错图标都是这么宽,"Live updates off" 的
-/// 圆点在里面居中
-const STATUS_LEAD: Zpx = Zpx(12.);
-/// 状态行左内边距:行首框中心压在侧栏中轴上,与上面的导航行、下面的工具条同一条线
-const STATUS_LEAD_INSET: Zpx = axis_inset(STATUS_LEAD, Zpx(0.));
-
-/// 底部工具条的图标按钮(Zed 状态栏 / Xcode 导航条同款图标条,不带盒子):透明底、
-/// hover 才出色;`active`(当前页 / 清理模式)用侧栏行的选中色做圆角底 + 选中前景,
-/// 与导航行的选中态同一套语言。14px 图标由容器 text_color 着色
-fn sidebar_tool_btn(
-    id: &'static str,
-    tooltip: &'static str,
-    active: bool,
-    glyph: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &Context<Workbench>,
-) -> Stateful<Div> {
-    let theme = cx.theme();
+    let accents = crate::theme::accents(cx.theme().mode.is_dark());
     div()
         .id(id)
-        .size(FOOTER_BTN)
+        .w(zpx(32.))
+        .h_full()
         .flex_shrink_0()
-        .rounded(RADIUS_BUTTON)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .when(active, |el| {
-            el.bg(theme.sidebar_accent)
-                .text_color(theme.sidebar_accent_foreground)
+        .hover(|s| s.bg(accents.resume_hover))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
         })
-        .when(!active, |el| {
-            el.text_color(theme.muted_foreground)
-                .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
-                .active(|s| s.bg(theme.secondary_active))
-        })
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx))
-        .on_click(on_click)
-        .child(icon(glyph).with_size(zpx(14.)))
-}
-
-/// Things 风源列表行:图标 + 文字 + 计数,6px 圆角选中胶囊
-#[allow(clippy::too_many_arguments)]
-fn sidebar_row(
-    id: impl Into<ElementId>,
-    lead: RowLead,
-    label: impl Into<SharedString>,
-    count: Option<i64>,
-    active: bool,
-    level: RowLevel,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &Context<Workbench>,
-) -> Stateful<Div> {
-    let theme = cx.theme();
-    let sub = level == RowLevel::Sub;
-    div()
-        .id(id)
-        .h(if sub { ROW_HEIGHT_SUB } else { ROW_HEIGHT })
-        .flex_shrink_0()
-        // 分组项整行右移一档表达从属:行首因此落在轴右侧 SUB_INDENT 处,
-        // 压轴的是主导航与组头,不是这里
-        .pl(if sub {
-            LEAD_INSET + SUB_INDENT
-        } else {
-            LEAD_INSET.get()
-        })
-        .pr(SIDEBAR_EDGE)
-        .rounded(theme.radius)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .when(active, |s| {
-            s.bg(theme.sidebar_accent)
-                .text_color(theme.sidebar_accent_foreground)
-        })
-        .when(!active, |s| {
-            s.text_color(theme.sidebar_foreground)
-                .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
-                .active(|s| s.bg(theme.sidebar_accent))
-        })
-        .on_click(on_click)
-        .child(
-            h_flex()
-                .w_full()
-                .gap(ICON_TEXT_GAP)
-                .child(
-                    // 定宽槽位保证文字起点统一;内部居中,使小图标的中心也落在
-                    // LEAD_AXIS 上(左对齐会让 14/15px 图标的中心偏离轴 1.5~2pt)
-                    lead_slot(
-                        LEAD_BOX,
-                        match lead {
-                            // 线条图标比实心品牌图视觉轻,给它小一档才平衡
-                            RowLead::Icon(ic) => ic
-                                .with_size(if sub { zpx(14.) } else { NAV_ICON.get() })
-                                .text_color(if active {
-                                    theme.sidebar_accent_foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .into_any_element(),
-                            // 品牌图不着色:img 走 AssetSource 取内嵌 PNG,原色渲染
-                            // (侧栏单色化试过,用户否决——保持彩色)
-                            RowLead::Brand(path) => img(path).size(LEAD_BOX).into_any_element(),
-                        },
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(if sub { FONT_CAPTION } else { FONT_BODY })
-                        .truncate()
-                        .child(label.into()),
-                )
-                .when_some(count, |this, n| {
-                    // 与 Session locations 面板同款胶囊。底色随行态切换而不是
-                    // 固定 muted:常态行底是 sidebar,用 accent 衬;选中行底本身
-                    // 就是 accent,退回 sidebar 材质反衬。固定 muted 会在浅色
-                    // 常态(#E8E8E5 vs #EDEDEA)和深色选中(#323230 vs #343432)
-                    // 两处糊进背景里
-                    let bg = if active {
-                        theme.sidebar
-                    } else {
-                        theme.sidebar_accent
-                    };
-                    this.child(div().flex_shrink_0().text_size(FONT_LABEL).child(badge(
-                        n.to_string(),
-                        bg,
-                        theme.muted_foreground,
-                    )))
-                }),
-        )
-}
-
-/// Open In 记忆的落盘形态(prefs 表 `open_in`,id 字符串在加载时对回
-/// 本机已装终端,残值静默丢弃)
-#[derive(serde::Serialize, serde::Deserialize)]
-struct OpenInPrefs {
-    #[serde(default)]
-    agents: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    last: Option<String>,
+        .child(glyph)
 }
 
 /// Open In 的目标图标:内嵌品牌覆盖(见 TerminalApp::brand_icon)→
@@ -10894,10 +10181,12 @@ fn open_in_icon(
     term: Option<terminal::TerminalApp>,
     icon_path: Option<&PathBuf>,
     fallback: Icon,
+    size: impl Into<Pixels>,
 ) -> AnyElement {
+    let size: Pixels = size.into();
     match (term.and_then(|t| t.brand_icon()), icon_path) {
-        (Some(b), _) => img(b).size(zpx(16.)).into_any_element(),
-        (None, Some(p)) => img(p.clone()).size(zpx(16.)).into_any_element(),
+        (Some(b), _) => img(b).size(size).into_any_element(),
+        (None, Some(p)) => img(p.clone()).size(size).into_any_element(),
         (None, None) => fallback.into_any_element(),
     }
 }
@@ -10940,6 +10229,8 @@ impl Render for Workbench {
         self.sync_zoom(window);
         self.viewport_width = window.viewport_size().width;
         self.refresh_session_group_date(cx);
+        self.sync_home(cx);
+        self.sync_year_review(cx);
         self.restore_pending_list_selection(window, cx);
         let theme = cx.theme();
         div()
@@ -10947,6 +10238,15 @@ impl Render for Workbench {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // esc 先收浮在正文上的右栏,再退 My prompts 视图(图片放大与弹窗各自先接)
+                if event.keystroke.key == "escape"
+                    && !window.has_active_dialog(cx)
+                    && this.detail.as_ref().is_none_or(|d| d.zoom.is_none())
+                    && (this.close_side_overlay(cx) || this.close_prompts_view(cx))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && this.cleanup.open
                     && !window.has_active_dialog(cx)
@@ -10961,8 +10261,22 @@ impl Render for Workbench {
                 }
             }))
             .on_action(cx.listener(Self::toggle_search))
+            .on_action(cx.listener(|this, _: &ShowSessions, window, cx| {
+                this.show_rail_item(RailItem(Page::Sessions), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowMemory, window, cx| {
+                this.show_rail_item(RailItem(Page::Memory), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSkills, window, cx| {
+                this.show_rail_item(RailItem(Page::Skills), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowInsights, window, cx| {
+                this.show_rail_item(RailItem(Page::Insights), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRail, _window, cx| this.toggle_rail(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSide, _window, cx| this.toggle_side(cx)))
             .on_action(cx.listener(|this, _: &RefreshSessions, window, cx| {
-                this.refresh_sessions(window, cx)
+                this.refresh_current_page(window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _window, cx| this.open_settings(cx)))
             .on_action(cx.listener(|this, _: &OpenUpdates, _window, cx| this.open_updates(cx)))
@@ -10977,25 +10291,7 @@ impl Render for Workbench {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(
-                h_flex()
-                    .size_full()
-                    .child(self.render_sidebar(window, cx))
-                    // Insights / Memory 是整页目的地:替换中栏+右栏,侧栏导航保持在场
-                    .map(|this| {
-                        if self.cleanup.open {
-                            return this.child(self.render_cleanup(window, cx));
-                        }
-                        match self.page {
-                            Page::Memory => this.child(self.render_memory(cx)),
-                            Page::Skills => this.child(self.render_skills(cx)),
-                            Page::Insights => this.child(self.render_insights(cx)),
-                            Page::Sessions => this
-                                .child(self.render_session_list(cx))
-                                .child(self.render_detail(window, cx)),
-                        }
-                    }),
-            )
+            .child(self.render_shell(window, cx))
             .child(self.render_image_zoom(window, cx))
             .children(overlay_layers(window, cx))
     }

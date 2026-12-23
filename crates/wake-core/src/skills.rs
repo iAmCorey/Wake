@@ -365,6 +365,8 @@ fn user_dirs(agent: AgentId) -> Option<UserDirs> {
         // HERMES_HOME 与各 profile 各一个
         | AgentId::Hermes
         | AgentId::Openclaw
+        // `~/.factory/skills`(FACTORY_HOME_OVERRIDE 挪的是整个家目录,跟着 home 走)
+        | AgentId::Droid
         // Finch 的用户级 skill 在 `~/.finch/skills`(手装的与小程序带的都在这里)
         | AgentId::Finch => FromHome("skills"),
         // 每个工作区一个
@@ -386,6 +388,8 @@ fn user_dirs(agent: AgentId) -> Option<UserDirs> {
         // 同样);它还读 `skill/` 单数与 `~/.mimocode`,常用的是这一处
         AgentId::MimoCode => Fixed(Base::Config, &["mimocode/skills"]),
         AgentId::Devin => Fixed(Base::AppConfig, &["devin/skills"]),
+        // Alma 文档写的个人 skill 目录,三个平台都在家目录的 .config 下(不跟 XDG_CONFIG_HOME)
+        AgentId::Alma => Fixed(Base::Home, &[".config/alma/skills"]),
         // 豆包工作:没核实过它读哪个 skill 目录
         AgentId::Kimi | AgentId::GrokBot | AgentId::Workbuddy | AgentId::DoubaoWork => return None,
     })
@@ -414,6 +418,10 @@ fn project_dirs(agent: AgentId) -> &'static [&'static str] {
         AgentId::Devin => &[".devin/skills"],
         AgentId::Kilo => &[".kilo/skills"],
         AgentId::MimoCode => &[".mimocode/skills"],
+        // 工作区里的 `.alma/skills`,工作区打开时 Alma 自动加载
+        AgentId::Alma => &[".alma/skills"],
+        // 子目录里的 `<区域>/.factory/skills` 要等 Droid 看过那一块才加载,只列项目根这一处
+        AgentId::Droid => &[".factory/skills"],
         AgentId::Finch => &[".finch/skills"],
         AgentId::Openclaw
         | AgentId::CraftAgents
@@ -426,9 +434,10 @@ fn project_dirs(agent: AgentId) -> &'static [&'static str] {
 }
 
 /// 这家的 skill 文件夹是分类目录布局:没有 SKILL.md 的条目是一个分类,往下找(Hermes 的
-/// `<分类>/<skill>/SKILL.md`,它自己按 os.walk 发现;mlops 下还有一层)
+/// `<分类>/<skill>/SKILL.md`,它自己按 os.walk 发现;mlops 下还有一层。Droid 的文档写的是递归找、
+/// 第一层有 SKILL.md 的目录就是 skill,同一种找法)
 fn has_categories(owner: SkillOwner) -> bool {
-    owner == SkillOwner::Agent(AgentId::Hermes)
+    matches!(owner, SkillOwner::Agent(AgentId::Hermes | AgentId::Droid))
 }
 
 /// 分类目录最多往下找几层(到有 SKILL.md 的目录即停,绝不进 skill 目录里面)

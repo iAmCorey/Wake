@@ -1224,7 +1224,7 @@ fn wake_lookups_follow_the_session_and_reach_insights() {
         };
     let write = |m: &SessionMeta, mtime: i64, lookups: &[WakeLookup]| {
         assert!(store
-            .write_session_guarded(m, mtime, &[], lookups, &|_| 0, None)
+            .write_session_guarded(m, mtime, &[], lookups, &|_| 0, None, Default::default())
             .unwrap());
     };
     let tally = |name: &str, mcp: i64, cli: i64| LookupTally {
@@ -1285,6 +1285,37 @@ fn wake_lookups_follow_the_session_and_reach_insights() {
     assert_eq!(tallies(), vec![tally("codex", 0, 1)], "删会话一并删记录");
 }
 
+/// 引擎认出的副本按原件认领,但先过副本裁决:同一会话的旧备份收到事件时,不能借它认出的原件把
+/// 胜出的那份删掉;胜出的那份自己认出原件才收走(2026-12-15 Codex review)
+#[test]
+fn copy_claims_come_after_the_winner_check() {
+    let (_dir, store) = temp_store();
+    store
+        .write_session(&meta("alma:t1", "原件"), 1, &[])
+        .unwrap();
+    let mut winner = meta("codex:c", "胜出的副本");
+    winner.file_path = "/live/c.jsonl".into();
+    store.write_session(&winner, 9, &[]).unwrap();
+    let claimed = || store.claimed_keys().unwrap().contains("codex:c");
+
+    let mut backup = meta("codex:c", "旧备份");
+    backup.file_path = "/backup/c.jsonl".into();
+    assert!(!store
+        .write_session_guarded(&backup, 5, &[], &[], &|_| 0, None, Some("alma:t1"))
+        .unwrap());
+    assert_eq!(
+        store.get_session("codex:c").unwrap().unwrap().file_path,
+        "/live/c.jsonl"
+    );
+    assert!(!claimed());
+
+    assert!(store
+        .write_session_guarded(&winner, 10, &[], &[], &|_| 0, None, Some("alma:t1"))
+        .unwrap());
+    assert!(store.get_session("codex:c").unwrap().is_none());
+    assert!(claimed());
+}
+
 /// 增量写入的胜者裁决在写事务内:败方副本(旧 mtime、异路径)一字不写,
 /// 反超后按规则接管(2026-08-24 Codex review)
 #[test]
@@ -1298,7 +1329,7 @@ fn guarded_write_respects_winner() {
     loser.file_path = "/backup/g.jsonl".into();
     assert!(
         !store
-            .write_session_guarded(&loser, 5, &[], &[], &|_| 0, None)
+            .write_session_guarded(&loser, 5, &[], &[], &|_| 0, None, Default::default())
             .unwrap(),
         "败方不该写入"
     );
@@ -1309,7 +1340,7 @@ fn guarded_write_respects_winner() {
 
     assert!(
         store
-            .write_session_guarded(&loser, 12, &[], &[], &|_| 0, None)
+            .write_session_guarded(&loser, 12, &[], &[], &|_| 0, None, Default::default())
             .unwrap(),
         "反超应接管"
     );
@@ -1329,7 +1360,7 @@ fn guarded_write_respects_winner() {
     cli.file_path = "/cli/h.jsonl".into();
     assert!(
         store
-            .write_session_guarded(&cli, 5, &[], &[], &rank_of, None)
+            .write_session_guarded(&cli, 5, &[], &[], &rank_of, None, Default::default())
             .unwrap(),
         "rank 靠前的较旧副本应接管"
     );
@@ -1339,7 +1370,7 @@ fn guarded_write_respects_winner() {
     );
     assert!(
         !store
-            .write_session_guarded(&ide, 12, &[], &[], &rank_of, None)
+            .write_session_guarded(&ide, 12, &[], &[], &rank_of, None, Default::default())
             .unwrap(),
         "rank 靠后的较新副本不得反超"
     );
@@ -1350,13 +1381,29 @@ fn guarded_write_respects_winner() {
     // 另一份副本,照常裁决、不误删(2026-09-15 Codex review 三、四轮)
     assert!(
         !store
-            .write_session_guarded(&ide, 12, &[], &[], &rank_of, Some(("/cli/h.jsonl", 4)))
+            .write_session_guarded(
+                &ide,
+                12,
+                &[],
+                &[],
+                &rank_of,
+                Some(("/cli/h.jsonl", 4)),
+                Default::default()
+            )
             .unwrap(),
         "同路径但库里版本更新(mtime 更大)不让位"
     );
     assert!(
         store
-            .write_session_guarded(&ide, 12, &[], &[], &rank_of, Some(("/cli/h.jsonl", 5)))
+            .write_session_guarded(
+                &ide,
+                12,
+                &[],
+                &[],
+                &rank_of,
+                Some(("/cli/h.jsonl", 5)),
+                Default::default()
+            )
             .unwrap(),
         "失效的胜者行让位给回退副本"
     );
@@ -1369,7 +1416,15 @@ fn guarded_write_respects_winner() {
     third.file_path = "/store2/state.vscdb#h".into();
     assert!(
         !store
-            .write_session_guarded(&third, 3, &[], &[], &rank_of, Some(("/cli/h.jsonl", 5)))
+            .write_session_guarded(
+                &third,
+                3,
+                &[],
+                &[],
+                &rank_of,
+                Some(("/cli/h.jsonl", 5)),
+                Default::default()
+            )
             .unwrap(),
         "库里已是别的副本时 supersedes 不生效,按位次与 mtime 照常裁决"
     );
@@ -1386,7 +1441,15 @@ fn guarded_write_respects_winner() {
     p_ide.file_path = "/store/state.vscdb#p".into();
     assert!(
         store
-            .write_session_guarded(&p_ide, 12, &[], &[], &rank_of, Some(("/cli/p.jsonl", 5)))
+            .write_session_guarded(
+                &p_ide,
+                12,
+                &[],
+                &[],
+                &rank_of,
+                Some(("/cli/p.jsonl", 5)),
+                Default::default()
+            )
             .unwrap(),
         "占位行让位给回退副本"
     );
@@ -1394,6 +1457,76 @@ fn guarded_write_respects_winner() {
         store.get_session("cursor:p").unwrap().unwrap().file_path,
         "/store/state.vscdb#p"
     );
+}
+
+/// 年度总结的原始行:归档的也算(Insights 不算),子代理派出的会话不算提问,Claude Code 的 id
+/// 不分年份全给;只读打开的库(`wake-cli wrapped`)同样读得出——几条查询包在一个读事务里
+#[test]
+fn year_activity_counts_archived_sessions_in_one_snapshot() {
+    use chrono::TimeZone;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("test.db");
+    let store = Store::open(&path).expect("open store");
+    let ms = |m: u32, d: u32| {
+        chrono::Local
+            .with_ymd_and_hms(2026, m, d, 9, 30, 0)
+            .single()
+            .expect("unambiguous local time")
+            .timestamp_millis()
+    };
+    let user = |seq: i64, t: i64| IndexUnit {
+        seq,
+        sidechain_id: None,
+        role: Role::User,
+        timestamp: Some(t),
+        text: format!("msg {seq}"),
+    };
+    let mut kept = meta("claude-code:kept", "kept");
+    kept.created_at = ms(3, 1);
+    kept.tokens_used = Some(40);
+    store
+        .write_session(
+            &kept,
+            kept.updated_at,
+            &[user(0, ms(3, 1)), user(1, ms(3, 2))],
+        )
+        .unwrap();
+    let mut archived = meta("codex:old", "archived");
+    archived.agent = AgentId::Codex;
+    archived.file_path = "/tmp/fixtures/old.jsonl".into();
+    archived.archived = true;
+    archived.created_at = ms(4, 1);
+    store
+        .write_session(&archived, archived.updated_at, &[user(0, ms(4, 1))])
+        .unwrap();
+    let mut spawned = meta("claude-code:sub", "subagent");
+    spawned.file_path = "/tmp/fixtures/sub.jsonl".into();
+    spawned.spawned = true;
+    spawned.created_at = ms(3, 1);
+    store
+        .write_session(&spawned, spawned.updated_at, &[user(0, ms(3, 1))])
+        .unwrap();
+    let mut last_year = meta("claude-code:2025", "last year");
+    last_year.file_path = "/tmp/fixtures/2025.jsonl".into();
+    store
+        .write_session(&last_year, last_year.updated_at, &[])
+        .unwrap();
+
+    let (from, to) = (ms(1, 1) - 34_200_000, ms(12, 31));
+    for store in [&store, &Store::open_read_only(&path).unwrap()] {
+        let y = store.year_activity(from, to).unwrap();
+        assert_eq!(y.prompts.len(), 3, "kept 两条 + 归档的一条;子代理的不算");
+        assert_eq!(
+            y.sessions.len(),
+            3,
+            "窗内开的三个会话,子代理的也在(会话数在分桶时排除)"
+        );
+        assert_eq!(
+            y.claude_ids,
+            ["kept", "sub", "2025"].map(String::from).into(),
+            "Claude Code 的 id 不分年份"
+        );
+    }
 }
 
 /// Insights 统计口径:archived=0、prompts 只数主线 user、daily/hourly 按
@@ -2121,7 +2254,7 @@ fn memory_source_overrides_roundtrip() {
     orphan.project_path = String::new();
     for s in [&local, &remote, &orphan] {
         store
-            .write_session_guarded(s, 1, &[], &[], &|_| 0, None)
+            .write_session_guarded(s, 1, &[], &[], &|_| 0, None, Default::default())
             .unwrap();
     }
     assert_eq!(
@@ -2308,7 +2441,7 @@ fn memories_resolve_their_project_through_the_anchor_session() {
     s1.project_path = "/work/app".into();
     s1.project_name = "app".into();
     store
-        .write_session_guarded(&s1, 5, &[], &[], &|_| 0, None)
+        .write_session_guarded(&s1, 5, &[], &[], &|_| 0, None, Default::default())
         .unwrap();
     assert_eq!(project_of(&anchored.key), "/work/app");
     assert_eq!(
@@ -2362,7 +2495,7 @@ fn memories_resolve_their_project_through_the_anchor_session() {
     s1.project_path = "/work/app-renamed".into();
     s1.project_name = "app-renamed".into();
     store
-        .write_session_guarded(&s1, 6, &[], &[], &|_| 0, None)
+        .write_session_guarded(&s1, 6, &[], &[], &|_| 0, None, Default::default())
         .unwrap();
     assert_eq!(project_of(&anchored.key), "/work/app-renamed");
 
@@ -2672,7 +2805,15 @@ fn claims_hide_the_copy_until_released() {
     assert_eq!(store.claimants().unwrap(), vec![AgentId::CraftAgents]);
     // 全量 / 增量共用的写入闸门与 quick 路径都挡
     assert!(!store
-        .write_session_guarded(&copy, copy.updated_at, &[], &[], &never_ranks, None)
+        .write_session_guarded(
+            &copy,
+            copy.updated_at,
+            &[],
+            &[],
+            &never_ranks,
+            None,
+            Default::default()
+        )
         .unwrap());
     store.write_meta_only(&[(copy.clone(), 0)]).unwrap();
     assert!(store.get_session(&copy.key).unwrap().is_none());
@@ -2686,7 +2827,113 @@ fn claims_hide_the_copy_until_released() {
     assert!(!store.is_key_claimed(&copy.key));
     assert!(store.claimants().unwrap().is_empty());
     assert!(store
-        .write_session_guarded(&copy, copy.updated_at, &[], &[], &never_ranks, None)
+        .write_session_guarded(
+            &copy,
+            copy.updated_at,
+            &[],
+            &[],
+            &never_ranks,
+            None,
+            Default::default()
+        )
         .unwrap());
     assert!(store.get_session(&copy.key).unwrap().is_some());
+}
+
+/// 近 7 天 token:按创建日归进 Last 7 days 窗,子会话照算,归档与窗外的不算
+#[test]
+fn insights_tokens_in_last_seven_days() {
+    let (_tmp, store) = temp_store();
+    let today = chrono::Local::now().date_naive();
+    let days_ago = |n: u64| {
+        (today - chrono::Days::new(n))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let write = |key: &str, created: i64, tokens: i64, f: &dyn Fn(&mut SessionMeta)| {
+        let mut m = meta(key, key);
+        m.created_at = created;
+        m.updated_at = created;
+        m.tokens_used = Some(tokens);
+        f(&mut m);
+        store
+            .write_session(&m, m.updated_at, &[unit(0, Role::User, "ask")])
+            .unwrap();
+    };
+    write("claude-code:a", days_ago(2), 300, &|_| {});
+    write("claude-code:b", days_ago(1), 200, &|m| m.spawned = true);
+    write("claude-code:c", days_ago(10), 1000, &|_| {});
+    write("claude-code:d", days_ago(0), 50, &|m| m.archived = true);
+    let d = store.insights(today).unwrap();
+    assert_eq!(d.tokens_7d, 500, "窗内两条(含子会话),窗外与归档的不算");
+    assert_eq!(d.tokens, 1500);
+}
+
+/// 按项目的两张表:这周的各项会话数之和 = Last 7 days 的 Sessions(同窗、同去重、只算用户自己开的),
+/// 没归属的一组也算一项;全部的按最近活动排。agent 按条数多到少
+#[test]
+fn insights_projects_this_week_add_up_to_the_week_sessions() {
+    let (_tmp, store) = temp_store();
+    let today = chrono::Local::now().date_naive();
+    let days_ago = |n: u64, hour: u32| {
+        (today - chrono::Days::new(n))
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let write = |key: &str, path: &str, created: i64, f: &dyn Fn(&mut SessionMeta)| {
+        let mut m = meta(key, key);
+        m.agent = AgentId::from_str(key.split(':').next().unwrap()).unwrap();
+        m.project_path = path.into();
+        m.project_name = path.rsplit('/').next().unwrap_or_default().into();
+        m.created_at = created;
+        m.updated_at = created + 60_000;
+        f(&mut m);
+        store
+            .write_session(&m, m.updated_at, &[unit(0, Role::User, "ask")])
+            .unwrap();
+    };
+    write("claude-code:a1", "/src/app", days_ago(1, 10), &|_| {});
+    write("claude-code:a2", "/src/app", days_ago(2, 10), &|_| {});
+    write("codex:a3", "/src/app", days_ago(3, 10), &|_| {});
+    write("codex:b1", "/src/lib", days_ago(0, 9), &|_| {});
+    write("gemini:u1", "", days_ago(4, 9), &|_| {});
+    // 不算的:子会话、归档的、窗外的
+    write("claude-code:sub", "/src/app", days_ago(1, 11), &|m| {
+        m.spawned = true
+    });
+    write("codex:gone", "/src/lib", days_ago(1, 11), &|m| {
+        m.archived = true
+    });
+    write("claude-code:old", "/src/old", days_ago(20, 9), &|_| {});
+
+    let d = store.insights(today).unwrap();
+    let week = d.last_week_pair().0.sessions;
+    assert_eq!(week, 5);
+    assert_eq!(
+        d.projects_week.iter().map(|p| p.sessions).sum::<i64>(),
+        week
+    );
+    let rows: Vec<(&str, i64)> = d
+        .projects_week
+        .iter()
+        .map(|p| (p.path.as_str(), p.sessions))
+        .collect();
+    // 最近活动倒序:lib 今天、app 昨天、没归属的四天前
+    assert_eq!(rows, [("/src/lib", 1), ("/src/app", 3), ("", 1)]);
+    let app = &d.projects_week[1];
+    assert_eq!(
+        app.agents,
+        [("claude-code".to_string(), 2), ("codex".to_string(), 1)]
+    );
+    // 全部的:窗外的 old 也在,最旧排最后
+    let recent: Vec<&str> = d.projects_recent.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(recent, ["/src/lib", "/src/app", "", "/src/old"]);
 }

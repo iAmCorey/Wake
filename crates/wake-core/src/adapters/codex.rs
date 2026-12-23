@@ -399,6 +399,8 @@ struct CodexParse {
     unknown_lines: u32,
     /// 非 None = 这是 `spawn_agent` 起的子线程
     spawn: Option<SpawnMeta>,
+    /// 外壳产品借 Codex 开的会话(Alma 经 ACP):原件是外壳那边的哪个会话(`ParsedSession::copy_of`)
+    copy_of: Option<(AgentId, String)>,
 }
 
 fn friendly_source(originator: &str) -> Option<String> {
@@ -580,6 +582,11 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
     let mut unknown_lines: u32 = 0;
     let mut saw_session_meta = false;
     let mut spawn: Option<SpawnMeta> = None;
+    // 外壳产品借 Codex 开的会话:塞上下文的是谁,原件在它那边的 id(取最后一处:分支的副本里
+    // 先有原线程、后有分支自己的)。只认 ACP 起的 rollout(`driven_over_acp`)
+    let mut acp = false;
+    let mut shell: Option<AgentId> = None;
+    let mut original: Option<String> = None;
     // 子线程自己的历史从哪个 ordinal 开始(首行 session_meta 里的权威值)
     let mut history_start: Option<i64> = None;
     // 子线程里"父线程历史到此为止"的下标(messages / event_fallback 各一)
@@ -659,6 +666,7 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                     }
                     if let Some(o) = payload.get("originator").and_then(|v| v.as_str()) {
                         source = friendly_source(o);
+                        acp = driven_over_acp(o);
                     }
                     if let Some(b) = payload
                         .get("git")
@@ -690,8 +698,19 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                             .map(Vec::as_slice)
                             .unwrap_or_else(|| std::slice::from_ref(content));
                         let mut parsed_message = ParsedContent::default();
+                        // 外壳塞的上下文块:单独成一条 Meta,排在用户的话前面
+                        let mut shell_blocks: Vec<String> = Vec::new();
                         for block in blocks {
                             let mut parsed = content_parts(block, decode_images);
+                            if let Some(context) = (acp && role == "user")
+                                .then(|| shell_context(&parsed.text))
+                                .flatten()
+                            {
+                                shell = Some(context.shell);
+                                original = context.thread.or(original);
+                                shell_blocks.push(parsed.text.trim().to_string());
+                                continue;
+                            }
                             let text = if role == "user" {
                                 if cwd.is_empty() {
                                     cwd = environment_cwd(&parsed.text).unwrap_or_default();
@@ -709,6 +728,9 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                             parsed_message.append(parsed);
                         }
                         let ParsedContent { text, images } = parsed_message;
+                        if !shell_blocks.is_empty() {
+                            messages.push(meta_msg(&shell_blocks.join("\n\n"), ts));
+                        }
                         if text.is_empty() && images.is_empty() {
                             continue;
                         }
@@ -870,6 +892,10 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                     }
                     "user_message" => {
                         if let Some(m) = payload.get("message").and_then(|v| v.as_str()) {
+                            if let Some(context) = acp.then(|| shell_context(m)).flatten() {
+                                shell = Some(context.shell);
+                                original = context.thread.or(original);
+                            }
                             let cleaned = clean_user_text(m);
                             if !cleaned.trim().is_empty() {
                                 if let Some(results) = review_results_from_user_action(&cleaned) {
@@ -990,6 +1016,10 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
         messages
     };
     assign_seq(&mut final_messages);
+    // 来由徽章写外壳(Alma),不写 ACP 适配器的包名
+    if let Some(shell) = shell {
+        source = Some(shell.display_name().to_string());
+    }
 
     Ok(CodexParse {
         messages: final_messages,
@@ -1001,8 +1031,18 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
         created_at,
         updated_at,
         unknown_lines,
+        // `spawn_agent` 的子线程:外壳的上下文只在复制来的父线程历史里,它自己干的活只有 Codex
+        // 这一份,不算副本
+        copy_of: shell.zip(original).filter(|_| spawn.is_none()),
         spawn,
     })
+}
+
+/// 外壳产品经 ACP 驱动 Codex 时,rollout 首行的 originator 是 ACP 适配器的包名(Alma 现用
+/// `@agentclientprotocol/codex-acp`,旧名 `@zed-industries/codex-acp`)。只有这种 rollout 才按外壳
+/// 塞的上下文认副本:用户在命令行里贴一段 Alma 的上下文来排查,整条会话不该因此被藏掉
+fn driven_over_acp(originator: &str) -> bool {
+    originator.rsplit('/').next() == Some("codex-acp")
 }
 
 /// Codex Desktop 会把文件清单包在真实提问外面，并在正文写入指向临时文件
@@ -1252,7 +1292,8 @@ impl AgentAdapter for CodexAdapter {
                     if subagent_thread {
                         return None;
                     }
-                    // Codex 自家 state DB 会把注入文本存进 title,同样要过滤
+                    // Codex 自家 state DB 会把注入文本存进 title,同样要过滤(Alma 经 ACP 开的会话,
+                    // 它记的标题是 Alma 塞在提问前面的系统提示)
                     if is_injected_user_content(&row.title) {
                         return None;
                     }
@@ -1371,11 +1412,9 @@ impl AgentAdapter for CodexAdapter {
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let parsed = parse_rollout(Path::new(&r.file_path), false)?;
         let meta = build_meta(r, &parsed, &self.archived_dir);
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        let mut session = ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines);
+        session.copy_of = parsed.copy_of;
+        Ok(session)
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

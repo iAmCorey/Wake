@@ -222,8 +222,8 @@ impl OpenclawAdapter {
                 .filter(|m| !m.is_empty()),
             tokens_used: p.tokens_used.or(hint.tokens).filter(|t| *t > 0),
             archived: false,
-            // 频道即启动面(telegram/discord/webchat…);cli/空不打徽章
-            source: hint.channel.clone().filter(|c| !c.is_empty() && c != "cli"),
+            // 频道即启动面:命令行挂 "CLI",telegram/discord/webchat… 原样,空的不挂
+            source: launch_surface(hint.channel.as_deref()),
             spawned: hint.spawned,
             favorite: false,
             pinned: false,

@@ -2,7 +2,7 @@ node_modules/
 dist/
 .astro/
 .vercel/
-# Generated from crates/wake/assets by scripts/sync-assets.mjs
+# Generated from crates/wake-core/assets/brands and crates/wake/assets by scripts/sync-assets.mjs
 public/brands/
 public/icon-*.png
 public/favicon.svg

@@ -33,6 +33,25 @@ pub struct FinchAdapter {
     root: PathBuf,
     /// `~/.finch`(skills / 配置在这里,不在 pi 层);直接选中 sessions 目录的自定义根没有
     home: Option<PathBuf>,
+    /// 各会话首行里的父子关系,按文件戳缓存:`parent_links` 每批监听都要问一遍全部会话,
+    /// 没变的文件不重新打开
+    links: StampCache<HeaderLink>,
+}
+
+/// 首行里与父子关系有关的两样。首行读得出却不是 header(老格式)是空的,当作没有父
+#[derive(Default)]
+struct HeaderLink {
+    id: Option<String>,
+    parent_id: Option<String>,
+}
+
+fn header_link(path: &Path) -> std::io::Result<HeaderLink> {
+    Ok(header_of(path)?
+        .map(|header| HeaderLink {
+            id: header.id,
+            parent_id: header.parent_id,
+        })
+        .unwrap_or_default())
 }
 
 impl FinchAdapter {
@@ -42,6 +61,7 @@ impl FinchAdapter {
             agent: AgentId::Finch,
             root: home.join("pi").join("sessions"),
             home: Some(home),
+            links: StampCache::default(),
         }
     }
 }
@@ -374,26 +394,25 @@ fn build_meta(
 }
 
 /// 本家所有会话文件的 header 里的父会话边。读不出(权限、坏盘)给 None —— 让 scanner
-/// 保留库里已有的关系;单个文件这一轮被删(absent)不算读不出
+/// 保留库里已有的关系;单个文件这一轮被删(absent)不算读不出(`StampCache` 给空的)
 fn header_edges(adapter: &FinchAdapter) -> Option<Vec<(String, String)>> {
     let refs = match adapter.list_session_files() {
         Ok(refs) => refs,
         Err(_) => return None,
     };
+    let listed: HashSet<&Path> = refs.iter().map(|r| Path::new(&r.file_path)).collect();
+    adapter.links.retain(|path| listed.contains(path));
     let mut ids = Vec::new();
-    for r in refs {
-        match header_of(Path::new(&r.file_path)) {
-            Ok(Some(header)) => {
-                if let Some(parent) = header.parent_id {
-                    // 子会话 id 与解析时同源:header 的 id 为准,缺了才回退文件名
-                    let child = header.id.unwrap_or(r.native_id);
-                    ids.push((child, parent));
-                }
-            }
-            // 首行读不出或不是 header:老格式,当作没有父
-            Ok(None) => {}
-            Err(e) if is_absent(&e) => {}
-            Err(_) => return None,
+    for r in &refs {
+        let stamp = Some((r.mtime_ms, r.size));
+        let link = adapter
+            .links
+            .get(Path::new(&r.file_path), stamp, header_link)
+            .ok()?;
+        if let Some(parent) = &link.parent_id {
+            // 子会话 id 与解析时同源:header 的 id 为准,缺了才回退文件名
+            let child = link.id.clone().unwrap_or_else(|| r.native_id.clone());
+            ids.push((child, parent.clone()));
         }
     }
     // parent_links 报的是会话 key(与库里 sessions.key 同一写法),不是原生 id
@@ -480,6 +499,7 @@ impl AgentAdapter for FinchAdapter {
             agent: self.agent,
             root,
             home,
+            links: StampCache::default(),
         })
     }
 

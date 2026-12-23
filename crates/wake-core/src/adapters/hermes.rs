@@ -166,8 +166,8 @@ impl HermesAdapter {
             model: row.model.clone().filter(|m| !m.is_empty()),
             tokens_used: (row.tokens > 0).then_some(row.tokens),
             archived: false,
-            // cli 是默认启动面,徽章只给非 cli 的(telegram/discord/…)
-            source: row.source.clone().filter(|s| !s.is_empty() && s != "cli"),
+            // 启动面:命令行挂 "CLI",消息渠道(telegram/discord/…)原样
+            source: launch_surface(row.source.as_deref()),
             spawned: row.delegated,
             favorite: false,
             pinned: false,

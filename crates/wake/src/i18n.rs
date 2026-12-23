@@ -332,7 +332,9 @@ pub fn preference() -> Option<Locale> {
 }
 
 /// 当前实际生效的 tag(None = 英文原文)
-fn active() -> Option<&'static str> {
+/// 眼下生效的语言包的 tag(英文原文 = 没装表时是 None)。也给"数字怎么缩写"这类不是一句话、
+/// 译文表管不了的地方用(年度总结图上的 万 / 亿)
+pub fn active() -> Option<&'static str> {
     ACTIVE.read().expect("i18n active").map(|(tag, _)| tag)
 }
 
@@ -621,8 +623,16 @@ mod tests {
             include_str!("workbench/cleanup/filter.rs"),
             include_str!("workbench/cleanup/history.rs"),
             include_str!("workbench/cleanup/rows.rs"),
+            include_str!("workbench/header.rs"),
             include_str!("workbench/memory.rs"),
+            include_str!("workbench/prompts.rs"),
+            include_str!("workbench/filter_bar.rs"),
+            include_str!("workbench/home.rs"),
+            include_str!("workbench/shell.rs"),
+            include_str!("workbench/side.rs"),
             include_str!("workbench/skills.rs"),
+            include_str!("workbench/tools.rs"),
+            include_str!("workbench/year_review.rs"),
             include_str!("settings.rs"),
             include_str!("main.rs"),
             include_str!("ui_zoom.rs"),

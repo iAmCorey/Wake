@@ -1,3 +1,4 @@
+pub mod alma;
 pub mod antigravity;
 pub mod claude;
 pub mod codebuddy;
@@ -8,6 +9,7 @@ pub mod cursor;
 pub mod cursor_ide;
 pub mod devin;
 pub mod doubao;
+pub mod droid;
 pub mod dsh;
 pub mod finch;
 pub mod gemini;
@@ -17,6 +19,7 @@ pub mod hermes;
 pub mod kilo;
 pub mod kimi;
 pub mod kiro;
+pub mod kiro_v3;
 pub mod mimo;
 pub mod openclaw;
 pub mod opencode;
@@ -400,7 +403,9 @@ pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
 /// 同一 composer 都有记录时(IDE 会话在 JSONL 侧是只含 turn_ended 的空壳),
 /// 由 scanner 的同家同 ID 去重按 `dedup_rank` 裁决。Kilo Code 同理:新版的
 /// kilo.db 在前,旧版扩展的任务目录在后(自定义 location 与远程挂载按
-/// `claims_custom_root` 挑实例)
+/// `claims_custom_root` 挑实例)。Kiro 也是两个:v2 引擎的 `sessions/cli` 在前
+/// (远程挂载与认不出形态的自定义 location 交它),v3 引擎的会话目录在后,
+/// 两边都有的迁移会话按 `dedup_rank` 让 v3 胜出
 pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
     vec![
         Box::new(claude::ClaudeAdapter::new()),
@@ -411,6 +416,7 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(cursor_ide::CursorIdeAdapter::new()),
         Box::new(opencode::OpencodeAdapter::new()),
         Box::new(kiro::KiroAdapter::new()),
+        Box::new(kiro_v3::KiroV3Adapter::new()),
         Box::new(gemini::GeminiAdapter::new()),
         Box::new(pi::PiAdapter::new()),
         Box::new(pi::PiAdapter::omp()),
@@ -434,6 +440,8 @@ pub fn create_adapters() -> Vec<Box<dyn AgentAdapter>> {
         // 千问办公一家两个数据源(Kilo 同款):现用的目录在前,前身 QoderWork 国内版的在后
         Box::new(qoder::QoderAdapter::qwenwork()),
         Box::new(qoder::QoderAdapter::qwenwork_legacy()),
+        Box::new(alma::AlmaAdapter::new()),
+        Box::new(droid::DroidAdapter::new()),
     ]
 }
 
@@ -720,7 +728,18 @@ fn units_from_messages(messages: &[TranscriptMessage]) -> Vec<IndexUnit> {
 /// (`Store::last_exchange`):用户那句话按标题同款清洗、slash 命令写回 `/name args`,清洗后为空
 /// 的(只剩命令输出之类)不算。两边的写法一起改,下面的测试卡着
 pub(crate) fn unit_prompt(text: &str) -> Option<String> {
+    prompt_line(text)
+}
+
+/// 一条用户消息压成一行的样子(清洗规则同 `unit_prompt`:剥注入标签、slash 命令写回
+/// `/name args`、80 字符封顶);清洗后为空给 None。GUI 详情头的提问目录用
+pub fn prompt_line(text: &str) -> Option<String> {
     Some(parse_utils::clean_prompt_line(text)).filter(|p| !p.is_empty())
+}
+
+/// 同一套清洗下的全文(保留换行、不截断);清洗后为空给 None。GUI 阅读区的 "My prompts" 用
+pub fn prompt_text(text: &str) -> Option<String> {
+    Some(parse_utils::clean_prompt_text(text)).filter(|p| !p.is_empty())
 }
 
 /// 见 `unit_prompt`。单元 = 消息正文 + 换行 + 工具行,所以首行为空就是只有工具调用的消息,
@@ -771,6 +790,7 @@ impl ParsedSession {
             wake_lookups: wake_lookups_from_messages(messages),
             meta,
             unknown_line_count,
+            copy_of: None,
         }
     }
 }

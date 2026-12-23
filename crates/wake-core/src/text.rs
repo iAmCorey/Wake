@@ -24,6 +24,22 @@ pub fn one_line(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// 千分位分组:1234567 → "1,234,567"(Insights 的大数字与年度总结共用)
+pub fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if n < 0 {
+        out.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// 英文复数后缀:1 → ""、其余 → "s"
 pub fn plural(n: i64) -> &'static str {
     if n == 1 {

@@ -3,10 +3,7 @@
 # make-app.sh / make-linux.sh,互不认识对方的产物。
 # 用法: powershell -ExecutionPolicy Bypass -File scripts/make-windows.ps1
 #
-# assets/icon.ico 由 icon.svg 预生成入库,改了 SVG 后再生成(任一平台):
-#   rsvg-convert -w 1024 -h 1024 crates/wake/assets/icon.svg -o /tmp/icon-1024.png
-#   python3 -c "from PIL import Image; Image.open('/tmp/icon-1024.png').convert('RGBA').save(
-#     'crates/wake/assets/icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+# assets/icon.ico 由 icon.svg 预生成入库,改了 SVG 后在 macOS 上跑 scripts/update-icon.sh 再生成
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -33,6 +30,9 @@ Copy-Item (Join-Path $targetDir "release/Wake.exe") (Join-Path $stage "Wake.exe"
 Copy-Item (Join-Path $targetDir "release/wake-mcp.exe") (Join-Path $stage "wake-mcp.exe")
 # 会话查询 CLI,同样并排
 Copy-Item (Join-Path $targetDir "release/wake-cli.exe") (Join-Path $stage "wake-cli.exe")
+# 年度总结的图用的字(WakeCard,由 Mona Sans 切出,编进了二进制)按 SIL OFL 1.1 分发,
+# 许可证要跟着发行包走
+Copy-Item "crates/wake-core/assets/fonts/OFL.txt" (Join-Path $stage "OFL.txt")
 
 New-Item -ItemType Directory -Path dist -Force | Out-Null
 $zip = "dist/wake-$version-windows-$arch.zip"

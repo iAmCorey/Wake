@@ -1,5 +1,45 @@
 # Changelog
 
+## [Unreleased]
+
+- New: Finch sessions are indexed from `~/.finch/pi/sessions`. Wake follows the conversation as it stands now, so answers you regenerated and prompts you edited aren't listed twice, and a session you branched inside Finch is listed under the original. No Open In, since Finch has no command line (#92, thanks @yangmingyuan380)
+- Fix: The Resume button keeps its rounded corners when you hover over it (#96, thanks @jacobmichels)
+
+## [0.11.2] — 2026-12-23
+
+- New: Kiro CLI 3 and Kiro IDE sessions, with sub-agents listed under the session that started them (#94, thanks @0x1301FDF)
+- New: Open In resumes Kiro sessions with `kiro-cli` (#94, thanks @0x1301FDF)
+- New: Open In → Rex on macOS (#94, #95, thanks @0x1301FDF)
+- New: `npx wake-wrapped` draws your year as an image on a computer without Wake. Nothing to install, nothing uploaded
+- New: `wake-cli wrapped` works before Wake has built its index, and `--style` picks Sunburst, Orbit, Flow or Heatmap
+- Update: The year in review styles are now called Sunburst, Orbit, Flow and Heatmap
+- Fix: Success messages such as "Image copied" now show a check mark on the left instead of a blank space
+
+## [0.11.1] — 2026-12-22
+
+- New: Share on X from the year in review: Wake copies the picture and opens a new post for you to paste it into
+- Fix: Messages such as "Image copied" are no longer partly hidden behind an open dialog
+
+## [0.11.0] — 2026-12-21
+
+- New: In December and January, Wake turns your year with AI into an image to share: your tokens, sessions, active days, longest streak, top model and each agent's share. Pick one of three posters drawn from your days (Ring, Wake and Stream) or a card with a heatmap of the year, then copy or save it. Open it from the card on the empty Sessions page or from Insights. It's made on your computer and nothing is uploaded; `wake-cli wrapped` saves the card from the terminal
+- New: One filter button on Sessions, Memory and Skills picks a project or an agent, and shows what's selected as a removable tag
+- New: "My prompts" in a session shows only what you typed
+- New: Tool calls show what each one did: the files it changed, the command it ran, and whether it failed
+- New: With no session open, Wake shows this week's sessions, tokens and day streak, and the projects you worked on
+- Update: New app icon: a stack of conversations from different agents
+- Update: Redesigned main window: a narrow icon rail on the left, search at the top, and a one-line session header with a details panel on the right
+- Update: Open In defaults to where the session was started: the desktop app for desktop sessions, your terminal for the rest
+- Update: Insights and Clean up follow the new layout
+
+## [0.10.5] — 2026-12-16
+
+- New: Alma chats are indexed from the Alma desktop app (`chat_threads.db`, read-only), showing the version you're looking at after editing or regenerating. Chats you branch off a message are listed under the original, and threads Alma opens for scheduled tasks and background runs are marked as the agent's own. Incognito chats are left out. On macOS, Open In opens the chat in Alma (#93, thanks @Felictycf)
+- New: When Alma runs Codex for you, the copies Codex saves are hidden behind the Alma chat instead of being listed twice; they come back if Alma is removed
+- New: Droid (Factory) sessions are indexed from `~/.factory/sessions`. Sub-agents, forks and `/btw` side questions are listed under the session they came from, and Open In resumes a session with `droid --resume` (#89, thanks @toddyu)
+- Update: Claude Code, Cursor, Antigravity, Qoder, Kimi Code and CodeBuddy sessions show whether you started them from the CLI, the desktop app or the IDE, and Hermes and OpenClaw mark their command-line sessions too
+- Fix: On Linux, the copies Wake makes to read other apps' databases are kept in a folder only you can open
+
 ## [0.10.4] — 2026-11-25
 
 - New: Qwen Work (千问办公) sessions are indexed from `~/.qwenworkcn/projects`, together with the ones its predecessor QoderWork CN left in `~/.qoderworkcn/projects`; a session that exists in both is listed once. Prompts and titles show what you typed, not the system reminder the app puts in front of it, and the app's background memory-compaction and command-check runs are left out. No Open In, since it has no command line (#81, thanks @245678000000)

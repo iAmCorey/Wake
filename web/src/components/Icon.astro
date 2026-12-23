@@ -1,7 +1,7 @@
 ---
 // The handful of glyphs the site needs, inline so nothing extra loads.
 interface Props {
-  name: 'github' | 'apple' | 'linux' | 'windows' | 'star' | 'search' | 'download' | 'terminal' | 'chevron' | 'globe' | 'check';
+  name: 'github' | 'apple' | 'linux' | 'windows' | 'star' | 'download' | 'chevron' | 'globe' | 'check';
   class?: string;
 }
 const { name, class: className } = Astro.props;
@@ -44,24 +44,9 @@ const { name, class: className } = Astro.props;
   )
 }
 {
-  name === 'search' && (
-    <svg class={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-      <circle cx="11" cy="11" r="7" />
-      <path d="M20 20l-3.5-3.5" />
-    </svg>
-  )
-}
-{
   name === 'download' && (
     <svg class={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M12 4v11M7 10.5l5 5 5-5M5 20h14" />
-    </svg>
-  )
-}
-{
-  name === 'terminal' && (
-    <svg class={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M5 7l5 5-5 5M12 18h7" />
     </svg>
   )
 }
