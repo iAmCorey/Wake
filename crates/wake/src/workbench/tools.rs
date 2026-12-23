@@ -265,7 +265,7 @@ fn run_kind(run: &ToolRun) -> ToolKind {
 }
 
 /// 句首大写(英文;中文不受影响)
-fn capitalize(text: &str) -> String {
+pub(super) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_ascii_lowercase() => {

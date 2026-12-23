@@ -31,6 +31,8 @@ pub(super) enum SideAction {
     Reveal { path: String, select: bool },
     /// 打开另一条会话(父会话、子会话)
     Session(String),
+    /// 打开 Claude Code 清理期限的说明弹窗(`retention.rs`)
+    Retention,
 }
 
 /// 一行:图标 + 主值 + muted 副值;悬停时右端出复制钮
@@ -76,6 +78,12 @@ impl SideRow {
     /// 复制钮复制的东西(默认是主值;路径行给完整路径)
     pub(super) fn copy(mut self, value: impl Into<String>) -> Self {
         self.copy = Some(value.into());
+        self
+    }
+
+    /// 这一行没有值得复制的东西(状态说明一类)
+    pub(super) fn no_copy(mut self) -> Self {
+        self.copy = None;
         self
     }
 
@@ -371,6 +379,7 @@ impl Workbench {
                         let key = key.clone();
                         this.open_related_session(&key, window, cx);
                     }
+                    SideAction::Retention => this.open_retention(window, cx),
                 }))
             })
             .child(

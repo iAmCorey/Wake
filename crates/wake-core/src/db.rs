@@ -834,6 +834,16 @@ pub struct YearSession {
     pub agent: String,
 }
 
+/// `Store::sessions_untouched_since` 的一行
+#[derive(Debug, Clone)]
+pub struct UntouchedSession {
+    pub key: String,
+    pub title: String,
+    pub project_name: String,
+    pub file_path: String,
+    pub source: Option<String>,
+}
+
 /// 读写分连接(WAL 单写多读);Connection 非 Sync,各自套 Mutex
 pub struct Store {
     write: Mutex<Connection>,
@@ -1531,6 +1541,30 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![from, to], |r| {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 这家在本机、会话文件从 `before_ms` 之前起就没再动过的会话(按索引里记的修改时间)。
+    /// `retention` 算 Claude Code 的清理期限用:只是先筛一遍,到期与否由它现 stat 文件定
+    pub fn sessions_untouched_since(
+        &self,
+        agent: AgentId,
+        before_ms: i64,
+    ) -> Result<Vec<UntouchedSession>> {
+        let conn = self.read.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, title, project_name, file_path, source FROM sessions
+             WHERE agent_id = ?1 AND host = '' AND file_mtime < ?2",
+        )?;
+        let rows = stmt.query_map(params![agent.as_str(), before_ms], |r| {
+            Ok(UntouchedSession {
+                key: r.get(0)?,
+                title: r.get(1)?,
+                project_name: r.get(2)?,
+                file_path: r.get(3)?,
+                source: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

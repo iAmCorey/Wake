@@ -628,6 +628,7 @@ mod tests {
             include_str!("workbench/prompts.rs"),
             include_str!("workbench/filter_bar.rs"),
             include_str!("workbench/home.rs"),
+            include_str!("workbench/retention.rs"),
             include_str!("workbench/shell.rs"),
             include_str!("workbench/side.rs"),
             include_str!("workbench/skills.rs"),

@@ -24,6 +24,7 @@ mod home;
 mod memory;
 mod open_in;
 mod prompts;
+mod retention;
 mod shell;
 mod side;
 /// main.rs 绑定用的键位串(与 tooltip 同源)
@@ -2792,6 +2793,8 @@ pub struct Workbench {
     home_task: Option<Task<()>>,
     /// 年度总结:12 月与 1 月里后台算好的数据与首页卡片的缩略图(`year_review.rs`)
     year_review: Option<year_review::YearReviewState>,
+    /// Claude Code 清理期限的提醒:后台算好的到期情况(`retention.rs`)
+    retention: retention::RetentionState,
 
     scan_events: Arc<dyn ScanEvents>,
     watcher: Option<SessionWatcher>,
@@ -3283,6 +3286,7 @@ impl Workbench {
             home_day: None,
             home_task: None,
             year_review: None,
+            retention: retention::RetentionState::default(),
             scan_events,
             watcher,
             terminal_icons: HashMap::new(),
@@ -5228,7 +5232,7 @@ impl Workbench {
                 if !self.scan.scanning {
                     self.reload_page(cx);
                     // 刷新、远程同步收工、增删数据源都以一轮扫描收尾:年度数据跟着重算
-                    self.year_review_stale();
+                    self.index_changed();
                     self.drain_pending_memory_sync(cx);
                     // 等着这轮扫描收尾的 wake:// 链接:再找一次(`open_link`)
                     if let Some(scanned) = self.link_after_scan.take() {
@@ -5240,7 +5244,7 @@ impl Workbench {
             }
             BgEvent::Changed => {
                 self.refresh(cx);
-                self.year_review_stale();
+                self.index_changed();
                 None
             }
             BgEvent::RescanNeeded => {
@@ -5855,6 +5859,13 @@ impl Workbench {
         self.set_scope(None, None, false, cx);
     }
 
+    /// 索引变了(扫描终态、监听到会话文件有写入):从索引算出来、又不跟着页面重载走的那几份数据旧了,
+    /// 各自按自己的节奏在后台重算。新加一份这样的数据就挂在这里
+    fn index_changed(&mut self) {
+        self.year_review_stale();
+        self.retention_stale();
+    }
+
     /// 从详情页跳到相关的会话(派活的工具调用 → 子会话,子会话 → 父会话):打开它,中栏列表
     /// 同步选中。父子会话一般在同一个侧栏筛选里,选得上就不动筛选;选不上再走搜索命中那条路
     fn open_related_session(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -6336,6 +6347,7 @@ impl Workbench {
                     window.push_notification(Notification::success(message), cx);
                     // 立刻把它从列表摘掉,不等 watcher 那 800ms 去抖
                     this.refresh(cx);
+                    this.retention_forget(&keys.iter().cloned().collect());
                     // Settings 正开在 Data 页:已隐藏的会话跟着多一项
                     if hidden && this.settings_window.is_some() {
                         this.refresh_hidden_sessions(cx);
@@ -6484,7 +6496,7 @@ impl Workbench {
 
     // ---------- 渲染 ----------
 
-    /// 会话页的列表列:筛选栏 + 会话列表
+    /// 会话页的列表列:筛选栏 +(有会话快被 Claude Code 清掉时的)提醒 + 会话列表
     fn render_session_list(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let shown = self.list_state.read(cx).delegate().rows.len();
@@ -6495,6 +6507,7 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .child(self.render_session_filters(cx))
+            .children(self.retention_banner(cx))
             .child(if shown == 0 {
                 if library_empty && self.scan.scanning {
                     v_flex()
@@ -7668,6 +7681,8 @@ impl Workbench {
             };
             details.push(side::time_row(start, updated_at));
         }
+        // Claude Code 快要清掉这条会话了(issue #80)
+        details.extend(self.retention_row(&meta.key, cx));
         if meta.message_count > 0 || meta.tokens_used.is_some() {
             let tokens = fmt_tokens(meta.tokens_used);
             details.push(
@@ -10231,6 +10246,7 @@ impl Render for Workbench {
         self.refresh_session_group_date(cx);
         self.sync_home(cx);
         self.sync_year_review(cx);
+        self.sync_retention(cx);
         self.restore_pending_list_selection(window, cx);
         let theme = cx.theme();
         div()

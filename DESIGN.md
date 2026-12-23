@@ -280,6 +280,17 @@ emoji 不再承担界面或正文结构图标职责。
 - 字:拉丁字母与数字用 Mona Sans(OFL)按用到的八档字重 / 字宽切出的静态实例(resvg 0.46 不认可变字体的轴),改名 WakeCard(Mona 是保留字体名),随二进制带,生成脚本 `scripts/make-card-fonts.py`;中文走系统字体(PingFang SC → 冬青 → 微软雅黑 → Noto CJK)。中英混排按字切段、每段一个 `<text>`,位置按 resvg 实际排出的宽度算(比例字体 + 字偶距;另补上浏览器会加、resvg 不加的最后一个字的字距)——不能靠一个 `<text>` 的字体回退,resvg 回退到的字体盖得住整行就把整行换成它。
 - 图上的字跟界面语言(wake-core 不做 i18n,文案由调用方经 `CardWords` 给);`wake-cli wrapped` 出英文的,四种样式都能画(`--style`),不给时与弹窗的默认一样:够画海报出 Sunburst,不够出 Heatmap;`npx wake-wrapped` 就是它。Insights 横幅的按钮 "Open"(打开);弹窗的 Share on X 中文是"分享到 X";弹窗里的样式名是 Sunburst / Orbit / Flow / Heatmap(年轮 / 轨道 / 河流 / 热力图)。图上 sessions / prompts / active days / day streak 与首页那几个是同一句英文、中文不同,key 带 " (year in review)" 消歧后缀,没有译文时去掉。
 
+### Claude Code 清理提醒(2026-12-23,issue #80,用户定:会话列表顶部一条 + 说明弹窗 + 详情一行)
+
+Claude Code 默认把 30 天没动过的会话转录悄悄删掉(`cleanupPeriodDays`),Wake 跟着磁盘删行。在删除**之前**说一声,只读、不替用户改设置。哪些会话算快到期在 wake-core `retention`(口径写在模块注释里:到期日 = 转录文件的修改时间 + 期限;桌面端开的或最后在桌面端续的不算;只算默认根;期限读不出时不提醒);界面在 `workbench/retention.rs`。到期日是"最早什么时候可能被删",文案一律 "may be deleted"。
+
+- **会话列表顶部的一条**(筛选栏与标签行下面、第一条会话上面;外边距 上 2 下 4、左右 8,与会话行的悬停底同宽):圆角 8、`warning` 12% 的琥珀淡底(悬停 18%),内边距 左 10.5 右 6 上下 8、间距 8;14px `triangle-alert`(`warning` 色;用户 2026-12-23:不用时钟),两行字与会话行同一套字号——"12 sessions may be deleted this week" / "本周可能有 12 个会话被删除"(13 medium 正文色)与 "Claude Code removes sessions after 30 days" / "Claude Code 会删除 30 天没动过的会话"(11 muted),隔 2、单行截断;右端 20 见方、圆角 5 的叉(12 图标,提示 Hide)。整条可点,开说明弹窗。7 天内(`retention::WINDOW_DAYS`)有会话到期才出现,没有就不占位;不跟筛选走(项目、agent、收藏筛着时照样在)。**不放首页**:先做过年度总结卡片同款的首页卡片、排在年度卡片下面,用户 2026-12-23 看过实机后不要(12 月与 1 月两张卡片挤在一起)。
+- **叉 = 关掉整个提醒**(这一条与详情那一行一起):点掉时的期限记在 prefs `retention.dismissed`(普通会话与桌面端会话的两个天数,`30/0` 这样;只记普通的那个,后来给桌面端会话设了期限也不会再提醒),两个里有一个变了才重新出现。关着的时候后台连转录都不读。接受默认 30 天的人每条命令行会话都会经过"还剩 7 天",所以提醒必须能关,且只有这一个开关。
+- **说明弹窗**(点那一条或详情那一行;460 设计宽,`open_closable_dialog`):标题 "Claude Code session cleanup"(Heading 16 semibold);一段说明(14;桌面端那一句只在它成立时出现);"To keep sessions longer, set this in ~/.claude/settings.json:" 下面一行代码底(`accents.code`、圆角 8、等宽 11.5)的 `"cleanupPeriodDays": 3650`,右端 24 见方的复制钮(13 图标,提示 Copy)——期限是组织的 managed 设置定的时候,这两行换成一句 "Your organization sets this period. Changing your own settings won't extend it." / "这个期限由你的组织统一设定，改自己的设置也延长不了。"(教用户去填 3650 会让人以为保住了);小标题 "May be deleted in the next 7 days"(12 semibold)+ muted 条数;到期列表一行 34 高:标题 12.5 截断、项目 12 muted(最宽 140)、右端 11 的 "In 2 days" / "Any time now"(已到期的 `warning` 色),悬停 `list_hover` 底、圆角 6,点一行关弹窗并打开那条会话;最多露 6 行,多的在列表里滚;窗口矮(最小窗口配 150% 缩放)时按可用高度少露几行、最少 2 行,底部的链接不被顶出窗口(`DIALOG_CHROME`);最下面 primary 色 12、带下划线的 "Claude Code docs" 链接。没有 Done 按钮(右上角的叉、点外面、esc 关)。
+- **详情右边栏**:Details 里时间行下面一行,`warning` 色 15px `trash-2`(用户 2026-12-23:不用时钟,这一行说的是会被删)+ "May be deleted" + muted 副值 "in 2 days" / "any time now";悬停提示期限那一句,点了开说明弹窗;没有复制钮(`SideRow::no_copy`)。
+- **列表行不标**(用户 2026-12-23 定):弹窗里已经列了是哪几条,列表行保持两行极简。
+- 数据在后台算(`sync_retention`):索引变了(离上次开算至少 60 秒)或隔 10 分钟(设置文件不在监听里,"7 天内"的窗口也跟着时间走)重算,扫描进行中不算;render 不查库。各份转录"算不算桌面端会话"要读文件,结论按文件的修改时间与大小留着(`retention::DesktopMemo`),文件没变不重读。弹窗的到期列表是 `uniform_list`,只画看得见的行。Wake 自己删掉 / 隐藏会话(详情页删除、批量清理)时当场把它们从到期名单里拿掉(`retention_forget`),不等重算。
+
 ### Memory
 
 窄栏的记忆(brain,⌘2)进入;与会话页同形:列表列 + 阅读面。窄栏底部的刷新在记忆页**只同步记忆**(读 Settings → Memory locations 的当下配置,不重扫会话、不碰远程、不弹进度框;用户 2026-09-22 定"memory 的只刷 memory、session 的只刷 session"),按钮进行中转圈禁用。只读:agent 自己写下的记忆文档(Claude Code 的 auto-memory、Codex 的 memories 与逐会话摘要、ZCode 的项目记忆),列、搜(⌘K 的 Memory 栏与 MCP / CLI)、读,不编辑、不同步、不删除,要改一个 Reveal 就到。

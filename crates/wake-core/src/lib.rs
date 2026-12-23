@@ -7,6 +7,7 @@ pub mod links;
 pub mod mcp;
 pub mod models;
 pub mod remote;
+pub mod retention;
 pub mod scanner;
 pub mod services;
 pub mod skills;

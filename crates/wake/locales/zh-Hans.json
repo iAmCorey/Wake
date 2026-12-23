@@ -625,5 +625,21 @@
   "{} more": "另外 {} 家",
   "Share on X": "分享到 X",
   "My {} AI Wrapped, made with Wake.": "我的 {} AI 年度总结，用 Wake 生成。",
-  "Image copied. Paste it into your post.": "图片已拷贝，粘贴到帖子里即可。"
+  "Image copied. Paste it into your post.": "图片已拷贝，粘贴到帖子里即可。",
+  "{} session may be deleted this week": "本周可能有 {} 个会话被删除",
+  "{} sessions may be deleted this week": "本周可能有 {} 个会话被删除",
+  "Claude Code removes sessions after {} day": "Claude Code 会删除 {} 天没动过的会话",
+  "Claude Code removes sessions after {} days": "Claude Code 会删除 {} 天没动过的会话",
+  "May be deleted": "可能被删除",
+  "in {} day": "{} 天后",
+  "in {} days": "{} 天后",
+  "any time now": "随时",
+  "Claude Code session cleanup": "Claude Code 的会话清理",
+  "Claude Code deletes a session once its file hasn't changed for {} day.": "会话文件 {} 天没有变动，Claude Code 就会删除它。",
+  "Claude Code deletes a session once its file hasn't changed for {} days.": "会话文件 {} 天没有变动，Claude Code 就会删除它。",
+  " Sessions started in the Claude desktop app are kept.": "在 Claude 桌面端开始的会话会保留。",
+  "Your organization sets this period. Changing your own settings won't extend it.": "这个期限由你的组织统一设定，改自己的设置也延长不了。",
+  "To keep sessions longer, set this in {}:": "想保留得更久，在 {} 里加上这一行：",
+  "May be deleted in the next {} days": "未来 {} 天内可能被删除",
+  "Claude Code docs": "Claude Code 文档"
 }

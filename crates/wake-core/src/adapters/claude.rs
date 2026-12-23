@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -265,9 +265,15 @@ fn read_lineage(path: &Path) -> Result<Lineage> {
     })
 }
 
+/// 本机默认的 Claude 目录(`~/.claude`)。默认实例与清理期限的提醒(`retention`)共用这一处:
+/// 哪天这里认了 `CLAUDE_CONFIG_DIR`,两边一起跟着走
+pub(crate) fn default_home() -> Option<PathBuf> {
+    super::home_dir().map(|home| home.join(".claude"))
+}
+
 impl ClaudeAdapter {
     pub fn new() -> Self {
-        let home = super::home_dir().unwrap_or_default().join(".claude");
+        let home = default_home().unwrap_or_else(|| PathBuf::from(".claude"));
         Self {
             desktop: Some(DesktopIndex::new(super::claude_desktop::sessions_root())),
             ..Self::at(home.join("projects"), Some(home), true)
@@ -563,6 +569,85 @@ struct ParseResult {
     source: Option<String>,
 }
 
+/// 桌面端开的会话的来源徽章
+const DESKTOP_SURFACE: &str = "Desktop";
+/// Agent SDK 与 `claude -p` 的来源徽章;桌面会话里继承来的入口也记它
+const SDK_SURFACE: &str = "SDK";
+
+/// 这个入口是不是 Claude 桌面端 / Cowork
+fn is_desktop_entrypoint(entrypoint: &str) -> bool {
+    matches!(
+        entrypoint,
+        "claude-desktop" | "claude-desktop-3p" | "local-agent" | "local_agent"
+    )
+}
+
+/// 找第一个入口最多读几行(桌面端的转录开头有几行不带入口的记录)
+const ENTRYPOINT_HEAD_LINES: usize = 200;
+/// 找最后一个入口先读文件末尾这么多字节,没找到再从头读
+const ENTRYPOINT_TAIL_BYTES: u64 = 256 * 1024;
+
+/// 这份转录算不算桌面端的会话——Claude Code 清理旧转录时不限期保留的那种(`retention`):在桌面端 /
+/// Cowork 开的,或最后一次在那里续的。看的是**文件里**第一个与最后一个入口的原值。`source` 是
+/// 索引里的来源徽章,只用来省掉读文件:
+/// - Desktop:桌面端开的,不用读;
+/// - 没挂徽章:解析时整份转录里一个入口都没读到,不用再翻(老版本写的转录没有这个字段,整份
+///   再读一遍也是白读);
+/// - 其余都读:徽章不总等于文件里的第一个入口——分支的徽章取自己写的行、跳过从原件复制来的
+///   那段(见 `parse_claude_jsonl`),继承来的入口记成 SDK。
+///
+/// 这一刻读不出文件给 Err(调用方别把它当成结论记下来)
+pub(crate) fn desktop_kept(source: Option<&str>, path: &Path) -> std::io::Result<bool> {
+    let desktop =
+        |entrypoint: Option<String>| entrypoint.is_some_and(|e| is_desktop_entrypoint(&e));
+    Ok(match source {
+        Some(DESKTOP_SURFACE) => true,
+        None => false,
+        Some(_) => desktop(first_entrypoint(path)?) || desktop(last_entrypoint(path)?),
+    })
+}
+
+/// 一行里只看入口
+#[derive(Deserialize)]
+struct EntrypointRow {
+    entrypoint: Option<String>,
+}
+
+fn first_entrypoint(path: &Path) -> std::io::Result<Option<String>> {
+    let file = fs::File::open(path)?;
+    for row in jsonl_rows::<EntrypointRow, _>(BufReader::new(file)).take(ENTRYPOINT_HEAD_LINES) {
+        if let Some(entrypoint) = row?.and_then(|row| row.entrypoint) {
+            return Ok(Some(entrypoint));
+        }
+    }
+    Ok(None)
+}
+
+fn last_entrypoint(path: &Path) -> std::io::Result<Option<String>> {
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(ENTRYPOINT_TAIL_BYTES);
+    // 从中间读起时第一行多半是半行,解析不出自然跳过
+    file.seek(SeekFrom::Start(start))?;
+    let last = last_entrypoint_from(&mut file)?;
+    if last.is_some() || start == 0 {
+        return Ok(last);
+    }
+    // 末尾是几行很大的工具结果、一个入口都没读到:从头顺着读,只留最后一个
+    file.seek(SeekFrom::Start(0))?;
+    last_entrypoint_from(&mut file)
+}
+
+/// 从文件当前位置读到末尾,最后一个记了入口的行
+fn last_entrypoint_from(file: &mut fs::File) -> std::io::Result<Option<String>> {
+    let mut last = None;
+    for row in jsonl_rows_containing::<EntrypointRow, _>(BufReader::new(file), "\"entrypoint\"") {
+        if let Some(entrypoint) = row?.and_then(|row| row.entrypoint) {
+            last = Some(entrypoint);
+        }
+    }
+    Ok(last)
+}
+
 /// 这一行记的入口(`entrypoint`,Claude Code 的 `CLAUDE_CODE_ENTRYPOINT`)→ 来源徽章。名字照
 /// Claude Code 2.1.335 程序里的入口表:没设时交互的命令行是 cli、`-p` 是 sdk-cli;桌面端
 /// (Code 标签页)几种、VS Code 扩展、Agent SDK、`mcp serve`、GitHub Action、云端各入口
@@ -572,14 +657,14 @@ struct ParseResult {
 fn surface_of(row: &Value) -> Option<String> {
     let entrypoint = text_at(row, "entrypoint")?;
     if true_at(row, "entrypointInherited") {
-        return Some("SDK".to_string());
+        return Some(SDK_SURFACE.to_string());
     }
     Some(
         match entrypoint {
             "cli" => "CLI",
-            "claude-desktop" | "claude-desktop-3p" | "local-agent" | "local_agent" => "Desktop",
+            desktop if is_desktop_entrypoint(desktop) => DESKTOP_SURFACE,
             "claude-vscode" => "IDE extension",
-            "sdk-cli" | "sdk-ts" | "sdk-py" => "SDK",
+            "sdk-cli" | "sdk-ts" | "sdk-py" => SDK_SURFACE,
             "mcp" => "MCP",
             "claude-code-github-action" => "GitHub Action",
             "ssh-remote" => "SSH",

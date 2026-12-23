@@ -928,6 +928,7 @@ impl Workbench {
                                         r.candidate.sessions.iter().map(|s| s.key.clone())
                                     })
                                     .collect();
+                                this.retention_forget(&deleted);
                                 this.cleanup
                                     .inventory
                                     .candidates

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- New: Wake tells you before Claude Code deletes old sessions. A notice above the session list counts the sessions due in the next 7 days; open it to see which ones, and the one setting that keeps them longer (#80, thanks @yifengingit)
+
 ## [0.11.3] — 2026-12-23
 
 - New: Finch sessions are indexed from `~/.finch/pi/sessions`. Wake follows the conversation as it stands now, so answers you regenerated and prompts you edited aren't listed twice, and a session you branched inside Finch is listed under the original. No Open In, since Finch has no command line (#92, thanks @yangmingyuan380)
