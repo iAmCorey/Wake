@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.5] — 2026-12-24
 
 - Fix: Sessions from recent OpenCode versions show the assistant's replies again, not only what you typed (#97)
 
