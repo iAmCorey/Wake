@@ -271,8 +271,11 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 /// "27" = 同一产品有命令行又有桌面端 / IDE 的几家挂上来源徽章(sessions.source):Claude Code 按
 ///       entrypoint、Antigravity 按会话所在的 app 数据目录、Cursor、Qoder、Kimi Code、CodeBuddy;
 ///       Hermes / OpenClaw 的命令行会话也挂 "CLI"。徽章是解析时派生的,老行靠这轮重解析写对。
-///       "26" 已推上 main,所以另起一档
-pub const FTS_FORMAT: &str = "27";
+///       "26" 已推上 main,所以另起一档;
+/// "28" = OpenCode 新版的助手内容从 session_part 读(issue #97),并认上 skill / location-switched /
+///       idle 三种记录:skill 多出一条隐藏消息、后面的 seq 跟着后移,而没有拆分内容的老会话变更戳
+///       没变、不会自己重解析;原先因为这几种记录被记了未知行的会话也靠这一轮清掉
+pub const FTS_FORMAT: &str = "28";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,

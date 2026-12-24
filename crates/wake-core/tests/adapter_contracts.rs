@@ -2922,6 +2922,150 @@ fn opencode_v2_parse_contract() {
     assert_eq!(s1.meta.source, None);
 }
 
+/// OpenCode 2026-10-29 起把助手回复的内容块拆进 `session_part`,消息行只留 `content: []`
+/// 的空壳(issue #97:只读消息行的话新版会话只剩用户的提问)。库在自己的临时目录里搭
+#[test]
+fn opencode_reads_assistant_content_from_session_part() {
+    setup(); // 构造默认 adapter 时会探环境变量与默认位置,先换成假 HOME
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            time_created INTEGER, time_updated INTEGER, model TEXT,
+            tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            time_archived INTEGER, version TEXT
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal)
+        );
+        INSERT INTO session_v2 VALUES
+            ('ocp-0001', NULL, '/Users/tester/Github/wakefx', 'OpenCode split parts',
+             1795000000000, 1795000600000, '{"id":"demo-model","providerID":"opencode"}',
+             10, 5, 2, NULL, '2.3.0');
+        INSERT INTO session_message VALUES
+            ('p-0','ocp-0001','user',0,1795000000000,1795000000000,
+             '{"text":"OpenCode 查一下二维码组件"}'),
+            ('p-1','ocp-0001','assistant',1,1795000001000,1795000001000,
+             '{"model":{"id":"demo-model","providerID":"opencode"},"time":{"created":1795000001000,"completed":1795000001900},"content":[]}'),
+            ('p-2','ocp-0001','skill',2,1795000002000,1795000002000,
+             '{"skill":"sk_1","name":"review","text":"Review skill body"}'),
+            ('p-3','ocp-0001','assistant',3,1795000003000,1795000003000,
+             '{"content":[{"type":"text","text":"没拆过的老行,内容还在消息行里。"}]}'),
+            ('p-4','ocp-0001','assistant',4,1795000004000,1795000004000,
+             '{"content":[{"type":"text","text":"后写进消息行的一段"}]}'),
+            ('p-5','ocp-0001','location-switched',5,1795000005000,1795000005000,'{}'),
+            ('p-6','ocp-0001','idle',6,1795000006000,1795000006000,'{}'),
+            -- 出错的一轮、还在生成的一轮:没有内容是正常的
+            ('p-7','ocp-0001','assistant',7,1795000007000,1795000007000,
+             '{"time":{"created":1795000007000,"completed":1795000007500},"error":{"type":"aborted"},"content":[]}'),
+            ('p-8','ocp-0001','assistant',8,1795000008000,1795000008000,
+             '{"time":{"created":1795000008000},"content":[]}'),
+            -- 正常答完却一块内容都没有:内容多半又换了地方存
+            ('p-9','ocp-0001','assistant',9,1795000009000,1795000009000,
+             '{"time":{"created":1795000009000,"completed":1795000009500},"content":[]}');
+        -- 故意不按 ordinal 的先后插入
+        INSERT INTO session_part VALUES
+            ('p-1','ocp-0001',2,'text',NULL,1795000001300,1795000001300,
+             '{"type":"text","text":"找到泄漏点,已补清理回调。"}'),
+            ('p-1','ocp-0001',0,'reasoning',NULL,1795000001100,1795000001100,
+             '{"type":"reasoning","text":"先找 QrScanner 的挂载点"}'),
+            ('p-1','ocp-0001',1,'tool','call_1',1795000001200,1795000001200,
+             '{"type":"tool","id":"call_1","name":"grep","state":{"status":"completed","input":{"pattern":"useEffect"},"content":[{"type":"text","text":"src/QrScanner.tsx: useEffect(() => watch())"}]}}'),
+            ('p-4','ocp-0001',0,'text',NULL,1795000004100,1795000004100,
+             '{"text":"先拆进 session_part 的一段"}'),
+            ('p-4','ocp-0001',1,'text',NULL,1795000004200,1795000004200,'not json'),
+            -- 挂在用户消息上的块:没有哪条助手消息来领
+            ('p-0','ocp-0001',0,'text',NULL,1795000000100,1795000000100,
+             '{"type":"text","text":"没人领的一块"}');
+        "#,
+    )
+    .unwrap();
+    // 正文长度把 session_part 算上(那一项按字节数):回复写多了,增量扫描才认得出会话变了
+    let stored: i64 = conn
+        .query_row(
+            "SELECT (SELECT SUM(LENGTH(data)) FROM session_message) \
+             + (SELECT SUM(octet_length(data)) FROM session_part)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let adapter = OpencodeAdapter::new().with_custom_root(db);
+    let refs = adapter.list_session_files().expect("opencode list");
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].size, stored);
+    // 会话行停在 1795000600000;内容块都更早,更新时间仍是会话行的
+    assert_eq!(refs[0].mtime_ms, 1795000600000);
+
+    let s = adapter.parse_session(&refs[0]).expect("parse_session");
+    let t = adapter
+        .parse_transcript(&refs[0])
+        .expect("parse_transcript");
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+        ]
+    );
+    // 拆出去的内容按 ordinal 拼回:思考、工具调用、正文
+    let a = &t.mainline[1];
+    assert_eq!(a.text, "找到泄漏点,已补清理回调。");
+    assert_eq!(a.thinking.as_deref(), Some("先找 QrScanner 的挂载点"));
+    assert_eq!(a.tool_calls.len(), 1);
+    assert_eq!(a.tool_calls[0].name, "grep");
+    assert!(a.tool_calls[0]
+        .output
+        .as_deref()
+        .unwrap_or_default()
+        .contains("QrScanner"));
+    assert_eq!(a.model.as_deref(), Some("demo-model"));
+    assert_eq!(t.mainline[2].text, "Review skill body");
+    // 没拆过的老行照旧读消息行
+    assert_eq!(t.mainline[3].text, "没拆过的老行,内容还在消息行里。");
+    // 两处都有:先 session_part,后消息行(块里没写 type 的以 type 列为准)
+    assert_eq!(
+        t.mainline[4].text,
+        "先拆进 session_part 的一段\n\n后写进消息行的一段"
+    );
+    // 未知行三处:解不开的那一行 session_part、正常答完却没有内容的 p-9、没人领的那一块。
+    // 出错的 p-7、还在生成的 p-8 不算;location-switched / idle 是已知的状态记录
+    assert_eq!(s.unknown_line_count, 3);
+    assert_eq!(t.unknown_line_count, 3);
+    assert_eq!(s.meta.message_count, 4);
+    assert_eq!(
+        s.units.iter().map(|u| u.seq).collect::<Vec<_>>(),
+        vec![0, 1, 3, 4]
+    );
+
+    // 内容块原地改写成一样长的、会话行没动:长度不变,靠块自己的更新时间认出变了
+    conn.execute(
+        "UPDATE session_part SET data = replace(data, '泄漏点', '问题点'), \
+         time_updated = 1795000700000 WHERE message_id = 'p-1' AND ordinal = 2",
+        [],
+    )
+    .unwrap();
+    // 库没换文件,列表按库戳缓存:换一个实例重读
+    let again = OpencodeAdapter::new()
+        .with_custom_root(dir.path().join("opencode.db"))
+        .list_session_files()
+        .expect("opencode list again");
+    assert_eq!(again[0].size, stored);
+    assert_eq!(again[0].mtime_ms, 1795000700000);
+}
+
 #[test]
 fn opencode_next_real_schema_contract() {
     let env = setup();
