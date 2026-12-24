@@ -110,7 +110,7 @@ with `--from <that number>` to continue.
   yet. Both print an explanation to stderr.
 - Listings usually end with the index freshness (`Index covers activity up to …`) — the
   newest activity Wake has indexed, not the current time. A stale-looking value usually means
-  Wake is not running, but some agents (Copilot, OpenCode, Antigravity, Hermes, OpenClaw) are
+  Wake is not running, but some agents (Copilot, OpenCode, Hermes, OpenClaw) are
   stored in SQLite and only refresh when Wake launches, on its Refresh button or on
   `wake-cli refresh`, so say what the line shows rather than
   concluding the user did nothing. `show` does not depend on that line — it reads

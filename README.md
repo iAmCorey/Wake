@@ -25,6 +25,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex` and many other fo
 - **One-click resume** — back in your terminal (Terminal, iTerm, Warp, Ghostty, Rex, Kooky…) or in Claude / Codex Desktop, in the right project folder
 - **Manage** — star, pin, export to Markdown, hand a session to another agent, delete to the Trash
 - **Clean up** — find the sessions eating your disk and clear them out in one go
+- **Cleanup notice** — Claude Code deletes sessions it hasn't touched for 30 days by default; Wake tells you which ones are due in the next week and how to keep them longer
 - **Memory** — the notes and instruction files your agents keep (`CLAUDE.md`, `AGENTS.md`, auto-memory, Cursor rules, …), by agent and project
 - **Skills** — every skill your agents have installed, which agents share each one, and which copies have drifted apart
 - **Insights** — activity heatmap, streaks, weekly trends, and your top agents, projects and models
@@ -232,6 +233,9 @@ crates/
 │   ├── scanner.rs   #   single-pass scan: meta + FTS in one go, mtime incremental
 │   ├── watcher.rs   #   notify-based file watching → per-file incremental updates
 │   ├── skills.rs    #   read-only skills overview: each agent's skill folders, grouped by skill
+│   ├── retention.rs #   which Claude Code sessions its own cleanup is about to delete (read-only)
+│   ├── wrapped.rs   #   year in review: counts the year and draws the image
+│   ├── temp_index.rs #  throwaway counts-only index for `wake-cli wrapped` without Wake
 │   ├── db.rs        #   rusqlite (WAL): sessions, the full-text index, memories, stars/pins, tombstones, settings
 │   ├── mcp/         #   wake-mcp: read-only MCP server over stdio (hand-written JSON-RPC, five tools)
 │   ├── cli.rs       #   wake-cli: argv → the same five tools, same text out as MCP
@@ -239,6 +243,7 @@ crates/
 └── wake             # GPUI app (three-pane workbench + ⌘K / Ctrl+K palette)
 plugins/wake         # the Claude Code and Codex plugin: session-start hook + MCP, no binaries of its own
 skills/wake          # the Wake skill, for agents that read skills
+npm/wake-wrapped     # `npx wake-wrapped`: downloads this version's wake-cli from the release and runs `wrapped`
 web/                 # wake.cool (Astro), built from docs/ and CHANGELOG.md
 ```
 
