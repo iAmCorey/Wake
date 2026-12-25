@@ -131,11 +131,15 @@ mod week_delta_tests {
     use super::week_delta;
 
     #[test]
-    fn deltas_read_as_arrows_without_colour_or_suffix() {
-        assert_eq!(week_delta(34, 18).as_deref(), Some("↑ 89%"));
-        assert_eq!(week_delta(24, 25).as_deref(), Some("↓ 4%"));
-        assert_eq!(week_delta(5, 5).as_deref(), Some("0%"));
-        assert_eq!(week_delta(3, 0).as_deref(), Some("New"));
+    fn deltas_read_as_arrows_and_carry_their_direction() {
+        use std::cmp::Ordering::*;
+        let delta = |text: &str, trend| Some((text.to_string(), trend));
+        assert_eq!(week_delta(34, 18), delta("↑ 89%", Greater));
+        assert_eq!(week_delta(24, 25), delta("↓ 4%", Less));
+        assert_eq!(week_delta(5, 5), delta("0%", Equal));
+        // 差得不到 1%:写的是 0%,颜色也按持平,不能一个灰字配上涨的绿
+        assert_eq!(week_delta(1001, 1000), delta("0%", Equal));
+        assert_eq!(week_delta(3, 0), delta("New", Greater));
         assert_eq!(week_delta(0, 0), None);
     }
 }
@@ -8389,15 +8393,17 @@ fn month_ticks(start: chrono::NaiveDate, grid: WeekGrid, cx: &App) -> Div {
     months
 }
 
-/// 一个数 + 下面的标签(11 muted)。`delta` 画在数字右边(11 muted,基线对齐):Last 7 days 的
-/// "↑ 89%" 一类
+/// 一个数 + 下面的标签(11 muted)。`delta` 画在数字右边(11,基线对齐):Last 7 days 的
+/// "↑ 89%" 一类,带着方向——涨了用 success 的绿、跌了用 danger 的红、持平 muted(用户
+/// 2026-12-25 定;箭头照留,不只靠颜色分)
 fn stat_cell(
     value: String,
     label: &'static str,
     size: impl Into<Pixels>,
-    delta: Option<String>,
+    delta: Option<(String, std::cmp::Ordering)>,
     cx: &App,
 ) -> impl IntoElement {
+    use std::cmp::Ordering;
     let theme = cx.theme();
     v_flex()
         .gap(zpx(2.))
@@ -8412,11 +8418,15 @@ fn stat_cell(
                         .text_color(theme.foreground)
                         .child(value),
                 )
-                .when_some(delta, |row, delta| {
+                .when_some(delta, |row, (delta, trend)| {
                     row.child(
                         div()
                             .text_size(FONT_LABEL)
-                            .text_color(theme.muted_foreground)
+                            .text_color(match trend {
+                                Ordering::Greater => theme.success,
+                                Ordering::Less => theme.danger,
+                                Ordering::Equal => theme.muted_foreground,
+                            })
                             .child(delta),
                     )
                 }),
@@ -8512,24 +8522,29 @@ fn trend_caption(layers: &[TrendLayer]) -> String {
 }
 
 /// 与前 7 天比的变化,写在数字右边:"↑ 89%" / "↓ 4%";持平 "0%",前 7 天是 0 写 "New",
-/// 两边都是 0 不写。不用颜色、不写 "vs last week"(节标题的说明已经讲了;用户 2026-12-19)
-fn week_delta(now: i64, before: i64) -> Option<String> {
+/// 两边都是 0 不写。不写 "vs last week"(节标题的说明已经讲了;用户 2026-12-19)。带着方向,
+/// `stat_cell` 按它上色(Greater = 涨,"New" 也算涨);方向跟着写出来的百分比走,四舍五入成 0% 的
+/// 算持平
+fn week_delta(now: i64, before: i64) -> Option<(String, std::cmp::Ordering)> {
+    use std::cmp::Ordering;
     match (now, before) {
         (0, 0) => None,
-        (_, 0) => Some(t("New").to_string()),
+        (_, 0) => Some((t("New").to_string(), Ordering::Greater)),
         _ => {
             let pct = ((now - before) as f64 * 100. / before as f64).round() as i64;
-            Some(match pct {
+            let text = match pct {
                 0 => "0%".to_string(),
                 p if p > 0 => format!("↑ {p}%"),
                 p => format!("↓ {}%", -p),
-            })
+            };
+            Some((text, pct.cmp(&0)))
         }
     }
 }
 
-/// "Last 7 days" 对比行:三个度量(数字 17 semibold)各带与前 7 天的变化。Tokens 不在这里:
-/// 会话级累计量没有时间维度,按创建日切窗会颠倒结果(2026-09-03 Codex review)
+/// "Last 7 days" 对比行:几个度量(数字 17 semibold)各带与前 7 天的变化,序同概览行
+/// (Sessions / Tokens / Prompts)。Tokens 是这 7 天里花掉的(按每次调用的时间,usage 表;
+/// 2026-12-25 起——之前只有会话级的累计、没有时间维度,所以不在这里),两窗都没有就不列
 fn render_week_section(d: &InsightsData, cx: &App) -> AnyElement {
     let (cur, prev) = d.last_week_pair();
     let stat = |label: &'static str, now: i64, before: i64| {
@@ -8544,10 +8559,26 @@ fn render_week_section(d: &InsightsData, cx: &App) -> AnyElement {
             cx,
         ))
         .child(
+            // 四个数带着各自的变化,放大档位 + 窄窗口时放不下就换行(同概览行)
             h_flex()
-                .gap(zpx(40.))
+                .flex_wrap()
+                .gap_x(zpx(40.))
+                .gap_y(SPACE_LG)
                 .items_start()
                 .child(stat(t("Sessions"), cur.sessions, prev.sessions))
+                .when(cur.tokens > 0 || prev.tokens > 0, |row| {
+                    row.child(stat_cell(
+                        // 这 7 天是 0、前 7 天不是:写 "—"(同会话页空白处),不能只剩一个 "↓ 100%"
+                        match cur.tokens {
+                            0 => "—".to_string(),
+                            tokens => fmt_tokens(Some(tokens)),
+                        },
+                        t("Tokens"),
+                        zpx(17.),
+                        week_delta(cur.tokens, prev.tokens),
+                        cx,
+                    ))
+                })
                 .child(stat(t("Prompts"), cur.prompts, prev.prompts))
                 .child(stat(t("Active days"), cur.active_days, prev.active_days)),
         )

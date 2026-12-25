@@ -257,6 +257,7 @@ struct FinchParse {
     messages: Vec<TranscriptMessage>,
     model: Option<String>,
     tokens_used: Option<i64>,
+    usage: Vec<UsageEvent>,
 }
 
 fn parse_finch(path: &Path, decode_images: bool) -> Result<(FinchIndex, FinchParse)> {
@@ -277,6 +278,7 @@ fn parse_finch(path: &Path, decode_images: bool) -> Result<(FinchIndex, FinchPar
     let mut fork_cut: Option<usize> = None;
     // 复制来的那段已经算在父会话的用量里(同 dsh:用量只算分支自己的)
     let mut fork_tokens: Option<i64> = None;
+    let mut fork_calls = 0;
 
     for row in jsonl_values(reader) {
         let Some(row) = row? else {
@@ -320,6 +322,7 @@ fn parse_finch(path: &Path, decode_images: bool) -> Result<(FinchIndex, FinchPar
             if index.header.parent_id.is_some() && Some(id) == index.fork_entry.as_deref() {
                 fork_cut = Some(render.messages.len());
                 fork_tokens = render.tokens_used;
+                fork_calls = render.usage.len();
             }
         });
     }
@@ -341,6 +344,7 @@ fn parse_finch(path: &Path, decode_images: bool) -> Result<(FinchIndex, FinchPar
             messages: render.messages,
             model: render.model,
             tokens_used,
+            usage: render.usage.split_off(fork_calls),
         },
     ))
 }
@@ -441,11 +445,10 @@ impl AgentAdapter for FinchAdapter {
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (index, parsed) = parse_finch(Path::new(&r.file_path), false)?;
         let meta = build_meta(self.agent, r, &index, &parsed);
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            index.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, index.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

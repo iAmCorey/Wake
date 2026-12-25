@@ -568,6 +568,7 @@ struct ClawParse {
     messages: Vec<TranscriptMessage>,
     model: Option<String>,
     tokens_used: Option<i64>,
+    usage: Vec<UsageEvent>,
     /// session_info 的 name(用户/自动命名),标题首选
     name: Option<String>,
     unknown_lines: u32,
@@ -595,6 +596,7 @@ fn render(chain: Vec<Value>, decode_images: bool) -> ClawParse {
         messages: Vec::new(),
         model: None,
         tokens_used: None,
+        usage: Vec::new(),
         name: None,
         unknown_lines: 0,
     };
@@ -673,6 +675,7 @@ fn render(chain: Vec<Value>, decode_images: bool) -> ClawParse {
     p.messages = render.messages;
     p.model = render.model;
     p.tokens_used = render.tokens_used;
+    p.usage = render.usage;
     assign_seq(&mut p.messages);
     p
 }
@@ -859,7 +862,7 @@ impl AgentAdapter for OpenclawAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, p) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(meta, &p.messages, p.unknown_lines))
+        Ok(ParsedSession::derive(meta, &p.messages, p.unknown_lines).with_usage(p.usage))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

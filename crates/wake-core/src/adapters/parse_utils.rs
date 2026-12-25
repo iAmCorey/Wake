@@ -736,29 +736,83 @@ pub fn usage_tokens(usage: &Value) -> i64 {
         .sum()
 }
 
-/// 一份转录的 token 合计,**一次模型调用只算一次**:Claude 系转录(Claude Code、Qoder)把一条回复按
+/// usage 对象 → 这次调用的 token 按类别分开(`TokenKinds`),各项之和恒等于 `usage_tokens`:
+/// Anthropic 形的四项 + `cache_creation` 里按保留时长的拆分;OpenAI completions 形的 prompt /
+/// completion(prompt 里含着缓存前缀,`prompt_tokens_details.cached_tokens` 给了就减出来);
+/// 来源另报的 `total_tokens` 与各项对不上时以它为准(`TokenKinds::fit`)
+pub fn usage_kinds(usage: &Value) -> TokenKinds {
+    let n = |key: &str| usage.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let kinds = TokenKinds::exclusive(
+        n("input_tokens"),
+        n("output_tokens"),
+        n("cache_creation_input_tokens"),
+        n("cache_read_input_tokens"),
+    );
+    let kinds = if kinds.total() > 0 {
+        let lasting = |key: &str| {
+            usage
+                .get("cache_creation")
+                .and_then(|lasting| lasting.get(key))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        };
+        kinds.split_cache_write(
+            lasting("ephemeral_5m_input_tokens"),
+            lasting("ephemeral_1h_input_tokens"),
+        )
+    } else {
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        TokenKinds::input_inclusive(n("prompt_tokens"), n("completion_tokens"), 0, cached)
+    };
+    kinds.fit(usage_tokens(usage))
+}
+
+/// 一份转录的用量明细,**一次模型调用只算一次**:Claude 系转录(Claude Code、Qoder)把一条回复按
 /// 内容块拆成好几行,每行都带着同一次调用的 usage,逐行相加会重复计(本机 Claude Code 多出 1.6 倍,
 /// 2026-12-25)。同一个消息 id 的几行不全一样——先写下的行 output 还没数完、只增不减——所以取最大的
-/// 那份,不取头一份。没有 id 的各算各的
+/// 那份(连同它的模型),不取头一份;时间取这次调用头一行的。没有 id 的各算各的
 #[derive(Default)]
 pub struct UsageLedger {
-    by_message: std::collections::HashMap<String, i64>,
-    unnamed: i64,
+    by_message: std::collections::HashMap<String, usize>,
+    events: Vec<UsageEvent>,
 }
 
 impl UsageLedger {
-    pub fn record(&mut self, message_id: Option<&str>, usage: &Value) {
-        let tokens = usage_tokens(usage);
+    pub fn record(
+        &mut self,
+        message_id: Option<&str>,
+        usage: &Value,
+        timestamp: Option<i64>,
+        model: Option<&str>,
+    ) {
+        let mut event = UsageEvent::new(timestamp, model, usage_kinds(usage));
+        event.fast = usage.get("speed").and_then(Value::as_str) == Some("fast");
         let Some(id) = message_id.filter(|id| !id.trim().is_empty()) else {
-            self.unnamed += tokens;
+            self.events.push(event);
             return;
         };
-        let largest = self.by_message.entry(id.to_string()).or_default();
-        *largest = tokens.max(*largest);
+        match self.by_message.get(id) {
+            Some(&ix) => {
+                let seen = &mut self.events[ix];
+                if event.tokens.total() > seen.tokens.total() {
+                    event.timestamp = seen.timestamp.or(event.timestamp);
+                    event.model = event.model.or(seen.model.take());
+                    *seen = event;
+                }
+            }
+            None => {
+                self.by_message.insert(id.to_string(), self.events.len());
+                self.events.push(event);
+            }
+        }
     }
 
-    pub fn total(&self) -> i64 {
-        self.unnamed + self.by_message.values().sum::<i64>()
+    /// 明细,按每次调用头一回出现的先后(一个 token 都没花的也在,`with_usage` 入口统一滤掉)
+    pub fn into_events(self) -> Vec<UsageEvent> {
+        self.events
     }
 }
 
@@ -2034,16 +2088,108 @@ mod tests {
     fn usage_is_counted_once_per_message() {
         let usage = |output: i64| serde_json::json!({"input_tokens": 10, "output_tokens": output, "cache_read_input_tokens": 100});
         let mut ledger = UsageLedger::default();
-        for output in [1, 1, 30, 5] {
-            ledger.record(Some("a"), &usage(output)); // 取最大的那份,后到的小值不往回减
+        for (at, output) in [1, 1, 30, 5].into_iter().enumerate() {
+            // 取最大的那份,后到的小值不往回减
+            ledger.record(
+                Some("a"),
+                &usage(output),
+                Some(1000 + at as i64),
+                Some(if output == 30 { "big" } else { "small" }),
+            );
         }
-        ledger.record(Some("b"), &usage(2));
-        ledger.record(Some("a"), &usage(30)); // 隔着别的回复再出现,照样不重复计
-        ledger.record(None, &usage(3)); // 没有 id 的各算各的
-        ledger.record(None, &usage(3));
-        ledger.record(Some(""), &usage(4)); // 空 id 就是没有 id
-        ledger.record(Some(" "), &usage(4));
-        assert_eq!(ledger.total(), 140 + 112 + 113 * 2 + 114 * 2);
+        ledger.record(Some("b"), &usage(2), Some(2000), None);
+        ledger.record(Some("a"), &usage(30), Some(3000), Some("late")); // 隔着别的回复再出现,照样不重复计
+        ledger.record(None, &usage(3), None, None); // 没有 id 的各算各的
+        ledger.record(None, &usage(3), None, None);
+        ledger.record(Some(""), &usage(4), None, None); // 空 id 就是没有 id
+        ledger.record(Some(" "), &usage(4), None, None);
+        let events = ledger.into_events();
+        assert_eq!(usage_total(&events), Some(140 + 112 + 113 * 2 + 114 * 2));
+        assert_eq!(events.len(), 6);
+        // 时间是这次调用头一行的,类别与模型是最大那份的
+        assert_eq!(events[0].timestamp, Some(1000));
+        assert_eq!(events[0].model.as_deref(), Some("big"));
+        assert_eq!(
+            events[0].tokens,
+            TokenKinds {
+                input: 10,
+                output: 30,
+                cache_read: 100,
+                ..TokenKinds::default()
+            }
+        );
+    }
+
+    /// 各项之和恒等于 `usage_tokens`:拆分只是把同一个合计分开放
+    #[test]
+    fn usage_kinds_always_add_up_to_the_total() {
+        let shapes = [
+            // Anthropic 形,缓存写入按保留时长拆开
+            serde_json::json!({"input_tokens": 3, "output_tokens": 40, "cache_creation_input_tokens": 500,
+                "cache_read_input_tokens": 9000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 300}}),
+            // 拆分比总数大:按总数封顶
+            serde_json::json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 100,
+                "cache_creation": {"ephemeral_5m_input_tokens": 90, "ephemeral_1h_input_tokens": 90}}),
+            // 拆分不足:剩下的留在没说多久那一项
+            serde_json::json!({"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 100,
+                "cache_creation": {"ephemeral_1h_input_tokens": 60}}),
+            // 另报的合计比各项多:多的分不出类别
+            serde_json::json!({"input_tokens": 10, "output_tokens": 5, "total_tokens": 40}),
+            // 另报的合计比各项少:input 里含着缓存
+            serde_json::json!({"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 80,
+                "total_tokens": 105}),
+            // 只有合计
+            serde_json::json!({"total_tokens": 77}),
+            // OpenAI completions 形:prompt 里含着缓存前缀
+            serde_json::json!({"prompt_tokens": 12, "completion_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 5}}),
+            serde_json::json!({}),
+        ];
+        for usage in &shapes {
+            assert_eq!(usage_kinds(usage).total(), usage_tokens(usage), "{usage}");
+        }
+        let split = usage_kinds(&shapes[0]);
+        assert_eq!((split.input, split.output, split.cache_read), (3, 40, 9000));
+        assert_eq!(
+            (
+                split.cache_write_5m,
+                split.cache_write_1h,
+                split.cache_write
+            ),
+            (200, 300, 0)
+        );
+        let capped = usage_kinds(&shapes[1]);
+        assert_eq!(
+            (
+                capped.cache_write_5m,
+                capped.cache_write_1h,
+                capped.cache_write
+            ),
+            (90, 10, 0)
+        );
+        let short = usage_kinds(&shapes[2]);
+        assert_eq!(
+            (
+                short.cache_write_5m,
+                short.cache_write_1h,
+                short.cache_write
+            ),
+            (0, 60, 40)
+        );
+        assert_eq!(usage_kinds(&shapes[3]).unsplit, 25);
+        let overlapping = usage_kinds(&shapes[4]);
+        assert_eq!((overlapping.input, overlapping.cache_read), (20, 80));
+        assert_eq!(usage_kinds(&shapes[5]), TokenKinds::unsplit(77));
+        let completions = usage_kinds(&shapes[6]);
+        assert_eq!(
+            (
+                completions.input,
+                completions.cache_read,
+                completions.output
+            ),
+            (7, 5, 8)
+        );
     }
 
     /// 用户按停时补写的那一行不是提问;正文里引用到它的照算人话

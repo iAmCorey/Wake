@@ -164,7 +164,7 @@ impl HermesAdapter {
             size_bytes: r.size,
             git_branch: None,
             model: row.model.clone().filter(|m| !m.is_empty()),
-            tokens_used: (row.tokens > 0).then_some(row.tokens),
+            tokens_used: Some(row.tokens.total()).filter(|tokens| *tokens > 0),
             archived: false,
             // 启动面:命令行挂 "CLI",消息渠道(telegram/discord/…)原样
             source: launch_surface(row.source.as_deref()),
@@ -175,7 +175,10 @@ impl HermesAdapter {
     }
 
     /// 单会话解析:会话行取缓存的聚合表,只有消息按会话查
-    fn parse(&self, r: &SessionFileRef) -> Result<(SessionMeta, Vec<TranscriptMessage>)> {
+    fn parse(
+        &self,
+        r: &SessionFileRef,
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, TokenKinds)> {
         let db = self
             .db_for_ref(r)
             .ok_or_else(|| anyhow!("hermes store for {} not in this instance", r.file_path))?;
@@ -283,7 +286,7 @@ impl HermesAdapter {
         }
         assign_seq(&mut messages);
         let meta = Self::build_meta(r, &row, &messages);
-        Ok((meta, messages))
+        Ok((meta, messages, row.tokens))
     }
 }
 
@@ -306,7 +309,8 @@ struct HermesRow {
     title: String,
     started_ms: i64,
     updated_ms: i64,
-    tokens: i64,
+    /// 会话级的累计,按类别分开(Hermes 不逐次记;推理并进输出)
+    tokens: TokenKinds,
     message_count: i64,
     content_len: i64,
     /// `/branch`、上下文压缩续段、子代理委派都会设它;这些仍是用户可见的
@@ -351,15 +355,15 @@ fn query_rows(ro: &SqliteRo, db: &HermesDb) -> Option<Vec<HermesRow>> {
     };
     let sql = format!(
         "SELECT s.id, s.source, s.model, {title_col}, s.started_at, s.ended_at,
-                COALESCE(s.input_tokens,0) + COALESCE(s.output_tokens,0) + {} + {} + {},
-                COUNT(m.id), COALESCE(MAX(m.timestamp), 0),
+                COALESCE(s.input_tokens,0), COUNT(m.id), COALESCE(MAX(m.timestamp), 0),
                 COALESCE(SUM(LENGTH(COALESCE(m.content,'')) + LENGTH(COALESCE(m.tool_calls,''))), 0),
-                s.parent_session_id, {delegated_col}
+                s.parent_session_id, {delegated_col},
+                COALESCE(s.output_tokens,0) + {}, {}, {}
          FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
          GROUP BY s.id",
-        col(schema.cache_read, "cache_read_tokens"),
-        col(schema.cache_write, "cache_write_tokens"),
         col(schema.reasoning_tokens, "reasoning_tokens"),
+        col(schema.cache_write, "cache_write_tokens"),
+        col(schema.cache_read, "cache_read_tokens"),
     );
     let mut stmt = ro.conn.prepare(&sql).ok()?;
     let rows = stmt
@@ -374,7 +378,8 @@ fn query_rows(ro: &SqliteRo, db: &HermesDb) -> Option<Vec<HermesRow>> {
                 title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 started_ms: secs_to_ms(started),
                 updated_ms: secs_to_ms(ended.max(last_msg).max(started)),
-                tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                // 四项互不重叠:input 不含缓存
+                tokens: TokenKinds::exclusive(r.get(6)?, r.get(12)?, r.get(13)?, r.get(14)?),
                 message_count: r.get(7)?,
                 content_len: r.get(9)?,
                 parent_id: r.get::<_, Option<String>>(10)?.filter(|p| !p.is_empty()),
@@ -475,12 +480,12 @@ impl AgentAdapter for HermesAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages) = self.parse(r)?;
-        Ok(ParsedSession::derive(meta, &messages, 0))
+        let (meta, messages, tokens) = self.parse(r)?;
+        Ok(ParsedSession::derive(meta, &messages, 0).with_total(tokens))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages) = self.parse(r)?;
+        let (meta, messages, _) = self.parse(r)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

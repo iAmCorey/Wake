@@ -511,6 +511,23 @@ fn epoch_at(v: &Value, key: &str) -> i64 {
     v.get(key).map(to_epoch_ms).unwrap_or(0)
 }
 
+/// 首行 `tokenUsage` 里会话级的累计(craft 不逐次记),按类别分开:合计是 `totalTokens`(没有就是
+/// 输入加输出),inputTokens 里含着缓存读写
+fn header_tokens(header: &Value) -> TokenKinds {
+    let usage = header.get("tokenUsage").unwrap_or(&Value::Null);
+    let count = |key: &str| usage.get(key).and_then(Value::as_f64).unwrap_or(0.0) as i64;
+    let kinds = TokenKinds::input_inclusive(
+        count("inputTokens"),
+        count("outputTokens"),
+        count("cacheCreationTokens"),
+        count("cacheReadTokens"),
+    );
+    match count("totalTokens") {
+        0 => kinds,
+        total => kinds.fit(total),
+    }
+}
+
 fn build_meta(r: &SessionFileRef, p: &CraftParse) -> SessionMeta {
     let path = Path::new(&r.file_path);
     let h = &p.header;
@@ -543,12 +560,7 @@ fn build_meta(r: &SessionFileRef, p: &CraftParse) -> SessionMeta {
         .into_iter()
         .find(|t| *t > 0)
         .unwrap_or(r.mtime_ms);
-    let usage = h.get("tokenUsage").unwrap_or(&Value::Null);
-    let count = |key: &str| usage.get(key).and_then(Value::as_f64).unwrap_or(0.0) as i64;
-    let tokens = match count("totalTokens") {
-        0 => count("inputTokens") + count("outputTokens"),
-        total => total,
-    };
+    let tokens = header_tokens(h).total();
     SessionMeta {
         key: session_key_of(&r.native_id),
         id: r.native_id.clone(),
@@ -614,7 +626,8 @@ impl AgentAdapter for CraftAdapter {
             build_meta(r, &parsed),
             &parsed.messages,
             parsed.unknown_lines,
-        ))
+        )
+        .with_total(header_tokens(&parsed.header)))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
@@ -671,10 +684,6 @@ impl AgentAdapter for CraftAdapter {
     /// 首行(隐藏会话的也算——它们 file_ref 不收)与回合锚点边车决定父子关系与认领
     fn is_snapshot_event(&self, path: &Path) -> bool {
         path.file_name().is_some_and(|n| n == SESSION_FILE) || path.ends_with(CLAUDE_ANCHORS)
-    }
-
-    fn manages_claims(&self) -> bool {
-        true
     }
 
     /// Claude 后端的会话在 `~/.claude/projects` 里各有一份引擎转录。隐藏的 mini 编辑

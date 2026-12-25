@@ -73,6 +73,20 @@ impl AgentId {
         AgentId::Finch,
     ];
 
+    /// 这家的会话没了以后,别家目录里那份引擎转录会以别家的身份回到列表(外壳认领;
+    /// `AgentAdapter::manages_claims` 默认就取它,同一件事只在这里说一遍)。所以它的会话出库时
+    /// 不留用量——回来的那份自己带着数,留了就算两遍
+    pub fn engine_copy_returns(self) -> bool {
+        matches!(self, AgentId::CraftAgents)
+    }
+
+    /// 分支 / 分叉开头那段从原会话复制来的历史,只在原会话的转录还在时才折起来(Claude Code 的
+    /// 分支、Droid 的 fork、Alma 的分支;见各自 adapter)。原会话没了、数字却留着时,展开的分支
+    /// 不能把那段再算一遍:出库时给这几家还在的分支记下"从哪一刻起才是自己的"(usage_floors)
+    pub fn branch_unfolds_without_source(self) -> bool {
+        matches!(self, AgentId::ClaudeCode | AgentId::Droid | AgentId::Alma)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             AgentId::ClaudeCode => "claude-code",
@@ -601,6 +615,181 @@ pub struct ParsedSession {
     /// (外壳, 原生 id)。引擎那一家解析时按内容认出来(`parse_utils::shell_context`);原件在索引里时
     /// 扫描把它记成认领、不入库,原件不在了放回来(不变量 9,`Store::sync_linked_claims`)
     pub copy_of: Option<(AgentId, String)>,
+    /// 这个会话花掉的 token 的明细:一次模型调用一笔,来源只给合计的一笔了事,落 usage 表
+    /// (`ParsedSession::with_usage`)。各笔之和不超过 `meta.tokens_used`;差的那部分(来源
+    /// 另报的合计比逐次相加的大,或者这家根本不逐次记)入库时补成一行(`db::replace_usage`)
+    pub usage: Vec<UsageEvent>,
+}
+
+/// 一笔用量里的 token,按计费方式分开。各项互不重叠,加起来就是这一笔的合计(口径见
+/// `SessionMeta::tokens_used`)——分开存是为了以后按各家的单价估算花费,合计仍是原来那个数
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenKinds {
+    /// 没走缓存的输入
+    pub input: i64,
+    /// 输出(含推理)
+    pub output: i64,
+    /// 写进缓存、保留 5 分钟的
+    pub cache_write_5m: i64,
+    /// 写进缓存、保留 1 小时的
+    pub cache_write_1h: i64,
+    /// 写进缓存、来源没说保留多久的
+    pub cache_write: i64,
+    /// 从缓存读出来的
+    pub cache_read: i64,
+    /// 来源只给了合计、分不出是哪一类的
+    pub unsplit: i64,
+}
+
+impl TokenKinds {
+    /// 四项互不重叠的来源(Anthropic 形:input 不含缓存)
+    pub fn exclusive(input: i64, output: i64, cache_write: i64, cache_read: i64) -> Self {
+        Self {
+            input: input.max(0),
+            output: output.max(0),
+            cache_write: cache_write.max(0),
+            cache_read: cache_read.max(0),
+            ..Self::default()
+        }
+    }
+
+    /// input 里已经含着缓存读写的来源(OpenAI 形:Codex、Alma、Craft):合计就是 input + output,
+    /// 缓存那两项由 `fit` 从 input 里减出来,免得加重(缓存比 input 还多的整笔当作分不开的)
+    pub fn input_inclusive(input: i64, output: i64, cache_write: i64, cache_read: i64) -> Self {
+        Self::exclusive(input, output, cache_write, cache_read)
+            .fit(input.max(0).saturating_add(output.max(0)))
+    }
+
+    /// 只有合计
+    pub fn unsplit(total: i64) -> Self {
+        Self {
+            unsplit: total.max(0),
+            ..Self::default()
+        }
+    }
+
+    pub fn total(&self) -> i64 {
+        self.prompt()
+            .saturating_add(self.output)
+            .saturating_add(self.unsplit)
+    }
+
+    /// 这一次调用送进模型的长度(输入 + 缓存读写):有的模型提示超过某个长度就换一套单价
+    pub fn prompt(&self) -> i64 {
+        self.input
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.cache_read)
+    }
+
+    /// 缓存写入按保留时长分开(来源给了的话):两段加起来超过总数的按总数封顶,不足的留在
+    /// "没说多久"那一项里——总数是准的,拆分偶尔对不上(Claude Code 一次调用中途换了模型时,
+    /// 顶层只报最后一段)
+    pub fn split_cache_write(mut self, five_minutes: i64, one_hour: i64) -> Self {
+        let total = self.cache_write_5m + self.cache_write_1h + self.cache_write;
+        self.cache_write_5m = five_minutes.clamp(0, total);
+        self.cache_write_1h = one_hour.clamp(0, total - self.cache_write_5m);
+        self.cache_write = total - self.cache_write_5m - self.cache_write_1h;
+        self
+    }
+
+    /// 让各项之和等于来源报的合计 `total`(合计是会话 token 数的口径,不能因为拆分而变):
+    /// 少的补进 `unsplit`;多的说明 input 里含着别的项,从 input 里减,还多就整笔当作分不开的
+    pub fn fit(mut self, total: i64) -> Self {
+        let total = total.max(0);
+        let sum = self.total();
+        if sum < total {
+            self.unsplit += total - sum;
+        } else if sum > total {
+            let excess = sum - total;
+            if self.input >= excess {
+                self.input -= excess;
+            } else {
+                return Self::unsplit(total);
+            }
+        }
+        self
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(other.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.unsplit = self.unsplit.saturating_add(other.unsplit);
+    }
+}
+
+/// 会话里的一笔用量:一次模型调用,或者来源只给得出的一段合计
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageEvent {
+    /// 这一笔发生的时间(epoch ms);None = 来源不记,入库时落在会话开始那一刻
+    pub timestamp: Option<i64>,
+    /// 这一笔用的模型;None = 来源不记,入库时用会话的模型
+    pub model: Option<String>,
+    /// 快速模式下的调用(同一个模型单价更高)
+    pub fast: bool,
+    /// 这次调用的提示长度落在哪一档(`prompt_tier`);不是单次调用的记 0
+    pub tier: u8,
+    pub tokens: TokenKinds,
+}
+
+impl UsageEvent {
+    /// 一次模型调用
+    pub fn new(timestamp: Option<i64>, model: Option<&str>, tokens: TokenKinds) -> Self {
+        Self {
+            timestamp: timestamp.filter(|ts| *ts > 0),
+            model: model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            fast: false,
+            tier: prompt_tier(tokens.prompt()),
+            tokens,
+        }
+    }
+
+    /// 只有会话级合计的来源:一笔了事,时间与模型入库时跟会话走
+    pub fn session_total(tokens: TokenKinds) -> Self {
+        Self {
+            tier: 0,
+            ..Self::new(None, None, tokens)
+        }
+    }
+}
+
+/// 几笔用量的合计;0 给 None(`SessionMeta::tokens_used` 的"这家不记")
+pub fn usage_total(usage: &[UsageEvent]) -> Option<i64> {
+    let total = usage
+        .iter()
+        .fold(0i64, |sum, event| sum.saturating_add(event.tokens.total()));
+    (total > 0).then_some(total)
+}
+
+/// usage 表一格的长度:15 分钟。每行的 `slot` 是这一格的起点(epoch ms,UTC)。世界上所有时区
+/// 与 UTC 的差都是 15 分钟的整数倍,所以按格存、读的时候再换成本地日期,换时区也不会算错天
+pub const USAGE_SLOT_MS: i64 = 15 * 60 * 1000;
+
+/// 时间 → 它所在那一格的起点;没有时间(0 或负数)给 0,入库后不进任何一天、只进合计
+pub fn usage_slot(timestamp_ms: i64) -> i64 {
+    if timestamp_ms > 0 {
+        timestamp_ms - timestamp_ms % USAGE_SLOT_MS
+    } else {
+        0
+    }
+}
+
+/// 一次调用的提示长度落在哪一档(usage.tier):0 = 10 万以内,1 = 20 万以内,2 = 27.2 万以内,
+/// 3 = 更长。三条线是眼下各家"长提示换单价"的门槛(Claude Haiku 5.5 的 10 万、Gemini 的 20 万、
+/// GPT 的 27.2 万);只有合计、不知道每次多长的记 0
+pub fn prompt_tier(prompt_tokens: i64) -> u8 {
+    [100_000, 200_000, 272_000]
+        .iter()
+        .filter(|limit| prompt_tokens > **limit)
+        .count() as u8
 }
 
 #[derive(Debug, Clone, Default)]
@@ -668,8 +857,8 @@ pub struct SearchFilter {
     pub limit: i64,
 }
 
-/// Insights 页统计快照(`Store::insights` 一次算好)。口径与主 UI 一致:
-/// 全部 `archived = 0`;"prompts" = 主线用户消息(role=user 且非 sidechain)。
+/// Insights 页统计快照(`Store::insights` 一次算好)。归档了的会话也算(2026-12-25:数的是
+/// 真用过的,归档只管列表里看不看得见);"prompts" = 主线用户消息(role=user 且非 sidechain)。
 /// daily 是**全时段**活跃日谱(仅含有时间戳的行,升序)——热力图窗口、
 /// streak、busiest day 都由它派生,不另设第二份日数据。
 #[derive(Debug, Clone, Default)]
@@ -679,18 +868,19 @@ pub struct InsightsData {
     pub as_of: chrono::NaiveDate,
     pub sessions: i64,
     pub prompts: i64,
-    /// SUM(tokens_used);多数 adapter 无 token 数据,0 = 不展示
+    /// 全部 token(usage 表各行之和);多数 adapter 无 token 数据,0 = 不展示
     pub tokens: i64,
-    /// Last 7 days 窗(`week_window_start(as_of)` 到 as_of,按会话创建日归窗,与 `daily_sessions`
-    /// 同一张去重表)里会话的 token 合计;子会话照算(同 `tokens`)。`tokens_used` 是会话终身累计,
-    /// 七天前开、这周还在跑的会话不计入——会话页空白处的"近 7 天 token"用(2026-12-19)
-    pub tokens_7d: i64,
+    /// 按花掉那天的 (日, token) 序列(升序,不含未来日;没有时间的用量不在里面,只进 `tokens`)。
+    /// "Last 7 days" 的 Tokens(`week_ending(..).tokens`,会话页空白处的"近 7 天 token"也是它:
+    /// 按每次调用的时间归窗,七天前开、这周还在跑的会话这周花的照算,子会话照算)与周对比由它派生
+    pub daily_tokens: Vec<(chrono::NaiveDate, i64)>,
     /// Last 7 days 窗里有会话的项目(会话口径同 `daily_sessions`:用户自己开的、按创建日归窗、
-    /// 同一张去重表;各项会话数之和 = Last 7 days 的 Sessions),按最近活动倒序。会话页空白处
+    /// 同一张去重表;各项会话数之和 = Last 7 days 的 Sessions,只差这周开了、已经归档或转录没了
+    /// 的——那些只在数里,点进去的列表里没有),按最近活动倒序。会话页空白处
     /// "Projects this week" 用(2026-12-20)
     pub projects_week: Vec<ProjectActivity>,
-    /// 全部会话按项目(口径同概览的 Sessions),按最近活动倒序——这周一条会话都没有时,空白处退到
-    /// "Recent projects" 用它
+    /// 还在列表里的全部会话按项目(同样不含归档了的、转录没了的),按最近活动倒序——这周一条会话
+    /// 都没有时,空白处退到 "Recent projects" 用它
     pub projects_recent: Vec<ProjectActivity>,
     pub project_count: i64,
     /// 最早会话 created_at(ms);0 = 库内无有效时间
@@ -713,14 +903,12 @@ pub struct InsightsData {
     /// 全量模型,同上
     pub models: Vec<UsageTally>,
     /// 按会话创建日的 (日, 会话数) 序列(升序,仅有效日期、不含未来日)。
-    /// "Last 7 days" 周对比由它与 daily 派生。tokens 不进这里:`tokens_used`
-    /// 是会话终身累计量,没有时间维度,按创建日切窗会把十天前开的长会话的
-    /// 全部用量记到上一窗(2026-09-03 Codex review)
+    /// "Last 7 days" 周对比由它与 daily、daily_tokens 派生
     pub daily_sessions: Vec<(chrono::NaiveDate, i64)>,
     /// 各 agent 近 53 周(周一起始,末项 = as_of 所在周)的每周 prompts;
     /// 与热力图同一时间窗,按总量降序。**不按模型出趋势**:messages 表没有
     /// 逐条 model,会话级 `model` 是末态,按它归因会把整段历史改写成最后
-    /// 用的那个模型(同一 review)
+    /// 用的那个模型(2026-09-03 Codex review)
     pub trend_agents: Vec<TrendSeries>,
     /// 近 7 天各家 agent 查 Wake 的次数,按接入渠道分列(总数降序,只含 >0 的家)。
     /// 窗与 Last 7 days 同(as_of 收尾的 7 天),按每次调用所在消息的时刻归窗,
@@ -746,6 +934,8 @@ pub struct WindowStats {
     pub sessions: i64,
     pub prompts: i64,
     pub active_days: i64,
+    /// 窗里花掉的 token(按每次调用的时间)
+    pub tokens: i64,
 }
 
 /// 趋势图的一条序列:`weekly` 长 TREND_WEEKS,末项是 as_of 所在周,向前逐周
@@ -765,8 +955,9 @@ impl TrendSeries {
 pub const TREND_WEEKS: usize = 53;
 
 impl InsightsData {
-    /// 有没有可看的:任何一条未归档的会话,agent 派出去的子会话也算——会话数不算它们,
-    /// 它们的 token 与榜单照样要显示,不能拿 `sessions > 0` 判(榜单每家 agent 一行,含子会话)
+    /// 有没有可看的:任何一条会话(归档了的、转录没了数字还留着的都算),agent 派出去的子会话也算
+    /// ——会话数不算它们,它们的 token 与榜单照样要显示,不能拿 `sessions > 0` 判(榜单每家 agent
+    /// 一行,含子会话)
     pub fn has_activity(&self) -> bool {
         !self.agents.is_empty()
     }
@@ -781,24 +972,24 @@ impl InsightsData {
     }
 
     /// 以 `ending` 收尾的 7 天闭区间内的度量。会话按创建日归属,prompts 按
-    /// 消息日;active_days 数的是有 prompt 的日子(与热力图同口径)。两个日序列
-    /// 都升序,二分定位后只读窗内的行(每帧调用,别线性扫全史)
+    /// 消息日,token 按花掉那天;active_days 数的是有 prompt 的日子(与热力图同口径)。
+    /// 三个日序列都升序,二分定位后只读窗内的行(每帧调用,别线性扫全史)
     pub fn week_ending(&self, ending: chrono::NaiveDate) -> WindowStats {
         let start = week_window_start(ending);
-        let mut w = WindowStats::default();
-        let from = self.daily.partition_point(|(d, _)| *d < start);
-        for (_, n) in self.daily[from..].iter().take_while(|(d, _)| *d <= ending) {
-            w.prompts += n;
-            w.active_days += 1;
+        let window = |days: &[(chrono::NaiveDate, i64)]| -> (i64, i64) {
+            let from = days.partition_point(|(d, _)| *d < start);
+            days[from..]
+                .iter()
+                .take_while(|(d, _)| *d <= ending)
+                .fold((0, 0), |(sum, n), (_, v)| (sum + v, n + 1))
+        };
+        let (prompts, active_days) = window(&self.daily);
+        WindowStats {
+            sessions: window(&self.daily_sessions).0,
+            prompts,
+            active_days,
+            tokens: window(&self.daily_tokens).0,
         }
-        let from = self.daily_sessions.partition_point(|(d, _)| *d < start);
-        for (_, sessions) in self.daily_sessions[from..]
-            .iter()
-            .take_while(|(d, _)| *d <= ending)
-        {
-            w.sessions += sessions;
-        }
-        w
     }
 
     /// 最近 7 天与其前 7 天

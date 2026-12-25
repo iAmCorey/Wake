@@ -58,7 +58,7 @@
 //! 本机目录还是空的:目录名规则对真机核过(`default-0e81bcb7a4286b1b` 正是库里唯一
 //! 工作区 `~/.zcode/workspace/default` 的 hash),文件格式按源码推断、**未经真机验证**
 //! (OpenClaw / CodeBuddy 同款),fixture 合成。
-use super::opencode::{parse_v1_messages, V1Query};
+use super::opencode::{message_usage, parse_v1_messages, V1Query};
 use super::parse_utils::*;
 use super::sqlite_ro::{
     db_cache_stamp, open_sqlite_ro, strip_virtual_path, table_columns, virtual_path, SqliteRo,
@@ -165,7 +165,8 @@ impl ZcSchema {
 struct Parsed {
     messages: Vec<TranscriptMessage>,
     unknown: u32,
-    tokens: i64,
+    /// 每次模型调用花掉的 token(只算复制来的历史之后的)
+    usage: Vec<UsageEvent>,
 }
 
 impl ZcodeAdapter {
@@ -266,7 +267,7 @@ impl ZcodeAdapter {
         &self,
         r: &SessionFileRef,
         decode_images: bool,
-    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32)> {
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32, Vec<UsageEvent>)> {
         let _image_budget = transcript_image_decode_budget(decode_images);
         if Path::new(strip_virtual_path(&r.file_path)) != self.db.as_path() {
             return Err(anyhow!("zcode database is outside adapter roots"));
@@ -279,7 +280,7 @@ impl ZcodeAdapter {
             .ok_or_else(|| anyhow!("zcode session {} not in db", r.native_id))?;
         let parsed = parse_messages(&ro, &r.native_id, decode_images, &schema.query())?;
         let meta = build_meta(r, &row, &parsed);
-        Ok((meta, parsed.messages, parsed.unknown))
+        Ok((meta, parsed.messages, parsed.unknown, parsed.usage))
     }
 }
 
@@ -314,7 +315,7 @@ fn build_meta(r: &SessionFileRef, row: &ZcRow, parsed: &Parsed) -> SessionMeta {
         git_branch: None,
         // 同一会话会换模型,取最后一条 assistant 用的
         model: parsed.messages.iter().rev().find_map(|m| m.model.clone()),
-        tokens_used: (parsed.tokens > 0).then_some(parsed.tokens),
+        tokens_used: usage_total(&parsed.usage),
         archived: row.archived,
         // 列出的都是桌面端里的任务或任务里的会话,没有可打的 via 徽章
         source: None,
@@ -472,7 +473,7 @@ fn parse_messages(
     decode_images: bool,
     query: &V1Query,
 ) -> Result<Parsed> {
-    let mut tokens = 0i64;
+    let mut usage: Vec<UsageEvent> = Vec::new();
     // 已拼出几条消息;最后一条复制边界(含)之前有几条
     let mut built = 0usize;
     let mut inherited = 0usize;
@@ -481,10 +482,8 @@ fn parse_messages(
             let semantics = md.get("semantics");
             let semantic = |key: &str| semantics.and_then(|s| s.get(key)).and_then(Value::as_str);
             if role == Role::Assistant {
-                tokens += md
-                    .pointer("/tokens/total")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+                let model = md.get("modelId").and_then(Value::as_str);
+                usage.extend(message_usage(md, model, true));
             }
             if let Some(m) = message {
                 built += 1;
@@ -507,7 +506,7 @@ fn parse_messages(
             };
             if boundary {
                 inherited = built;
-                tokens = 0;
+                usage.clear();
             }
         })?;
     // 辅助对话复制来的虽然都标了隐藏,父任务的压缩摘要照样是 CompactSummary、会露出来,
@@ -517,7 +516,7 @@ fn parse_messages(
     Ok(Parsed {
         messages,
         unknown,
-        tokens,
+        usage,
     })
 }
 
@@ -569,12 +568,12 @@ impl AgentAdapter for ZcodeAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages, unknown) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(meta, &messages, unknown))
+        let (meta, messages, unknown, usage) = self.parse(r, false)?;
+        Ok(ParsedSession::derive(meta, &messages, unknown).with_usage(usage))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages, unknown) = self.parse(r, true)?;
+        let (meta, messages, unknown, _) = self.parse(r, true)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

@@ -137,27 +137,45 @@ pub(super) fn composer_facts<'a>(
 #[derive(Default)]
 struct Usage {
     model: Option<String>,
-    tokens: Option<i64>,
+    /// 记了 token 的气泡各一笔(一次请求);会话的合计就是它们的和
+    calls: Vec<UsageEvent>,
 }
 
 /// 模型:对话里最后一条带 `modelInfo.modelName` 的气泡(逐次请求实际用的模型,2025-10 ~
 /// 2026-01 的版本写在用户气泡上)> `composer_model`。token:各气泡 `tokenCount` 的输入加输出
-/// 按调用累加——只有 2025-09 ~ 2026-01 的版本记过,之后的 Cursor 本地不记用量,给 None
+/// 按调用累加——只有 2025-09 ~ 2026-01 的版本记过,之后的 Cursor 本地不记用量,给 None。只分得出
+/// 输入与输出(缓存不单记)。记了 token 的气泡约一半带时间、少数带模型:没带时间的算在前面最近
+/// 一条带时间的气泡上(再没有,入库时落在会话开始那一刻);没带模型的同样往前找——那几个版本把
+/// 模型写在提问的气泡上、token 写在随后回复的气泡上,不往前找的话中途换过模型的会话会全算给
+/// 最后那个(再没有,入库时用会话的模型)
 fn usage_from(data: &Value, bubbles: &HashMap<String, Value>) -> Usage {
     let mut model = None;
-    let mut tokens = 0i64;
+    let mut calls: Vec<UsageEvent> = Vec::new();
+    let mut seen_at: Option<i64> = None;
     for (_, bubble) in in_order(data, bubbles) {
-        if let Some(name) =
+        if let Some(called) =
             optional_string(bubble.pointer("/modelInfo/modelName")).filter(|m| is_model_name(m))
         {
-            model = Some(name);
+            model = Some(called);
         }
+        let at = bubble
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(iso_ms)
+            .filter(|ts| *ts > 0);
+        seen_at = at.or(seen_at);
         let count = |pointer: &str| bubble.pointer(pointer).and_then(Value::as_i64).unwrap_or(0);
-        tokens += count("/tokenCount/inputTokens") + count("/tokenCount/outputTokens");
+        let kinds = TokenKinds::exclusive(
+            count("/tokenCount/inputTokens"),
+            count("/tokenCount/outputTokens"),
+            0,
+            0,
+        );
+        calls.push(UsageEvent::new(seen_at, model.as_deref(), kinds));
     }
     Usage {
         model: model.or_else(|| composer_model(data)),
-        tokens: (tokens > 0).then_some(tokens),
+        calls,
     }
 }
 
@@ -307,7 +325,7 @@ impl CursorIdeAdapter {
         r: &SessionFileRef,
         row: &IdeRow,
         message_count: i64,
-        usage: Usage,
+        usage: &Usage,
     ) -> SessionMeta {
         let title = clean_title_candidate(&row.name);
         SessionMeta {
@@ -336,8 +354,8 @@ impl CursorIdeAdapter {
             message_count,
             size_bytes: r.size,
             git_branch: None,
-            model: usage.model,
-            tokens_used: usage.tokens,
+            model: usage.model.clone(),
+            tokens_used: usage_total(&usage.calls),
             archived: false,
             source: Some(IDE_SURFACE.to_string()),
             spawned: row.subagent,
@@ -348,7 +366,10 @@ impl CursorIdeAdapter {
 
     /// 单会话解析:一次连接,先读 composerData 拿气泡顺序,再按
     /// `bubbleId:<cid>:` 前缀范围扫出正文,按 `in_order` 排好
-    fn parse(&self, r: &SessionFileRef) -> Result<(SessionMeta, Vec<TranscriptMessage>)> {
+    fn parse(
+        &self,
+        r: &SessionFileRef,
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, Vec<UsageEvent>)> {
         let ro = open_sqlite_ro(&self.db, "cursor-ide")
             .ok_or_else(|| anyhow!("cannot open cursor IDE store"))?;
         let data = read_composer(&ro.conn, &r.native_id)
@@ -376,14 +397,15 @@ impl CursorIdeAdapter {
         // 行信息从已经读到的 composer 现算(与 `rows` 的 SQL 同一算法,列表与详情对得上),
         // 不去翻枚举快照:Cursor 正在写库时快照随库戳失效,每条会话解析都会触发一次整库重列
         let row = IdeRow::from_data(&r.native_id, &data);
-        let mut meta = self.build_meta(r, &row, count, usage_from(&data, &bubbles));
+        let usage = usage_from(&data, &bubbles);
+        let mut meta = self.build_meta(r, &row, count, &usage);
         // composer 没起名时(新建会话、或 Cursor 还没生成摘要)回退首条用户消息
         if meta.title == UNTITLED {
             if let Some(t) = title_from_messages(&messages) {
                 meta.title = t;
             }
         }
-        Ok((meta, messages))
+        Ok((meta, messages, usage.calls))
     }
 }
 
@@ -634,7 +656,7 @@ impl AgentAdapter for CursorIdeAdapter {
             if let Some(row) = by_id.get(r.native_id.as_str()) {
                 out.insert(
                     r.file_path.clone(),
-                    self.build_meta(r, row, row.bubble_count, Usage::default()),
+                    self.build_meta(r, row, row.bubble_count, &Usage::default()),
                 );
             }
         }
@@ -642,12 +664,12 @@ impl AgentAdapter for CursorIdeAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages) = self.parse(r)?;
-        Ok(ParsedSession::derive(meta, &messages, 0))
+        let (meta, messages, usage) = self.parse(r)?;
+        Ok(ParsedSession::derive(meta, &messages, 0).with_usage(usage))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages) = self.parse(r)?;
+        let (meta, messages, _) = self.parse(r)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

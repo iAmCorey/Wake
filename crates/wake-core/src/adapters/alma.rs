@@ -175,7 +175,21 @@ struct AlmaSchema {
     ws_remote: bool,
     sub_messages: bool,
     usage: bool,
+    /// usage_records 里按类别分开的那几列与模型、时间各自在不在(`USAGE_DETAIL` 的顺序;后加
+    /// 的列,老库可能只有其中几列——在的照用,不因为缺一列就连模型和时间一起不要)
+    usage_detail: [bool; 6],
 }
+
+/// usage_records 里一次调用的明细列与它缺席时的取值:模型、时间、输入(含缓存读写)、输出、
+/// 缓存写入、缓存读取——`query_usage` 按这个顺序读
+const USAGE_DETAIL: [(&str, &str); 6] = [
+    ("model", "''"),
+    ("timestamp", "''"),
+    ("input_tokens", "0"),
+    ("output_tokens", "0"),
+    ("cache_write_input_tokens", "0"),
+    ("cached_input_tokens", "0"),
+];
 
 impl AlmaSchema {
     fn probe(conn: &Connection) -> Self {
@@ -195,6 +209,7 @@ impl AlmaSchema {
             usage: ["thread_id", "message_id", "total_tokens"]
                 .iter()
                 .all(|col| usage.contains(*col)),
+            usage_detail: USAGE_DETAIL.map(|(col, _)| usage.contains(col)),
         }
     }
 }
@@ -260,12 +275,12 @@ impl AlmaAdapter {
             .ok_or_else(|| anyhow!("alma thread {} not in db", r.native_id))?;
         let messages = query_messages(&ro.conn, schema, &r.native_id)?;
         let usage = if schema.usage {
-            query_usage(&ro.conn, &r.native_id)?
+            query_usage(&ro.conn, schema, &r.native_id)?
         } else {
             HashMap::new()
         };
         let gallery = self.data_dir().join(GALLERY_DIR);
-        let decoded = decode(&row, messages, &usage, &gallery, decode_images);
+        let decoded = decode(&row, messages, usage, &gallery, decode_images);
         let meta = build_meta(r, &row, &decoded);
         Ok((meta, decoded))
     }
@@ -425,14 +440,42 @@ fn query_messages(
     rows.collect()
 }
 
-/// 每条消息的模型调用用量(一条回复可能有几行)
-fn query_usage(conn: &Connection, thread: &str) -> rusqlite::Result<HashMap<String, i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT message_id, SUM(COALESCE(total_tokens, 0)) FROM usage_records
-         WHERE thread_id = ?1 GROUP BY message_id",
-    )?;
-    let rows = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    rows.collect()
+/// 每条消息的模型调用用量(一条回复可能有几行,一行一次调用)。合计是 `total_tokens`;按类别
+/// 分开的几列、那次调用的模型与时间哪几列在就用哪几列(input 里含着缓存读写),都不在就只有合计
+fn query_usage(
+    conn: &Connection,
+    schema: AlmaSchema,
+    thread: &str,
+) -> rusqlite::Result<HashMap<String, Vec<UsageEvent>>> {
+    let detail = USAGE_DETAIL
+        .iter()
+        .zip(schema.usage_detail)
+        .map(|((col, absent), present)| match present {
+            true => format!("COALESCE({col}, {absent})"),
+            false => absent.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message_id, COALESCE(total_tokens, 0), {detail} FROM usage_records
+         WHERE thread_id = ?1 ORDER BY rowid"
+    ))?;
+    let rows = stmt.query_map([thread], |r| {
+        let total: i64 = r.get(1)?;
+        let kinds = TokenKinds::input_inclusive(r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+        let event = UsageEvent::new(
+            Some(sqlite_dt_ms(&r.get::<_, String>(3)?)),
+            display_model(&r.get::<_, String>(2)?).as_deref(),
+            kinds.fit(total),
+        );
+        Ok((r.get::<_, String>(0)?, event))
+    })?;
+    let mut usage: HashMap<String, Vec<UsageEvent>> = HashMap::new();
+    for row in rows {
+        let (message, event) = row?;
+        usage.entry(message).or_default().push(event);
+    }
+    Ok(usage)
 }
 
 /// 当前显示的那一支:按 `activePath` 的顺序取;没有(老线程)或一条都对不上就按时间全列——
@@ -455,7 +498,8 @@ fn visible_messages(rows: Vec<MessageRow>, path: &[String]) -> Vec<MessageRow> {
 
 struct Decoded {
     messages: Vec<TranscriptMessage>,
-    tokens: i64,
+    /// 当前显示那一支上、分支自己的消息记的每次模型调用
+    usage: Vec<UsageEvent>,
     /// 解不开的消息、词汇表外的 role 与 part:格式漂移的金丝雀
     unknown: u32,
 }
@@ -469,13 +513,13 @@ fn display_model(model: &str) -> Option<String> {
 fn decode(
     row: &AlmaRow,
     rows: Vec<MessageRow>,
-    usage: &HashMap<String, i64>,
+    mut usage: HashMap<String, Vec<UsageEvent>>,
     gallery: &Path,
     decode_images: bool,
 ) -> Decoded {
     let model = display_model(&row.model);
     let mut messages: Vec<TranscriptMessage> = Vec::new();
-    let mut tokens = 0i64;
+    let mut calls_made: Vec<UsageEvent> = Vec::new();
     let mut unknown = 0u32;
     // 分支开头复制来的那一段:metadata 带着指回原线程的 slotId,第一条不带的是分支自己的话。
     // 原线程已经删了就不折,那段话只剩这一份
@@ -488,7 +532,11 @@ fn decode(
             copied = messages.len();
         }
         if !copying {
-            tokens += usage.get(&m.id).copied().unwrap_or(0);
+            for mut call in usage.remove(&m.id).unwrap_or_default() {
+                // 用量行没记时间的,算在它那条消息的时间上
+                call.timestamp = call.timestamp.or(Some(m.timestamp_ms).filter(|ts| *ts > 0));
+                calls_made.push(call);
+            }
         }
         let Ok(v) = serde_json::from_str::<Value>(&m.message) else {
             unknown += 1;
@@ -552,7 +600,7 @@ fn decode(
     assign_seq(&mut messages);
     Decoded {
         messages,
-        tokens,
+        usage: calls_made,
         unknown,
     }
 }
@@ -669,7 +717,7 @@ fn build_meta(r: &SessionFileRef, row: &AlmaRow, decoded: &Decoded) -> SessionMe
         size_bytes: r.size,
         git_branch: None,
         model: display_model(&row.model),
-        tokens_used: (decoded.tokens > 0).then_some(decoded.tokens),
+        tokens_used: usage_total(&decoded.usage),
         archived: false,
         // 定时任务与后台运行是 agent 自己开的,在列表里挂个来由
         spawned: row.origin().is_some(),
@@ -705,11 +753,10 @@ impl AgentAdapter for AlmaAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, decoded) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &decoded.messages,
-            decoded.unknown,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &decoded.messages, decoded.unknown)
+                .with_usage(decoded.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

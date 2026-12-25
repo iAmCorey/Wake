@@ -317,6 +317,70 @@ fn claude_branches_nest_under_their_original_and_outlive_it() {
     assert_eq!(keys("连接池耗尽"), [key_b.clone()].into());
 }
 
+/// Claude Code 清掉了原会话的转录(30 天没动),分支还在:原会话的数字留着,分支把复制来的那段
+/// 展开——会话数、提问数、token 一个不多、一个不少。位置被移除后这些数字不再计入,加回来恢复
+#[test]
+fn numbers_survive_a_cleaned_up_original_and_follow_the_location() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join("projects");
+    let (project, a, b) = common::stage_claude_branch(&projects);
+    let dir = tempfile::tempdir().unwrap();
+    let store = temp_store(dir.path());
+    let adapters: Vec<Box<dyn AgentAdapter>> =
+        vec![ClaudeAdapter::new().with_custom_root(projects)];
+    let (key_a, key_b) = (format!("claude-code:{a}"), format!("claude-code:{b}"));
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let numbers = || {
+        let d = store.insights(today).unwrap();
+        (d.sessions, d.prompts, d.tokens, d.daily_tokens.clone())
+    };
+    let spent = |key: &str| -> i64 {
+        store
+            .usage_rows(key)
+            .unwrap()
+            .iter()
+            .map(|(_, tokens)| tokens.total())
+            .sum()
+    };
+
+    run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
+    let before = numbers();
+    assert_eq!((before.0, before.2), (2, 350 + 340));
+    assert_eq!((spent(&key_a), spent(&key_b)), (350, 340));
+
+    // 原会话的转录没了(不是在 Wake 里删的,没有墓碑)
+    std::fs::remove_file(project.join(format!("{a}.jsonl"))).unwrap();
+    let events = Recorder::new();
+    run_scan(&adapters, &store, &events, false).unwrap();
+    assert!(events.changed() > 0);
+    assert_eq!(store.gone_sessions().unwrap(), vec![(key_a.clone(), true)]);
+    let (listed, _) = store.list_sessions(&SessionFilter::default()).unwrap();
+    assert_eq!(listed.len(), 1, "列表里只剩分支");
+    assert_eq!(
+        listed[0].tokens_used,
+        Some(340),
+        "展开后复制来的那次调用不算分支的"
+    );
+    assert_eq!((spent(&key_a), spent(&key_b)), (350, 340));
+    assert_eq!(numbers(), before);
+    // 再扫一轮(全量重解析)也一样
+    run_scan(&adapters, &store, &Recorder::new(), true).unwrap();
+    assert_eq!(numbers(), before);
+
+    // 位置从 roster 里拿掉:分支也出库,两条的数字都留着、都不计入
+    let none: Vec<Box<dyn AgentAdapter>> = Vec::new();
+    run_scan(&none, &store, &Recorder::new(), false).unwrap();
+    assert_eq!(
+        store.gone_sessions().unwrap(),
+        vec![(key_a.clone(), false), (key_b.clone(), false)]
+    );
+    assert_eq!(numbers(), (0, 0, 0, Vec::new()));
+    // 加回来:分支重新入库,原会话的转录还是没有——数字照旧
+    run_scan(&adapters, &store, &Recorder::new(), false).unwrap();
+    assert_eq!(store.gone_sessions().unwrap(), vec![(key_a, true)]);
+    assert_eq!(numbers(), before);
+}
+
 #[test]
 fn finale_fires_on_empty_scan() {
     let dir = tempfile::tempdir().unwrap();
@@ -903,6 +967,7 @@ impl AgentAdapter for SeedAdapter {
             unknown_line_count: 0,
             wake_lookups: Vec::new(),
             copy_of: self.copy_of.clone(),
+            usage: Vec::new(),
         })
     }
     fn parse_transcript(&self, _: &SessionFileRef) -> Result<ParsedTranscript> {

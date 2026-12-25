@@ -312,9 +312,10 @@ pub trait AgentAdapter: Send + Sync {
         Some(Vec::new())
     }
     /// 是否认领别家会话(见 claimed_sessions)。能力位与 manages_parent_links 同理:
-    /// 只有它为 true 的家参与认领对账,其余家不会每轮往表里写一遍空集
+    /// 只有它为 true 的家参与认领对账,其余家不会每轮往表里写一遍空集。哪几家是这样记在
+    /// `AgentId::engine_copy_returns`(会话出库时数字留不留也看它)
     fn manages_claims(&self) -> bool {
-        false
+        self.agent().engine_copy_returns()
     }
 }
 
@@ -791,7 +792,26 @@ impl ParsedSession {
             meta,
             unknown_line_count,
             copy_of: None,
+            usage: Vec::new(),
         }
+    }
+
+    /// 带上用量明细(逐次记 token 的家;只有合计且分不出类别的家不用调,合计入库时自成一行)。
+    /// 会话的合计不能比明细少:明细更大就以明细为准——库里"各行之和 = 合计"靠这一步站得住
+    pub(crate) fn with_usage(mut self, mut usage: Vec<UsageEvent>) -> Self {
+        // 一个 token 都没花的调用不留:各家只管逐次记,空的在这一处滤掉
+        usage.retain(|event| event.tokens.total() > 0);
+        let detailed = usage_total(&usage);
+        if detailed > self.meta.tokens_used {
+            self.meta.tokens_used = detailed;
+        }
+        self.usage = usage;
+        self
+    }
+
+    /// 只记会话级合计、但分得出类别的家:整个会话一笔(时间与模型入库时跟会话走)
+    pub(crate) fn with_total(self, tokens: TokenKinds) -> Self {
+        self.with_usage(vec![UsageEvent::session_total(tokens)])
     }
 }
 

@@ -40,7 +40,7 @@
 //!
 //! 本机没装 MiMo Code:格式全按源码(main 2026-10-22,v0.1.15 之后)推断、**未经真机验证**,
 //! fixture 合成。
-use super::opencode::{parse_v1_messages, V1Query};
+use super::opencode::{message_usage, parse_v1_messages, V1Query};
 use super::parse_utils::*;
 use super::sqlite_ro::{
     db_cache_stamp, has_table, open_sqlite_ro, split_virtual_path, strip_virtual_path,
@@ -317,7 +317,8 @@ fn imported_ids(scope: Option<&str>) -> String {
 struct Parsed {
     messages: Vec<TranscriptMessage>,
     unknown: u32,
-    tokens: i64,
+    /// 每次模型调用花掉的 token(不算 fork 复制来的)
+    usage: Vec<UsageEvent>,
 }
 
 impl MimoAdapter {
@@ -383,7 +384,7 @@ impl MimoAdapter {
         &self,
         r: &SessionFileRef,
         decode_images: bool,
-    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32)> {
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32, Vec<UsageEvent>)> {
         let _image_budget = transcript_image_decode_budget(decode_images);
         if Path::new(strip_virtual_path(&r.file_path)) != self.db.as_path() {
             return Err(anyhow!("mimo code database is outside adapter roots"));
@@ -402,7 +403,7 @@ impl MimoAdapter {
         .ok_or_else(|| anyhow!("mimo code session {} not in db", r.native_id))?;
         let parsed = parse_messages(&ro, &row, schema, decode_images)?;
         let meta = build_meta(r, &row, &parsed);
-        Ok((meta, parsed.messages, parsed.unknown))
+        Ok((meta, parsed.messages, parsed.unknown, parsed.usage))
     }
 }
 
@@ -436,7 +437,7 @@ fn build_meta(r: &SessionFileRef, row: &MiRow, parsed: &Parsed) -> SessionMeta {
         git_branch: None,
         // 同一会话会换模型,取最后一条助手消息用的
         model: parsed.messages.iter().rev().find_map(|m| m.model.clone()),
-        tokens_used: (parsed.tokens > 0).then_some(parsed.tokens),
+        tokens_used: usage_total(&parsed.usage),
         archived: row.archived,
         source: None,
         spawned: row.spawned(),
@@ -562,7 +563,7 @@ fn parse_messages(
         filter: schema.transcript(row, import.is_some()),
         ..V1Query::OPENCODE
     };
-    let mut tokens = 0i64;
+    let mut usage: Vec<UsageEvent> = Vec::new();
     // 已拼出几条消息;最后一条 fork 复制来的(含)之前有几条
     let mut built = 0usize;
     let mut inherited = 0usize;
@@ -581,16 +582,8 @@ fn parse_messages(
             // 一次调用 = input + output + reasoning + 缓存读写(input 不含缓存),与 OpenCode 会话列
             // 同一个口径;拼不出消息的失败 turn 照算
             if role == Role::Assistant && !copied {
-                tokens += [
-                    "/tokens/input",
-                    "/tokens/output",
-                    "/tokens/reasoning",
-                    "/tokens/cache/read",
-                    "/tokens/cache/write",
-                ]
-                .iter()
-                .filter_map(|field| md.pointer(field)?.as_i64())
-                .sum::<i64>();
+                let model = md.get("modelID").and_then(Value::as_str);
+                usage.extend(message_usage(md, model, false));
             }
             let Some(m) = message else { return };
             built += 1;
@@ -646,7 +639,7 @@ fn parse_messages(
     Ok(Parsed {
         messages,
         unknown,
-        tokens,
+        usage,
     })
 }
 
@@ -726,12 +719,12 @@ impl AgentAdapter for MimoAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages, unknown) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(meta, &messages, unknown))
+        let (meta, messages, unknown, usage) = self.parse(r, false)?;
+        Ok(ParsedSession::derive(meta, &messages, unknown).with_usage(usage))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages, unknown) = self.parse(r, true)?;
+        let (meta, messages, unknown, _) = self.parse(r, true)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

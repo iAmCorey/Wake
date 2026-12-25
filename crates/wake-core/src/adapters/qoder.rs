@@ -205,7 +205,8 @@ struct QoderParse {
     cwd: String,
     git_branch: Option<String>,
     model: Option<String>,
-    tokens_used: i64,
+    /// 每次模型调用花掉的 token(`UsageLedger`)
+    usage: Vec<UsageEvent>,
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
@@ -643,7 +644,12 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
             }
         }
         if let Some(usage) = message.get("usage") {
-            usage_ledger.record(msg_id.as_deref(), usage);
+            usage_ledger.record(
+                msg_id.as_deref(),
+                usage,
+                Some(ts),
+                message.get("model").and_then(Value::as_str),
+            );
         }
         match message.get("content") {
             Some(Value::String(text)) if !text.trim().is_empty() => {
@@ -708,7 +714,7 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
         cwd,
         git_branch,
         model,
-        tokens_used: usage_ledger.total(),
+        usage: usage_ledger.into_events(),
         created_at,
         updated_at,
         unknown_lines: unknown,
@@ -752,7 +758,7 @@ fn build_meta(agent: AgentId, r: &SessionFileRef, parsed: &QoderParse) -> Sessio
         size_bytes: r.size,
         git_branch: parsed.git_branch.clone(),
         model: parsed.model.clone(),
-        tokens_used: (parsed.tokens_used > 0).then_some(parsed.tokens_used),
+        tokens_used: usage_total(&parsed.usage),
         archived: false,
         // 千问办公只有桌面 app,不挂
         source: surface(Path::new(&r.file_path)).filter(|_| agent == AgentId::Qoder),
@@ -794,11 +800,10 @@ impl AgentAdapter for QoderAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, parsed) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

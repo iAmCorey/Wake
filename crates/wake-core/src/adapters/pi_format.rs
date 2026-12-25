@@ -24,6 +24,8 @@ pub(crate) struct PiRender {
     pub messages: Vec<TranscriptMessage>,
     pub model: Option<String>,
     pub tokens_used: Option<i64>,
+    /// 每次模型调用花掉的 token(与 `tokens_used` 同一批调用,合计相等)
+    pub usage: Vec<UsageEvent>,
     opts: PiRenderOptions,
     decode_images: bool,
     /// toolCallId → (消息下标, tool_calls 下标)
@@ -36,6 +38,7 @@ impl PiRender {
             messages: Vec::new(),
             model: None,
             tokens_used: None,
+            usage: Vec::new(),
             opts,
             decode_images,
             tool_index: HashMap::new(),
@@ -92,13 +95,32 @@ impl PiRender {
         // Each assistant entry reports one API call, including cache tokens.
         // Account before display filtering: empty/thinking-only calls can still
         // consume tokens even when they produce no visible transcript message.
-        if let Some(tokens) = msg
-            .get("usage")
+        let usage = msg.get("usage");
+        if let Some(tokens) = usage
             .and_then(|u| u.get("totalTokens"))
             .and_then(Value::as_i64)
             .filter(|tokens| *tokens >= 0)
         {
             self.tokens_used = Some(self.tokens_used.unwrap_or(0).saturating_add(tokens));
+            // 四项互不重叠(pi-ai 已经把缓存从 input 里减出来),加起来对不上 totalTokens 的以它为准
+            let part = |key: &str| {
+                usage
+                    .and_then(|u| u.get(key))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+            };
+            let kinds = TokenKinds::exclusive(
+                part("input"),
+                part("output"),
+                part("cacheWrite"),
+                part("cacheRead"),
+            )
+            .fit(tokens);
+            self.usage.push(UsageEvent::new(
+                Some(ts),
+                msg.get("model").and_then(Value::as_str),
+                kinds,
+            ));
         }
         let parsed = content_parts(content, self.decode_images);
         let mut tools: Vec<ToolCallView> = Vec::new();

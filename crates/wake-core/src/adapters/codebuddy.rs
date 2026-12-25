@@ -234,13 +234,13 @@ fn row_model(row: &Value) -> Option<String> {
         .find_map(|key| optional_string(pd.get(key)))
 }
 
-/// 一行的 token 用量:providerData.rawUsage 是写端的原始 completions 账
+/// 一行的 token 用量,按类别分开:providerData.rawUsage 是写端的原始 completions 账
 /// (prompt_tokens 已含缓存前缀),message.usage 是同一份的规整形
-fn row_usage(row: &Value) -> i64 {
+fn row_usage(row: &Value) -> TokenKinds {
     row.pointer("/providerData/rawUsage")
         .or_else(|| row.pointer("/message/usage"))
-        .map(usage_tokens)
-        .unwrap_or(0)
+        .map(usage_kinds)
+        .unwrap_or_default()
 }
 
 fn content_of(row: &Value, decode_images: bool) -> ParsedContent {
@@ -265,7 +265,8 @@ struct ParseResult {
     topic: String,
     cwd: String,
     model: Option<String>,
-    tokens_used: i64,
+    /// 带用量的行各一笔(一次模型调用)
+    usage: Vec<UsageEvent>,
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
@@ -329,7 +330,8 @@ fn assistant_slot<'a>(
     if model.is_some() {
         out.model = model.clone();
     }
-    out.tokens_used += row_usage(row);
+    out.usage
+        .push(UsageEvent::new(Some(ts), model.as_deref(), row_usage(row)));
     if pending.as_ref().is_some_and(|p| p.results_seen) {
         flush_assistant(pending, &mut out.messages, tool_index);
     }
@@ -360,7 +362,7 @@ fn parse_codebuddy_jsonl(
         topic: String::new(),
         cwd: String::new(),
         model: None,
-        tokens_used: 0,
+        usage: Vec::new(),
         created_at: 0,
         updated_at: 0,
         unknown_lines: 0,
@@ -583,7 +585,7 @@ fn build_meta(agent: AgentId, r: &SessionFileRef, parsed: &ParseResult) -> Sessi
         size_bytes: r.size,
         git_branch: None,
         model: parsed.model.clone(),
-        tokens_used: (parsed.tokens_used > 0).then_some(parsed.tokens_used),
+        tokens_used: usage_total(&parsed.usage),
         archived: false,
         // WorkBuddy 只有桌面 app,不挂
         source: launch_surface(parsed.host_kind.as_deref()).filter(|_| agent == AgentId::Codebuddy),
@@ -628,11 +630,10 @@ impl AgentAdapter for CodebuddyAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, parsed) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

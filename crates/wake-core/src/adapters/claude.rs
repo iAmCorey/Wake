@@ -561,7 +561,8 @@ struct ParseResult {
     cwd: String,
     git_branch: Option<String>,
     model: Option<String>,
-    tokens_used: i64,
+    /// 每次模型调用花掉的 token(`UsageLedger`:同一次调用拆成的几行只算一次;分支不算复制来的)
+    usage: Vec<UsageEvent>,
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
@@ -987,7 +988,9 @@ fn parse_claude_jsonl(
         }
         // 复制来的助手消息带着原件那次调用的 usage,算进分支就重复计了
         if let Some(usage) = message.get("usage").filter(|_| !in_prefix) {
-            usage_ledger.record(msg_id, usage);
+            // 模型取这一行自己的("<synthetic>" 那类占位也照记:它们的 usage 是 0,不留)
+            let called = message.get("model").and_then(Value::as_str);
+            usage_ledger.record(msg_id, usage, ts_opt(ts), called);
         }
         match message.get("content") {
             Some(Value::Array(blocks)) => {
@@ -1066,7 +1069,7 @@ fn parse_claude_jsonl(
         cwd,
         git_branch,
         model,
-        tokens_used: usage_ledger.total(),
+        usage: usage_ledger.into_events(),
         created_at,
         updated_at,
         unknown_lines,
@@ -1157,11 +1160,7 @@ fn build_meta(r: &SessionFileRef, p: &ParseResult) -> SessionMeta {
         size_bytes: r.size,
         git_branch: p.git_branch.clone(),
         model: p.model.clone(),
-        tokens_used: if p.tokens_used > 0 {
-            Some(p.tokens_used)
-        } else {
-            None
-        },
+        tokens_used: usage_total(&p.usage),
         archived: false,
         source: p.source.clone(),
         spawned: false,
@@ -1224,11 +1223,10 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, parsed) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

@@ -1321,6 +1321,7 @@ mod tests {
                 unknown_line_count: u32::from(text == "BAD"),
                 wake_lookups: Vec::new(),
                 copy_of: None,
+                usage: Vec::new(),
             })
         }
         fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

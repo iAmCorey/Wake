@@ -214,6 +214,64 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
   claimant TEXT NOT NULL,
   original TEXT NOT NULL DEFAULT ''
 );
+
+-- 用量明细(2026-12-25):一个会话花掉的 token,按 15 分钟一格(slot = 这一格的起点,epoch ms、
+-- UTC;0 = 来源不记时间)、按模型、按是否快速模式与提示长度档(models::prompt_tier)分行,各类
+-- token 分开存——"这 7 天花了多少""每个模型各花了多少"由它答,以后估算花费也靠它。本地日期在
+-- 读的时候换,换时区不会算错天。一个会话各行之和恒等于 sessions.tokens_used(写入只在
+-- replace_usage,会话行的写点 upsert_session 收尾时调)。会话的转录没了以后这些行留着(见 gone_sessions)。只有 GUI
+-- 与年度总结读它,年度总结遇到没有这张表的老库退回老算法,所以 NEWEST_* 不动
+CREATE TABLE IF NOT EXISTS usage (
+  session_key    TEXT NOT NULL,
+  slot           INTEGER NOT NULL,
+  model          TEXT NOT NULL DEFAULT '',
+  fast           INTEGER NOT NULL DEFAULT 0,
+  tier           INTEGER NOT NULL DEFAULT 0,
+  input          INTEGER NOT NULL DEFAULT 0,
+  output         INTEGER NOT NULL DEFAULT 0,
+  cache_write_5m INTEGER NOT NULL DEFAULT 0,
+  cache_write_1h INTEGER NOT NULL DEFAULT 0,
+  cache_write    INTEGER NOT NULL DEFAULT 0,
+  cache_read     INTEGER NOT NULL DEFAULT 0,
+  unsplit        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (session_key, slot, model, fast, tier)
+) WITHOUT ROWID;
+
+-- 转录已经不在了、数字还留着的会话(用户 2026-12-25 定:只留数字,不留对话文字)。Claude Code
+-- 会清掉 30 天没动的转录,不留的话 Insights 的总数、活跃天数会跟着缩水。出库那一刻从 sessions
+-- 抄一行过来(keep_numbers),连同它每一格的提问数(gone_prompts)与 usage 里的行;同一个 key
+-- 再入库(放回原处、取消隐藏、位置加回来)时这里的行删掉、usage 整组换新,不会算两遍。
+-- counted = 它的路径还在某个启用的位置底下(扫描时对账,`Store::recount_gone`):位置被移除 /
+-- 停用、远程机器删掉的不计入,加回来就恢复
+CREATE TABLE IF NOT EXISTS gone_sessions (
+  key          TEXT PRIMARY KEY,
+  agent_id     TEXT NOT NULL,
+  native_id    TEXT NOT NULL,
+  host         TEXT NOT NULL DEFAULT '',
+  project_path TEXT NOT NULL DEFAULT '',
+  project_name TEXT NOT NULL DEFAULT '',
+  model        TEXT,
+  created_at   INTEGER DEFAULT 0,
+  updated_at   INTEGER DEFAULT 0,
+  spawned      INTEGER NOT NULL DEFAULT 0,
+  file_path    TEXT NOT NULL,
+  gone_at      INTEGER NOT NULL,
+  counted      INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS gone_prompts (
+  session_key TEXT NOT NULL,
+  slot        INTEGER NOT NULL,
+  n           INTEGER NOT NULL,
+  PRIMARY KEY (session_key, slot)
+) WITHOUT ROWID;
+
+-- 分支 / 分叉"从哪一刻起才是自己的"(epoch ms)。原会话出库、数字留下时,给它还在的分支各记
+-- 一行(`AgentId::branch_unfolds_without_source` 的几家):原会话的转录没了,这些分支会把开头
+-- 复制来的那段展开,那段的调用与提问原会话的行里已经有了。此后写入与统计都不算这一刻之前的
+CREATE TABLE IF NOT EXISTS usage_floors (
+  session_key TEXT PRIMARY KEY,
+  own_from    INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// 会话元数据和 FTS 单元的派生规则版本(`adapters::units_from_messages` 及其上游解析)。改了派生
@@ -277,8 +335,11 @@ CREATE TABLE IF NOT EXISTS claimed_sessions (
 ///       没变、不会自己重解析;原先因为这几种记录被记了未知行的会话也靠这一轮清掉;
 /// "29" = token 重算:Claude Code 一条回复拆成几行、每行带着同一份 usage,原先逐行相加;同时 Claude
 ///       Code、OpenCode / Kilo、MiMo 的合计补上缓存读取(口径见 `SessionMeta::tokens_used`)。另把
-///       命令输出、Codex 的中断标记与 skill 正文归进隐藏内容,不再算提问
-pub const FTS_FORMAT: &str = "29";
+///       命令输出、Codex 的中断标记与 skill 正文归进隐藏内容,不再算提问;
+/// "30" = 用量明细(usage 表):逐次记 token 的家按每次调用的时间与模型入库;Codex 的累计计数器
+///       中途归零重数的会话不再只取最后一个累计值。老行开库时先按会话合计各补一行,这一轮
+///       重解析换成明细
+pub const FTS_FORMAT: &str = "30";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,
@@ -320,8 +381,23 @@ fn open_conn(path: &Path) -> Result<Connection> {
         [],
         |row| row.get(0),
     )?;
+    let usage_existed = table_exists(&conn, "usage")?;
     conn.execute_batch(DDL)
         .context("failed to initialize SQLite schema")?;
+    // 用量明细的表是新加的(2026-12-25):老库里已有的会话先按合计各补一行(落在会话开始那一格、
+    // 记在它的模型上,就是原先的算法),`FTS_FORMAT` "30" 的重解析再逐个换成明细——重解析那一两
+    // 分钟里 Insights 的数不会缺,"各行之和 = 合计"也从头成立
+    if sessions_existed && !usage_existed {
+        conn.execute(
+            &format!(
+                "INSERT INTO usage(session_key, slot, model, unsplit)
+                 SELECT key, {slot}, COALESCE(model, ''), tokens_used
+                 FROM sessions WHERE tokens_used > 0",
+                slot = slot_of("created_at")
+            ),
+            [],
+        )?;
+    }
     // tombstones.key 迁移(2026-08-24 加列,老库无此列;重复加列报错即忽略):
     // 墓碑按逻辑会话(key)+物理路径双轨屏蔽,多 location 副本不得复活已删会话
     let _ = conn.execute("ALTER TABLE tombstones ADD COLUMN key TEXT", []);
@@ -817,8 +893,20 @@ pub fn missing_index(path: &Path) -> String {
 pub struct YearActivity {
     pub prompts: Vec<YearPrompt>,
     pub sessions: Vec<YearSession>,
-    /// 索引里所有 Claude Code 会话的原生 id(任何 host、归档与否)
+    /// 窗内花掉的 token,按 (agent, 模型) 合计
+    pub tokens: Vec<YearTokens>,
+    /// 索引里所有 Claude Code 会话的原生 id(任何 host、归档与否;转录没了、数字还留着的也在内——
+    /// 它们的提问已经数过了)
     pub claude_ids: std::collections::HashSet<String>,
+}
+
+/// 窗内花在一个模型上的 token
+#[derive(Debug, Clone)]
+pub struct YearTokens {
+    pub agent: String,
+    /// 调用用的模型;来源不记的是会话的模型,都没有为空
+    pub model: String,
+    pub tokens: i64,
 }
 
 /// 一次主线用户提问
@@ -833,8 +921,6 @@ pub struct YearPrompt {
 pub struct YearSession {
     /// agent 派出去的子会话
     pub spawned: bool,
-    /// 会话终身累计的 token(没有时间维度,按开会话的那一年算)
-    pub tokens: i64,
     /// 会话最后用的模型
     pub model: Option<String>,
     pub agent: String,
@@ -957,8 +1043,8 @@ impl Store {
         let mut conn = self.write.lock().unwrap();
         let tx = conn.transaction()?;
         // 不经裁决的直写只有测试在用(生产路径全走 write_session_guarded),
-        // 不带 Wake 调用记录
-        write_session_tx(&tx, meta, file_mtime, units, &[])?;
+        // 不带 Wake 调用记录与用量明细(合计自成一行)
+        write_session_tx(&tx, meta, file_mtime, units, &[], &[])?;
         tx.commit()?;
         Ok(())
     }
@@ -975,7 +1061,8 @@ impl Store {
     /// 期间 watcher 已把修好的同路径文件成功入库(mtime 更新)则不让位,照常裁决。判定与写入必须
     /// 同一事务,先查再删再写会让并发写入的第三份副本被误删;单凭 file_mtime=0
     /// 推断占位也不行,真实文件同样可能给 0(Codex review 二、三、四轮)。
-    /// 返回 false = 本次是败方副本,一字未写
+    /// 返回 false = 本次是败方副本,一字未写。`usage` 是这次解析出的用量明细
+    /// (`ParsedSession::usage`),随会话同一事务入库
     #[allow(clippy::too_many_arguments)]
     pub fn write_session_guarded(
         &self,
@@ -983,6 +1070,7 @@ impl Store {
         file_mtime: i64,
         units: &[IndexUnit],
         lookups: &[WakeLookup],
+        usage: &[UsageEvent],
         rank_of: &dyn Fn(&str) -> u8,
         supersedes: Option<(&str, i64)>,
         copy_of: Option<&str>,
@@ -1043,9 +1131,14 @@ impl Store {
         } else {
             units
         };
-        write_session_tx(&tx, &self.stored(meta), file_mtime, units, lookups)?;
+        write_session_tx(&tx, &self.stored(meta), file_mtime, units, lookups, usage)?;
         tx.prepare_cached("UPDATE sessions SET copy_of = ?2 WHERE key = ?1 AND copy_of <> ?2")?
             .execute(params![meta.key, copy_of.unwrap_or_default()])?;
+        // 原件不在、副本照常入库:原件若是"转录没了、数字留着"的,那些数就是这份副本的——副本
+        // 现在自己带着,留着就算两遍
+        if let Some(original) = copy_of {
+            forget_numbers(&tx, original)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -1094,7 +1187,7 @@ impl Store {
         for (meta, mtime) in metas {
             // quick 路径也是写库路径,认领的替身同样挡在门外
             if !is_claimed(&tx, &meta.key)? {
-                upsert_session(&tx, &self.stored(meta), *mtime)?;
+                upsert_session(&tx, &self.stored(meta), *mtime, None)?;
             }
         }
         tx.commit()?;
@@ -1389,9 +1482,91 @@ impl Store {
     }
 
     /// 出库、不记墓碑:扫描与 watcher 发现文件已经不在了。用户删除走
-    /// `remove_trashed_sessions`,批量清理走 `complete_cleanup`
+    /// `remove_trashed_sessions`,批量清理走 `complete_cleanup`。三条路都把这条会话的数字留下
+    /// (`keep_numbers`):对话没了,token 是花掉了的
     pub fn remove_session(&self, key: &str) -> Result<()> {
-        self.remove_sessions_recorded(&[key.to_string()], false, &[], now_ms(), &HashMap::new())
+        self.remove_sessions_recorded(
+            &[key.to_string()],
+            false,
+            &[],
+            now_ms(),
+            &HashMap::new(),
+            true,
+        )
+    }
+
+    /// 出库、数字也不留:这个 key 不该再被数到——同一份文件换了归属(改了 location 的 agent、
+    /// 更深的别家根接管),马上要以新的 key 重新入库
+    pub fn forget_session(&self, key: &str) -> Result<()> {
+        self.remove_sessions_recorded(
+            &[key.to_string()],
+            false,
+            &[],
+            now_ms(),
+            &HashMap::new(),
+            false,
+        )
+    }
+
+    /// "转录没了、数字留着"的会话按路径对账算不算数(gone_sessions.counted):路径还在**它那一家、
+    /// 那台 host** 某个启用的位置底下(`owned(agent_id, host, path)`)才算——位置被移除或停用、
+    /// 远程机器删掉的不计入,加回来就恢复;同一个目录改挂到别家名下(Pi 的位置移除后当 Oh My Pi
+    /// 加回来)不算回来,那些文件会以新的身份另行入库。每轮扫描枚举完跑一次;没有要改的只在读
+    /// 连接上看一遍。返回库是否变了
+    pub fn recount_gone(&self, owned: &dyn Fn(&str, &str, &str) -> bool) -> Result<bool> {
+        // 读连接是界面在用的:锁里只取行,对账(逐条问归属)放到锁外
+        let rows: Vec<(String, String, String, String, bool)> = {
+            let conn = self.read.lock().unwrap();
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, agent_id, host, file_path, counted FROM gone_sessions",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let flips: Vec<(String, bool)> = rows
+            .into_iter()
+            .filter_map(|(key, agent, host, path, counted)| {
+                let now = owned(&agent, &host, &path);
+                (now != counted).then_some((key, now))
+            })
+            .collect();
+        if flips.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.write.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut set =
+                tx.prepare_cached("UPDATE gone_sessions SET counted = ?2 WHERE key = ?1")?;
+            for (key, counted) in &flips {
+                set.execute(params![key, *counted as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 一条会话在 usage 表里的行(测试与排查用):(格的起点, 模型, 快速模式, 提示长度档, 各类 token),
+    /// 按主键序
+    pub fn usage_rows(&self, key: &str) -> Result<Vec<UsageRow>> {
+        read_usage(&self.read.lock().unwrap(), key)
+    }
+
+    /// "转录没了、数字留着"的会话:(key, 算不算数)。测试与排查用
+    pub fn gone_sessions(&self) -> Result<Vec<(String, bool)>> {
+        let conn = self.read.lock().unwrap();
+        let mut stmt =
+            conn.prepare_cached("SELECT key, counted FROM gone_sessions ORDER BY key")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 单条删除:文件已经进了废纸篓。`fingerprint` 给出被移走的会话文件在移动**之前**的
@@ -1404,14 +1579,14 @@ impl Store {
         keys: &[String],
         prints: &HashMap<String, (i64, i64)>,
     ) -> Result<()> {
-        self.remove_sessions_recorded(keys, true, &[], now_ms(), prints)
+        self.remove_sessions_recorded(keys, true, &[], now_ms(), prints, true)
     }
 
     /// Keep the reviewed paths even if the watcher already removed a missing
     /// source row. File moves and watcher delivery cannot share a transaction.
     pub fn complete_cleanup(&self, sessions: &[SessionMeta], stamp: i64) -> Result<()> {
         let keys = sessions.iter().map(|s| s.key.clone()).collect::<Vec<_>>();
-        self.remove_sessions_recorded(&keys, true, sessions, stamp, &HashMap::new())
+        self.remove_sessions_recorded(&keys, true, sessions, stamp, &HashMap::new(), true)
     }
 
     /// 这条路径压在墓碑下吗。扫描对每份候选文件都会问;读不出交 Err,扫描当它压着
@@ -1479,6 +1654,7 @@ impl Store {
         recorded: &[SessionMeta],
         stamp: i64,
         prints: &HashMap<String, (i64, i64)>,
+        keep_numbers: bool,
     ) -> Result<()> {
         let mut conn = self.write.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1504,7 +1680,11 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
-            delete_session_row(&tx, key)?;
+            let leaving = keep_numbers.then_some(Leaving {
+                hidden: tombstone,
+                at: stamp,
+            });
+            delete_session_row(&tx, key, leaving)?;
             if tombstone {
                 if let Some(fp) = file_path.or_else(|| {
                     recorded
@@ -2060,6 +2240,7 @@ impl Store {
              INSERT INTO messages_cjk(messages_cjk) VALUES ('delete-all');
              DELETE FROM schema_meta WHERE key = 'cjk_backfill';
              DELETE FROM memories; DELETE FROM memories_fts; DELETE FROM wake_lookups;
+             DELETE FROM usage WHERE session_key NOT IN (SELECT key FROM gone_sessions);
              DELETE FROM sessions;",
         )?;
         Ok(())
@@ -2869,22 +3050,25 @@ impl Store {
     }
 
     /// 年度总结(`wrapped::year_review`)要的原始行,时间窗 `[from_ms, to_ms)`:
-    /// 主线用户提问(`OWN_PROMPT`,同 Insights)、窗内新开的会话、索引里全部 Claude Code 会话的
-    /// 原生 id(补输入历史时去重)。**归档的也算**——年度图数的是这一年真用过的,Insights 不算
-    /// 归档是因为它跟着列表走。多台 host 上同一会话的镜像只算一份(`create_canonical_sessions`)。
+    /// 主线用户提问(口径同 Insights)、窗内新开的会话、窗内花掉的 token(按每次调用的时间,同
+    /// Insights)、索引里全部 Claude Code 会话的原生 id(补输入历史时去重)。转录没了、数字还留着
+    /// 的会话照算(gone_sessions),**归档的也算**——数的是这一年真用过的,与 Insights 同一批会话。
+    /// 多台 host 上同一会话的镜像只算一份(`create_stat_sessions`)。
     /// 扫整张 messages 表,调用方走后台。几条查询在同一个读事务里,看到的是同一版索引:CLI 可能
     /// 正赶上 app 在写库,一个 Claude Code 会话若在查提问之后、查 id 之前被删,已经数过的提问会被
     /// 输入历史再补一遍
     pub fn year_activity(&self, from_ms: i64, to_ms: i64) -> Result<YearActivity> {
         let conn = self.stats_conn()?;
         let snapshot = conn.unchecked_transaction()?;
-        // 归档了的也算:那一年确实用过
-        create_canonical_sessions(&conn, true)?;
-        let prompts = conn
+        // 用量明细与留下来的数字是 2026-12-25 加的表:`wake-cli wrapped` 只读打开的可能是还没被新版
+        // GUI 迁移过的老库,没有就退回原先的算法(token 按会话合计、算在开会话的那一年)
+        let detailed = table_exists(&conn, "usage")? && table_exists(&conn, "gone_sessions")?;
+        create_stat_sessions(&conn, detailed)?;
+        let mut prompts = conn
             .prepare(&format!(
                 "SELECT s.agent_id, m.ts
-                 FROM messages m JOIN sessions s ON s.key = m.session_key
-                 WHERE {OWN_PROMPT} AND s.key IN canonical_sessions
+                 FROM messages m JOIN stat_sessions s ON s.key = m.session_key
+                 WHERE {OWN_PROMPT} AND s.live = 1 AND {OWN_SESSION}
                    AND m.ts >= ?1 AND m.ts < ?2"
             ))?
             .query_map([from_ms, to_ms], |r| {
@@ -2896,36 +3080,91 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let sessions = conn
             .prepare(
-                "SELECT spawned, COALESCE(tokens_used, 0), model, agent_id FROM sessions
-                 WHERE key IN canonical_sessions AND created_at >= ?1 AND created_at < ?2",
+                "SELECT s.spawned, s.model, s.agent_id FROM stat_sessions s
+                 WHERE s.created_at >= ?1 AND s.created_at < ?2",
             )?
             .query_map([from_ms, to_ms], |r| {
                 Ok(YearSession {
                     spawned: r.get::<_, i64>(0)? != 0,
-                    tokens: r.get(1)?,
-                    model: r.get(2)?,
-                    agent: r.get(3)?,
+                    model: r.get(1)?,
+                    agent: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let claude_ids = conn
+        let mut claude_ids = conn
             .prepare("SELECT native_id FROM sessions WHERE agent_id = ?1")?
             .query_map([AgentId::ClaudeCode.as_str()], |r| r.get(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        let year_tokens = |r: &rusqlite::Row<'_>| {
+            Ok(YearTokens {
+                agent: r.get(0)?,
+                model: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                tokens: r.get(2)?,
+            })
+        };
+        let tokens = if detailed {
+            // 转录没了的会话:提问数按格留着,一格里的几次都记在这一格的起点上(同一天,分桶不受影响)
+            let gone = conn
+                .prepare(&format!(
+                    "SELECT s.agent_id, p.slot, p.n
+                     FROM gone_prompts p JOIN stat_sessions s ON s.key = p.session_key
+                     WHERE s.live = 0 AND {OWN_SESSION} AND p.slot >= ?1 AND p.slot < ?2"
+                ))?
+                .query_map([from_ms, to_ms], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (agent, slot, n) in gone {
+                prompts.extend((0..n).map(|_| YearPrompt {
+                    agent: agent.clone(),
+                    ts: slot,
+                }));
+            }
+            claude_ids.extend(
+                conn.prepare(
+                    "SELECT native_id FROM gone_sessions WHERE agent_id = ?1 AND counted = 1",
+                )?
+                .query_map([AgentId::ClaudeCode.as_str()], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+            // 窗的两头是本地零点,正好落在格的边界上
+            conn.prepare(&format!(
+                "SELECT s.agent_id, u.model, SUM({sum})
+                 FROM usage u JOIN stat_sessions s ON s.key = u.session_key
+                 WHERE u.slot >= ?1 AND u.slot < ?2
+                 GROUP BY 1, 2",
+                sum = usage_sum("u.")
+            ))?
+            .query_map([from_ms, to_ms], year_tokens)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            conn.prepare(
+                "SELECT s.agent_id, s.model, SUM(COALESCE(t.tokens_used, 0))
+                 FROM stat_sessions s JOIN sessions t ON t.key = s.key
+                 WHERE s.created_at >= ?1 AND s.created_at < ?2
+                 GROUP BY 1, 2",
+            )?
+            .query_map([from_ms, to_ms], year_tokens)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         // 只读过(写的只有这个连接私有的临时表),回滚与提交一样;显式收尾,别等 drop
         snapshot.rollback()?;
         Ok(YearActivity {
             prompts,
             sessions,
+            tokens,
             claude_ids,
         })
     }
 
     /// Insights 页统计快照。`today` 由调用方传入(streak 相对它计算,
     /// 也让测试不依赖真实时钟);SQL 侧 `'localtime'` 与 chrono `Local`
-    /// 同取系统时区,日界一致。messages 全表恰扫两遍(日×时分桶 + 榜单
-    /// prompts),量级几十万行、几十毫秒——调用方走后台任务,别在 UI
-    /// 线程等它。
+    /// 同取系统时区,日界一致。messages 全表扫一遍(`create_stat_prompts`),
+    /// 量级几十万行、几十毫秒——调用方走后台任务,别在 UI 线程等它。
     pub fn insights(&self, today: chrono::NaiveDate) -> Result<InsightsData> {
         use chrono::Datelike as _;
         // SQL 侧 date() 出来的本地日 → 可进分桶的日。时钟漂移的脏数据可能带
@@ -2936,15 +3175,12 @@ impl Store {
                 .ok()
                 .filter(|d| *d <= today)
         };
-        // "一条 prompt" 的行集(主线用户消息)——整页口径共用这一个片段,
-        // 内联多份的话谓词一漂移,总数就会与分桶/榜单悄悄不一致
-        let prompt_rows = format!(
-            "FROM messages m JOIN sessions s ON s.key = m.session_key
-             WHERE s.archived = 0 AND {OWN_PROMPT} AND s.key IN canonical_sessions"
-        );
-
         let conn = self.stats_conn()?;
-        create_canonical_sessions(&conn, false)?;
+        // 整页数的是同一批会话(stat_sessions:还在的加上转录没了、数字留着的,归档的也在内)、
+        // 同一批提问(stat_prompts)、同一张用量表——内联多份的话谓词一漂移,总数就会与分桶 / 榜单
+        // 悄悄不一致
+        create_stat_sessions(&conn, true)?;
+        create_stat_prompts(&conn)?;
         let mut data = InsightsData {
             as_of: today,
             // Agents asking Wake:窗同 Last 7 days,按调用时刻归窗;与其余语句同一
@@ -2953,32 +3189,28 @@ impl Store {
             ..Default::default()
         };
 
-        (
-            data.sessions,
-            data.tokens,
-            data.first_ts,
-            data.project_count,
-        ) = conn.query_row(
+        (data.sessions, data.first_ts, data.project_count) = conn.query_row(
             &format!(
-                "SELECT COUNT(*) FILTER (WHERE {OWN_SESSION}), COALESCE(SUM(s.tokens_used),0),
+                "SELECT COUNT(*) FILTER (WHERE {OWN_SESSION}),
                         COALESCE(MIN(NULLIF(s.created_at,0)),0),
                         COUNT(DISTINCT NULLIF(s.project_path,''))
-                 FROM sessions s WHERE s.archived = 0 AND s.key IN canonical_sessions"
+                 FROM stat_sessions s"
             ),
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
         // 第一遍:按(日,时)组合分桶(行数 = 活跃日×活跃时段,千级)。
         // 无 ts 的行落 NULL 桶只计入总数;weekday/monthly 由日期在 Rust 侧
-        // 派生,省去再让 SQL 各扫一遍 + 每行多次 strftime 时区换算
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT CASE WHEN m.ts > 0 THEN date(m.ts/1000,'unixepoch','localtime') END d,
-                    CASE WHEN m.ts > 0 THEN CAST(strftime('%H', m.ts/1000,'unixepoch','localtime') AS INTEGER) END h,
-                    COUNT(*)
-             {prompt_rows}
-             GROUP BY d, h ORDER BY d"
-        ))?;
+        // 派生,省去再让 SQL 各扫一遍 + 每行多次 strftime 时区换算。格是 15 分钟的,
+        // 换成本地的日与时都不会跨界
+        let mut stmt = conn.prepare_cached(
+            "SELECT CASE WHEN p.slot > 0 THEN date(p.slot/1000,'unixepoch','localtime') END d,
+                    CASE WHEN p.slot > 0 THEN CAST(strftime('%H', p.slot/1000,'unixepoch','localtime') AS INTEGER) END h,
+                    SUM(p.n)
+             FROM stat_prompts p
+             GROUP BY d, h ORDER BY d",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
@@ -3013,13 +3245,13 @@ impl Store {
         let mut prompts_by_project: HashMap<String, i64> = HashMap::new();
         let mut prompts_by_model: HashMap<String, i64> = HashMap::new();
         let mut by_agent: HashMap<String, Vec<i64>> = HashMap::new();
-        let mut stmt = conn.prepare_cached(&format!(
+        let mut stmt = conn.prepare_cached(
             "SELECT s.agent_id, s.project_path, COALESCE(s.model,''),
-                    CASE WHEN m.ts > 0 THEN date(m.ts/1000,'unixepoch','localtime') END d,
-                    COUNT(*)
-             {prompt_rows}
-             GROUP BY 1, 2, 3, 4"
-        ))?;
+                    CASE WHEN p.slot > 0 THEN date(p.slot/1000,'unixepoch','localtime') END d,
+                    SUM(p.n)
+             FROM stat_prompts p JOIN stat_sessions s ON s.key = p.session_key
+             GROUP BY 1, 2, 3, 4",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -3055,20 +3287,60 @@ impl Store {
         data.trend_agents
             .sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
 
-        // 榜单主体只查 sessions 表(几百行),prompts 由上面的 map 回填。
+        // token 都从用量表来:合计、三张榜单各自的那一列、按花掉那天的序列。**模型那一张按每次
+        // 调用的模型算**(来源不逐次记的才是会话的模型)——按会话最后用的模型算,换过模型的会话会把
+        // 前面花的全记到最后那个头上
+        let mut tokens_by_agent: HashMap<String, i64> = HashMap::new();
+        let mut tokens_by_project: HashMap<String, i64> = HashMap::new();
+        let mut tokens_by_model: HashMap<String, i64> = HashMap::new();
+        let mut tokens_by_day: std::collections::BTreeMap<chrono::NaiveDate, i64> =
+            Default::default();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT s.agent_id, s.project_path, u.model,
+                    CASE WHEN u.slot > 0 THEN date(u.slot/1000,'unixepoch','localtime') END d,
+                    SUM({sum})
+             FROM usage u JOIN stat_sessions s ON s.key = u.session_key
+             GROUP BY 1, 2, 3, 4",
+            sum = usage_sum("u.")
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (agent, project, model, d, n) = row?;
+            data.tokens += n;
+            *tokens_by_agent.entry(agent).or_default() += n;
+            *tokens_by_project.entry(project).or_default() += n;
+            if !model.is_empty() {
+                *tokens_by_model.entry(model).or_default() += n;
+            }
+            if let Some(day) = d.as_deref().and_then(day_of) {
+                *tokens_by_day.entry(day).or_default() += n;
+            }
+        }
+        drop(stmt);
+        data.daily_tokens = tokens_by_day.into_iter().collect();
+
+        // 榜单主体只查会话(几百行),prompts 与 tokens 由上面的 map 回填。
         // display 与 group 分开传:项目按 path 分组、按名展示(同名异路径
         // 各占一行,合并会把两个真实目录混作一处)。全量返回不截断——
         // top-N 由 UI 按当前度量排序后取,否则换度量会漏项
         let usage = |display: &str,
                      group: &str,
                      filter: &str,
-                     prompts: &HashMap<String, i64>|
+                     prompts: &HashMap<String, i64>,
+                     tokens: &mut HashMap<String, i64>|
          -> Result<Vec<UsageTally>> {
             let sql = format!(
-                "SELECT {display}, {group}, COUNT(*) FILTER (WHERE {OWN_SESSION}) AS own,
-                        COALESCE(SUM(s.tokens_used),0)
-                 FROM sessions s WHERE s.archived = 0 AND s.key IN canonical_sessions{filter}
-                 GROUP BY {group} ORDER BY own DESC, {display}"
+                "SELECT MAX({display}), {group}, COUNT(*) FILTER (WHERE {OWN_SESSION}) AS own
+                 FROM stat_sessions s{filter}
+                 GROUP BY {group} ORDER BY own DESC, MAX({display})"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt.query_map([], |r| {
@@ -3076,8 +3348,7 @@ impl Store {
                     UsageTally {
                         name: r.get(0)?,
                         sessions: r.get(2)?,
-                        tokens: r.get(3)?,
-                        prompts: 0,
+                        ..Default::default()
                     },
                     r.get::<_, String>(1)?,
                 ))
@@ -3085,34 +3356,55 @@ impl Store {
             rows.map(|row| {
                 let (mut tally, key) = row?;
                 tally.prompts = prompts.get(&key).copied().unwrap_or(0);
+                tally.tokens = tokens.remove(&key).unwrap_or(0);
                 Ok(tally)
             })
             .collect()
         };
-        data.agents = usage("s.agent_id", "s.agent_id", "", &prompts_by_agent)?;
+        data.agents = usage(
+            "s.agent_id",
+            "s.agent_id",
+            "",
+            &prompts_by_agent,
+            &mut tokens_by_agent,
+        )?;
         // 无 cwd 的会话 project_path 为空、name 是 "Unknown project" 占位:
         // 概览 project_count 按空 path 排除,榜单必须同谓词——按 name 滤会
         // 让页面一边数 0 一边列出 Unknown project(2026-08-27 Codex review)
         data.projects = usage(
             "s.project_name",
             "s.project_path",
-            " AND s.project_path != ''",
+            " WHERE s.project_path != ''",
             &prompts_by_project,
+            &mut tokens_by_project,
         )?;
         data.models = usage(
             "s.model",
             "s.model",
-            " AND s.model IS NOT NULL AND s.model != ''",
+            " WHERE s.model IS NOT NULL AND s.model != ''",
             &prompts_by_model,
+            &mut tokens_by_model,
         )?;
+        // 会话里用过、却不是哪个会话最后用的模型:会话数与提问数没有它的份,token 有。
+        // 名字排序只为出入一致,UI 按当前度量重排
+        let mut used_only: Vec<UsageTally> = tokens_by_model
+            .into_iter()
+            .filter(|(_, tokens)| *tokens > 0)
+            .map(|(name, tokens)| UsageTally {
+                name,
+                tokens,
+                ..Default::default()
+            })
+            .collect();
+        used_only.sort_by(|a, b| a.name.cmp(&b.name));
+        data.models.extend(used_only);
 
         // 会话按创建日分桶(Last 7 days 的 sessions 对比用)。date() 对超出
         // 其范围的正数(微秒戳、脏值)返回 NULL——按 Option 读,坏行跳过,
         // 不能让一条脏 created_at 掀翻整张快照(2026-09-03 Codex review)
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT date(s.created_at/1000,'unixepoch','localtime'), COUNT(*)
-             FROM sessions s WHERE s.archived = 0 AND s.created_at > 0 AND {OWN_SESSION}
-               AND s.key IN canonical_sessions
+             FROM stat_sessions s WHERE s.created_at > 0 AND {OWN_SESSION}
              GROUP BY 1 ORDER BY 1"
         ))?;
         let rows = stmt.query_map([], |r| {
@@ -3126,36 +3418,34 @@ impl Store {
         }
         drop(stmt);
 
-        // Last 7 days 窗(按创建日的本地日,`week_window_start(today)` 到 today)里的会话:近 7 天
-        // 的 token 与按项目的那张表都按它取,两边别各写一份
-        const CREATED_IN_WEEK: &str = "s.archived = 0 AND s.created_at > 0
-             AND s.key IN canonical_sessions
-             AND date(s.created_at/1000,'unixepoch','localtime') BETWEEN ?1 AND ?2";
+        // Last 7 days 窗(按创建日的本地日,`week_window_start(today)` 到 today)里还在列表里的
+        // 会话:按项目的那张表按它取(点进去是会话列表,归档了的、转录没了的不在里面)
+        // 镜像**在没归档的几份里另排一遍**,不能拿 canonical_sessions 再滤归档:胜出的那份镜像归档
+        // 了、另一台上的没归档时,列表里看得见的那份就漏了(2026-12-25 Codex review)
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE listed_sessions AS
+             SELECT key FROM (
+                 SELECT key, ROW_NUMBER() OVER (
+                     PARTITION BY {SAME_SESSION} ORDER BY updated_at DESC, host) AS rn
+                 FROM sessions WHERE archived = 0) WHERE rn = 1"
+        ))?;
+        const LISTED: &str = "s.key IN listed_sessions";
         let window_start = crate::models::week_window_start(today)
             .format("%Y-%m-%d")
             .to_string();
         let today_str = today.format("%Y-%m-%d").to_string();
-        // 近 7 天的 token:子会话不排除(token 是模型实际花掉的,同概览的 Tokens)
-        data.tokens_7d = conn.query_row(
-            &format!(
-                "SELECT COALESCE(SUM(s.tokens_used),0) FROM sessions s WHERE {CREATED_IN_WEEK}"
-            ),
-            params![window_start, today_str],
-            |r| r.get(0),
-        )?;
 
-        // 按项目:这周的(只算用户自己开的,同上面的 daily_sessions——各项之和 = Last 7 days 的
-        // Sessions)与全部的(同概览的 Sessions),各按最近活动倒序
+        // 按项目:这周的(只算用户自己开的)与全部的,各按最近活动倒序
         data.projects_week = project_activity(
             &conn,
-            &format!("{CREATED_IN_WEEK} AND {OWN_SESSION}"),
+            &format!(
+                "{LISTED} AND {OWN_SESSION} AND s.created_at > 0
+                 AND date(s.created_at/1000,'unixepoch','localtime') BETWEEN ?1 AND ?2"
+            ),
             params![window_start, today_str],
         )?;
-        data.projects_recent = project_activity(
-            &conn,
-            &format!("s.archived = 0 AND {OWN_SESSION} AND s.key IN canonical_sessions"),
-            params![],
-        )?;
+        data.projects_recent =
+            project_activity(&conn, &format!("{LISTED} AND {OWN_SESSION}"), params![])?;
 
         (data.current_streak, data.longest_streak) = compute_streaks(&data.daily, today);
         Ok(data)
@@ -3833,13 +4123,13 @@ fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
 /// Insights 的 "Agents asking Wake":各家 agent 在 `since_ms` 之后查 Wake 的次数,按接入
 /// 渠道分列,总数降序、只含 >0 的家。按每次调用所在消息的时刻归窗,缺时间戳的退回
 /// 会话 updated_at。跑在 insights 的私有连接上,`canonical_sessions` 是它建的 temp 表
-/// (归档不计、多 host 镜像只算一份)。这是 mcp-roadmap 定的"阶段 A 有没有真实使用"的仪表
+/// (多 host 镜像只算一份;归档的照算,与整页同一批会话)。这是 mcp-roadmap 定的"阶段 A 有没有
+/// 真实使用"的仪表
 fn tally_wake_lookups(conn: &Connection, since_ms: i64) -> Result<Vec<LookupTally>> {
     let mut stmt = conn.prepare(
         "SELECT s.agent_id, SUM(l.channel = 'mcp'), SUM(l.channel = 'cli')
          FROM wake_lookups l JOIN sessions s ON s.key = l.session_key
-         WHERE s.archived = 0 AND COALESCE(l.ts, s.updated_at) >= ?1
-           AND s.key IN canonical_sessions
+         WHERE COALESCE(l.ts, s.updated_at) >= ?1 AND s.key IN canonical_sessions
          GROUP BY s.agent_id ORDER BY COUNT(*) DESC, s.agent_id",
     )?;
     let rows = stmt
@@ -3857,7 +4147,8 @@ fn tally_wake_lookups(conn: &Connection, since_ms: i64) -> Result<Vec<LookupTall
 /// 清掉一条会话在库里的全部派生行:messages 及其 FTS 影子、wake_lookups。删除时
 /// (remove_sessions_recorded / delete_session_row)用;写入侧走同一对原语
 /// (`replace_units` + 重写 wake_lookups)。titles_fts 不在这里,它随 upsert_session 走
-/// (quick 路径也要改标题)。再加一张派生表只改这里和写入侧
+/// (quick 路径也要改标题);usage 也不在这里——会话出库时它的数字是留是清由 `delete_session_row`
+/// 定(`keep_numbers` / `forget_numbers`)。再加一张派生表只改这里和写入侧
 fn clear_session_rows(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
     replace_units(tx, key, &[])?;
     tx.prepare_cached("DELETE FROM wake_lookups WHERE session_key = ?1")?
@@ -3949,12 +4240,272 @@ fn is_claimed(conn: &Connection, key: &str) -> Result<bool> {
         .is_some())
 }
 
+/// 一条会话出库时留下数字的那一种:`hidden` = 用户在 Wake 里删除 / 隐藏的(记了墓碑),`at` =
+/// 出库的时刻(epoch ms)
+#[derive(Clone, Copy)]
+struct Leaving {
+    hidden: bool,
+    at: i64,
+}
+
 /// 从库里删掉一条会话:派生行、标题索引与会话行本身。删除(remove_sessions)与认领
-/// (`claim_key`)共用,墓碑由调用方决定
-fn delete_session_row(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
+/// (`claim_key`)共用,墓碑由调用方决定。`leaving` 给了就把它的数字留下(`keep_numbers`),
+/// 没给连数字一起清掉(`forget_numbers`)
+fn delete_session_row(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    leaving: Option<Leaving>,
+) -> Result<()> {
+    match leaving {
+        Some(leaving) => keep_numbers(tx, key, leaving)?,
+        None => forget_numbers(tx, key)?,
+    }
     clear_session_rows(tx, key)?;
     tx.execute("DELETE FROM titles_fts WHERE key = ?1", params![key])?;
     tx.execute("DELETE FROM sessions WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+/// usage 表里一行各类 token 之和的 SQL 写法;`prefix` 是表别名带点(`"u."`),没有别名给空串
+fn usage_sum(prefix: &str) -> String {
+    [
+        "input",
+        "output",
+        "cache_write_5m",
+        "cache_write_1h",
+        "cache_write",
+        "cache_read",
+        "unsplit",
+    ]
+    .map(|column| format!("{prefix}{column}"))
+    .join(" + ")
+}
+
+/// 消息的时间 → 它所在那一格的 SQL 写法(同 `models::usage_slot`);`ts` 是时间那一列
+fn slot_of(ts: &str) -> String {
+    format!("CASE WHEN {ts} > 0 THEN {ts} - {ts} % {USAGE_SLOT_MS} ELSE 0 END")
+}
+
+/// 一条算数的提问(messages 行,别名 `m`):主线上的用户消息,且不在这个会话"从哪一刻起才是
+/// 自己的"那条线之前(`own_from`:`stat_sessions` 带着的那一列,或直接连上的 usage_floors;
+/// 没有线、没有时间的照算)。数提问的三处(`create_stat_prompts`、`year_activity`、
+/// `keep_numbers`)共用——谓词一漂移,总数就会与分桶、与留下来的数悄悄不一致
+const OWN_PROMPT: &str = "m.role = 'user' AND m.sidechain_id IS NULL
+     AND (own_from IS NULL OR m.ts IS NULL OR m.ts <= 0 OR m.ts >= own_from)";
+
+/// 会话出库、数字留下(表与规矩见 DDL 里 gone_sessions 的注释):会话行抄进 gone_sessions,每一格
+/// 的主线提问数进 gone_prompts,usage 里的行原样留着。两种会话不留,连已有的数字一起清掉——
+/// 别家目录里那份引擎转录会顶上来、自己带着数的:外壳产品的会话(`AgentId::engine_copy_returns`),
+/// 以及有副本记在名下(claimed_sessions.original)、又不是用户隐藏的(隐藏的原件一直压着副本)。
+/// 没入库的 key 什么都不做
+fn keep_numbers(tx: &rusqlite::Transaction<'_>, key: &str, leaving: Leaving) -> Result<()> {
+    let row: Option<(String, i64, String)> = tx
+        .prepare_cached(
+            "SELECT agent_id, COALESCE(created_at, 0), parent_key FROM sessions WHERE key = ?1",
+        )?
+        .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((agent, created_at, parent_key)) = row else {
+        return Ok(());
+    };
+    let agent = AgentId::from_str(&agent);
+    let copy_returns = agent.is_some_and(AgentId::engine_copy_returns)
+        || (!leaving.hidden
+            && tx
+                .prepare_cached("SELECT 1 FROM claimed_sessions WHERE original = ?1")?
+                .exists(params![key])?);
+    if copy_returns {
+        return forget_numbers(tx, key);
+    }
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO gone_sessions(key, agent_id, native_id, host, project_path,
+           project_name, model, created_at, updated_at, spawned, file_path, gone_at, counted)
+         SELECT key, agent_id, native_id, host, project_path, project_name, model, created_at,
+                updated_at, spawned, file_path, ?2, 1
+         FROM sessions WHERE key = ?1",
+    )?
+    .execute(params![key, leaving.at])?;
+    tx.prepare_cached("DELETE FROM gone_prompts WHERE session_key = ?1")?
+        .execute(params![key])?;
+    tx.prepare_cached(&format!(
+        "INSERT INTO gone_prompts(session_key, slot, n)
+         SELECT m.session_key, {slot}, COUNT(*)
+         FROM messages m LEFT JOIN usage_floors f ON f.session_key = m.session_key
+         WHERE m.session_key = ?1 AND {OWN_PROMPT}
+         GROUP BY 1, 2",
+        slot = slot_of("m.ts")
+    ))?
+    .execute(params![key])?;
+    // 同一棵树上还在的分支 / 分叉:这条会话的转录没了,它们会把开头复制来的那段展开——那段的
+    // 调用与提问留在这条会话的数字里,记下各自从哪一刻起才是自己的。折着的分支的创建时间就是它
+    // 自己说的第一句话;还没说过话的(创建时间不晚于树根)整份都是复制来的,从现在起才算。
+    // 不是抄了这条会话的分支多记一条线也无妨:线画在它自己的第一句话上,什么都不会少算
+    if agent.is_some_and(AgentId::branch_unfolds_without_source) {
+        let root: Option<(String, i64)> = if parent_key.is_empty() {
+            None
+        } else {
+            tx.prepare_cached("SELECT key, COALESCE(created_at, 0) FROM sessions WHERE key = ?1")?
+                .query_row(params![parent_key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+        };
+        let (root, root_created) = root.unwrap_or_else(|| (key.to_string(), created_at));
+        tx.prepare_cached(
+            "INSERT INTO usage_floors(session_key, own_from)
+             SELECT c.key, CASE WHEN c.created_at > ?3 THEN c.created_at ELSE ?4 END
+             FROM sessions c
+             WHERE c.parent_key = ?1 AND c.key <> ?2 AND c.spawned = 0
+             ON CONFLICT(session_key) DO UPDATE SET own_from = max(own_from, excluded.own_from)",
+        )?
+        .execute(params![root, key, root_created, leaving.at])?;
+    }
+    Ok(())
+}
+
+/// 把一个 key 的数字清干净:用量明细、留下来的会话行与提问数、分支的那条线。会话行本身不在这里删
+fn forget_numbers(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM usage WHERE session_key = ?1",
+        "DELETE FROM gone_sessions WHERE key = ?1",
+        "DELETE FROM gone_prompts WHERE session_key = ?1",
+        "DELETE FROM usage_floors WHERE session_key = ?1",
+    ] {
+        tx.prepare_cached(sql)?.execute(params![key])?;
+    }
+    Ok(())
+}
+
+/// usage 表一行的键(主键里会话之后的部分):(格的起点, 模型, 快速模式, 提示长度档)
+pub type UsageSlot = (i64, String, bool, u8);
+/// usage 表的一行
+pub type UsageRow = (UsageSlot, TokenKinds);
+
+fn read_usage(conn: &Connection, key: &str) -> Result<Vec<UsageRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT slot, model, fast, tier, input, output, cache_write_5m, cache_write_1h,
+                cache_write, cache_read, unsplit
+         FROM usage WHERE session_key = ?1 ORDER BY slot, model, fast, tier",
+    )?;
+    let rows = stmt.query_map(params![key], |r| {
+        Ok((
+            (
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, u8>(3)?,
+            ),
+            TokenKinds {
+                input: r.get(4)?,
+                output: r.get(5)?,
+                cache_write_5m: r.get(6)?,
+                cache_write_1h: r.get(7)?,
+                cache_write: r.get(8)?,
+                cache_read: r.get(9)?,
+                unsplit: r.get(10)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn write_usage(tx: &rusqlite::Transaction<'_>, key: &str, rows: &[UsageRow]) -> Result<()> {
+    tx.prepare_cached("DELETE FROM usage WHERE session_key = ?1")?
+        .execute(params![key])?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO usage(session_key, slot, model, fast, tier, input, output, cache_write_5m,
+           cache_write_1h, cache_write, cache_read, unsplit)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+    )?;
+    for ((slot, model, fast, tier), tokens) in rows {
+        insert.execute(params![
+            key,
+            slot,
+            model,
+            *fast as i64,
+            tier,
+            tokens.input,
+            tokens.output,
+            tokens.cache_write_5m,
+            tokens.cache_write_1h,
+            tokens.cache_write,
+            tokens.cache_read,
+            tokens.unsplit,
+        ])?;
+    }
+    Ok(())
+}
+
+/// 让一条会话在 usage 里的行与它的合计对上(会话行刚写好;`upsert_session` 收尾时调,所以每条
+/// 写库路径都过这里)。`usage` 是这次解析出的明细:逐笔归到 (格, 模型, 快速模式, 提示长度档) 上
+/// 相加,不记时间的落在会话开始那一格,不记模型的用会话的模型。`None` = 这条路径没有明细可写
+/// (quick 阶段只有会话行):库里已有的行就当明细,比合计还多(合计变小了)就整组不要,随后的全量
+/// 解析再换成明细。明细之外还差的那部分——来源另报的合计更大,或者这家根本不逐次记——补成一行
+/// 分不出类别的,落在会话开始那一格。**各行之和恒等于 sessions.tokens_used**;写完对不上的只有
+/// 一种:这是一条画了线的分支(usage_floors),线之前的调用不算它的,合计跟着改小。与库里已有的
+/// 行一样就不写
+fn replace_usage(
+    tx: &rusqlite::Transaction<'_>,
+    meta: &SessionMeta,
+    usage: Option<&[UsageEvent]>,
+) -> Result<()> {
+    let reported = meta.tokens_used.unwrap_or(0);
+    let stored = read_usage(tx, &meta.key)?;
+    let floor: Option<i64> = tx
+        .prepare_cached("SELECT own_from FROM usage_floors WHERE session_key = ?1")?
+        .query_row(params![meta.key], |r| r.get(0))
+        .optional()?;
+    // 画了线的分支展开以后,创建时间退回到复制来的那段开头(原会话的):不带时间的用量落在它
+    // 自己的起点(那条线)上,不然整笔会挪到原会话开始的那一天(Droid 的分叉只有会话级合计)
+    let start = usage_slot(floor.map_or(meta.created_at, |own| own.max(meta.created_at)));
+    let session_model = meta.model.as_deref().unwrap_or_default();
+    let mut rows: std::collections::BTreeMap<UsageSlot, TokenKinds> = Default::default();
+    let (mut counted, mut copied) = (0i64, 0i64);
+    if let Some(usage) = usage {
+        for event in usage {
+            let tokens = event.tokens.total();
+            if tokens <= 0 {
+                continue;
+            }
+            if floor
+                .zip(event.timestamp)
+                .is_some_and(|(floor, at)| at < floor)
+            {
+                copied = copied.saturating_add(tokens);
+                continue;
+            }
+            counted = counted.saturating_add(tokens);
+            let slot = event.timestamp.map_or(start, usage_slot);
+            let model = event.model.as_deref().unwrap_or(session_model);
+            rows.entry((slot, model.to_string(), event.fast, event.tier))
+                .or_default()
+                .add(&event.tokens);
+        }
+    } else {
+        let have = stored
+            .iter()
+            .fold(0i64, |sum, (_, tokens)| sum.saturating_add(tokens.total()));
+        if have <= reported {
+            counted = have;
+            rows = stored.iter().cloned().collect();
+        }
+    }
+    let rest = reported
+        .saturating_sub(copied)
+        .saturating_sub(counted)
+        .max(0);
+    if rest > 0 {
+        rows.entry((start, session_model.to_string(), false, 0))
+            .or_default()
+            .unsplit += rest;
+    }
+    let total = counted.saturating_add(rest);
+    if total != reported {
+        tx.prepare_cached("UPDATE sessions SET tokens_used = ?2 WHERE key = ?1")?
+            .execute(params![meta.key, (total > 0).then_some(total)])?;
+    }
+    let rows: Vec<UsageRow> = rows.into_iter().collect();
+    if stored != rows {
+        write_usage(tx, &meta.key, &rows)?;
+    }
     Ok(())
 }
 
@@ -3970,10 +4521,13 @@ fn claim_key(
         "INSERT OR IGNORE INTO claimed_sessions(key, claimant, original) VALUES (?1, ?2, ?3)",
     )?
     .execute(params![key, claimant, original])?;
-    // 没入库的不删:titles_fts 按 key 删是整表扫描
+    // 没入库的不删:titles_fts 按 key 删是整表扫描。数字不留:这段对话由认领它的那一条数着,
+    // 它早先"转录没了、数字留着"的那份也一并清掉
     let indexed = is_indexed(tx, key)?;
     if indexed {
-        delete_session_row(tx, key)?;
+        delete_session_row(tx, key, None)?;
+    } else {
+        forget_numbers(tx, key)?;
     }
     Ok(indexed)
 }
@@ -4009,8 +4563,9 @@ fn write_session_tx(
     file_mtime: i64,
     units: &[IndexUnit],
     lookups: &[WakeLookup],
+    usage: &[UsageEvent],
 ) -> Result<()> {
-    upsert_session(tx, meta, file_mtime)?;
+    upsert_session(tx, meta, file_mtime, Some(usage))?;
     replace_units(tx, &meta.key, units)?;
     // Wake 调用记录与 messages 同事务、同 key 删插(行数很少,整份重写);quick 路径
     // (write_meta_only)不经这里,所以不会把记录冲掉。绝大多数会话一次都没有,别为它
@@ -4034,7 +4589,21 @@ fn write_session_tx(
     Ok(())
 }
 
-fn upsert_session(tx: &rusqlite::Transaction<'_>, m: &SessionMeta, file_mtime: i64) -> Result<()> {
+/// 会话行的**唯一写点**(全量、增量、quick 三条路都经这里)。`usage` 是这次解析出的用量明细,
+/// quick 路径没有就给 None;会话行写完随手把 usage 里的行对上(`replace_usage`)——合计只在这里写,
+/// "各行之和 = 合计"也就只在这里守
+fn upsert_session(
+    tx: &rusqlite::Transaction<'_>,
+    m: &SessionMeta,
+    file_mtime: i64,
+    usage: Option<&[UsageEvent]>,
+) -> Result<()> {
+    // 这个 key 又在了(放回原处、取消隐藏、位置加回来):它"转录没了"时留下的会话行与提问数作废,
+    // usage 里的行在下面收尾时换成新的——同一个 key 不会算两遍
+    tx.prepare_cached("DELETE FROM gone_sessions WHERE key = ?1")?
+        .execute(params![m.key])?;
+    tx.prepare_cached("DELETE FROM gone_prompts WHERE session_key = ?1")?
+        .execute(params![m.key])?;
     // titles_fts 与 sessions.title 同步的**唯一写点**:全量、增量、quick(write_meta_only)
     // 三条路都经这里,标题一改索引即跟上。按 key 删再插(UNINDEXED 列的 DELETE 是
     // 整表扫,几千行也就微秒级),空标题不入索引
@@ -4080,7 +4649,7 @@ fn upsert_session(tx: &rusqlite::Transaction<'_>, m: &SessionMeta, file_mtime: i
             m.spawned as i64,
         ],
     )?;
-    Ok(())
+    replace_usage(tx, m, usage)
 }
 
 fn escape_like(s: &str) -> String {
@@ -4296,32 +4865,67 @@ fn project_activity(
 /// sidechain 本来就不算);token 照常全算,那是模型实际花掉的(2026-10-12)。Insights 与
 /// 年度总结共用
 const OWN_SESSION: &str = "s.spawned = 0";
-/// 一条提问:自己开的会话里的主线用户消息(Insights 与年度总结共用,内联多份的话谓词一漂移,
-/// 两处的数就悄悄对不上)
-const OWN_PROMPT: &str = "m.role = 'user' AND m.sidechain_id IS NULL AND s.spawned = 0";
-
-/// 在统计用的私有连接上建临时表 `canonical_sessions`:同一会话在多台 host 上各有一份镜像时
-/// (两个远程 host 指向同一台机器,或本地与远程都有)只留一份——按 (agent, native_id,
-/// created_at) 认同一会话(native_id 单独不够:Hermes 的 id 是小整数,两台机器的 1 号会话
-/// 不是同一个;created_at 出自文件内容,同 id 同起点即同一会话;没有 created_at 的不合并),
-/// 取更新时间最新的那份(最完整),平局按 host 名(本地 '' 最小)。scanner 层有意保留全部
-/// 副本(不变量 8⑦:各机续跑会分叉),只是统计口径不能把一份对话数两遍(2026-09-14,0.4.0
-/// 遗留)。算一次放临时表:内联成子查询的话每条语句会各排一遍序。`with_archived` 为假时
-/// 归档了的不算(Insights);年度总结算上
-fn create_canonical_sessions(conn: &Connection, with_archived: bool) -> Result<()> {
-    let filter = if with_archived {
-        ""
+/// 同一会话在几台 host 上的镜像按什么认成一份(窗口函数的 PARTITION BY,见 `create_stat_sessions`)
+const SAME_SESSION: &str =
+    "agent_id, native_id, created_at, CASE WHEN created_at > 0 THEN '' ELSE key END";
+/// 在统计用的私有连接上建两张临时表(Insights 与年度总结共用):
+/// - `stat_sessions`:统计数的那批会话——还在索引里的(`live = 1`),加上转录没了、数字还留着、
+///   路径仍在启用的位置底下的(gone_sessions 里 counted 的,`live = 0`;`with_gone` 为假时不加,
+///   给没有那张表的老库用);
+/// - `canonical_sessions`:其中还在索引里的那些的 key。
+///
+/// 同一会话在多台 host 上各有一份镜像时(两个远程 host 指向同一台机器,或本地与远程都有)只留
+/// 一份——按 (agent, native_id, created_at) 认同一会话(native_id 单独不够:Hermes 的 id 是小整数,
+/// 两台机器的 1 号会话不是同一个;created_at 出自文件内容,同 id 同起点即同一会话;没有
+/// created_at 的不合并),还在索引里的优先,再取更新时间最新的那份(最完整),平局按 host 名
+/// (本地 '' 最小)。scanner 层有意保留全部副本(不变量 8⑦:各机续跑会分叉),只是统计口径不能把
+/// 一份对话数两遍(2026-09-14,0.4.0 遗留)。算一次放临时表:内联成子查询的话每条语句会各排一遍序。
+/// **归档了的也算**(用户 2026-12-25 定:数的是真用过的;归档只管列表里看不看得见)
+fn create_stat_sessions(conn: &Connection, with_gone: bool) -> Result<()> {
+    const COLUMNS: &str = "key, agent_id, native_id, host, project_path, project_name, model,
+                           created_at, updated_at, spawned";
+    let (gone, own_from) = if with_gone {
+        (
+            format!(
+                " UNION ALL SELECT {COLUMNS}, 0 FROM gone_sessions g
+                  WHERE g.counted = 1 AND NOT EXISTS (SELECT 1 FROM sessions t WHERE t.key = g.key)"
+            ),
+            "(SELECT f.own_from FROM usage_floors f WHERE f.session_key = key)",
+        )
     } else {
-        " WHERE archived = 0"
+        (String::new(), "NULL")
     };
     conn.execute_batch(&format!(
-        "CREATE TEMP TABLE canonical_sessions AS
-         SELECT key FROM (
-             SELECT key, ROW_NUMBER() OVER (
-                 PARTITION BY agent_id, native_id, created_at,
-                              CASE WHEN created_at > 0 THEN '' ELSE key END
-                 ORDER BY updated_at DESC, host) AS rn
-             FROM sessions{filter}) WHERE rn = 1"
+        "CREATE TEMP TABLE stat_sessions AS
+         SELECT key, agent_id, project_path, project_name, model, created_at, updated_at,
+                spawned, live, {own_from} AS own_from
+         FROM (
+             SELECT *, ROW_NUMBER() OVER (
+                 PARTITION BY {SAME_SESSION}
+                 ORDER BY live DESC, updated_at DESC, host) AS rn
+             FROM (SELECT {COLUMNS}, 1 AS live FROM sessions{gone})) WHERE rn = 1;
+         CREATE INDEX temp.stat_sessions_key ON stat_sessions(key);
+         CREATE TEMP TABLE canonical_sessions AS SELECT key FROM stat_sessions WHERE live = 1;"
+    ))?;
+    Ok(())
+}
+
+/// 在同一个连接上建临时表 `stat_prompts`(session_key, slot, n):`stat_sessions` 里每个用户自己
+/// 开的会话、每一格(15 分钟,`models::USAGE_SLOT_MS`;0 = 没有时间)里的主线提问数。还在索引里
+/// 的现数 messages(分支不算它那条线之前、从原会话复制来的,见 usage_floors),转录没了的用出库
+/// 时留下的 gone_prompts。messages 整表只扫这一遍
+fn create_stat_prompts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE stat_prompts AS
+         SELECT m.session_key AS session_key, {slot} AS slot, COUNT(*) AS n
+         FROM messages m JOIN stat_sessions s ON s.key = m.session_key
+         WHERE {OWN_PROMPT} AND s.live = 1 AND {OWN_SESSION}
+         GROUP BY 1, 2
+         UNION ALL
+         SELECT p.session_key, p.slot, p.n
+         FROM gone_prompts p JOIN stat_sessions s ON s.key = p.session_key
+         WHERE s.live = 0 AND {OWN_SESSION}",
+        slot = slot_of("m.ts")
     ))?;
     Ok(())
 }
@@ -4469,7 +5073,7 @@ mod tests {
             text: "zanzibar".into(),
         };
         store
-            .write_session_guarded(&meta, 1, &[unit], &[], &|_| 0, None, None)
+            .write_session_guarded(&meta, 1, &[unit], &[], &[], &|_| 0, None, None)
             .unwrap();
         let row: (String, i64, String, String) = store
             .read

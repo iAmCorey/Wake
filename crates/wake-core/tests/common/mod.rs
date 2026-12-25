@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wake_core::db::{IndexLock, Ownership};
+use wake_core::db::{IndexLock, Ownership, Store};
 use wake_core::models::{AgentId, IndexUnit, Role, SessionMeta};
 
 /// 一条最小的会话元数据(Claude Code、无模型无 token);测试按需用 `..meta(..)` 改字段。
@@ -46,6 +46,13 @@ pub fn real_dir(path: &Path) -> PathBuf {
         Some(rest) => PathBuf::from(rest),
         None => real,
     }
+}
+
+/// 临时目录里的一个空索引库(目录随返回值活着)
+pub fn temp_store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("test.db")).expect("open store");
+    (dir, store)
 }
 
 /// 一个索引单元(主线、时间戳随 seq 递增);IndexUnit 同样没有 Default
@@ -552,6 +559,8 @@ pub fn build_alma_db(path: &Path, default_workspace: &Path) {
             id TEXT PRIMARY KEY, message_id TEXT NOT NULL, thread_id TEXT NOT NULL,
             model TEXT, provider_id TEXT, date TEXT NOT NULL,
             input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+            cached_input_tokens INTEGER DEFAULT 0, cache_write_input_tokens INTEGER DEFAULT 0,
+            reasoning_tokens INTEGER DEFAULT 0,
             total_tokens INTEGER DEFAULT 0, timestamp TEXT NOT NULL, created_at TEXT NOT NULL
         );
         CREATE TABLE providers (
@@ -643,6 +652,8 @@ pub fn build_alma_db(path: &Path, default_workspace: &Path) {
             ('ur-3', 'alma-main--a2r', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 1900, 100, 2000, '2026-12-14T09:06:00.000Z', '2026-12-14T09:06:00.000Z'),
             ('ur-4', 'alma-main--a2b', 'alma-main', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 280, 20, 300, '2026-12-14T09:08:10.000Z', '2026-12-14T09:08:10.000Z'),
             ('ur-5', 'alma-branch--n2', 'alma-branch', 'codex-acp:gpt-6.3-astra', 'codex-acp', '2026-12-14', 45, 5, 50, '2026-12-14T09:21:10.000Z', '2026-12-14T09:21:10.000Z');
+        -- 当前显示的那一条回复:input 里含着缓存读写
+        UPDATE usage_records SET cached_input_tokens = 200, cache_write_input_tokens = 30 WHERE id = 'ur-4';
         "#,
     )
     .expect("populate alma fixture db");
@@ -1099,7 +1110,7 @@ pub fn build_opencode_db(path: &Path) {
         INSERT INTO message VALUES
             ('msg-a','oc-0001','{"id":"msg-a","role":"user","time":{"created":1786000050000}}',1786000050000),
             ('msg-b','oc-0001','{"id":"msg-b","role":"user","time":{"created":1786000100000}}',1786000100000),
-            ('msg-c','oc-0001','{"id":"msg-c","role":"assistant","time":{"created":1786000200000}}',1786000200000);
+            ('msg-c','oc-0001','{"id":"msg-c","role":"assistant","time":{"created":1786000200000},"modelID":"claude-haiku-4-5","tokens":{"total":150,"input":90,"output":40,"reasoning":20,"cache":{"read":0,"write":0}}}',1786000200000);
         INSERT INTO part VALUES
             ('prt-a-01','oc-0001','msg-a','{"type":"text","text":"editor context: QrScanner.tsx is open","synthetic":true}'),
             ('prt-b-01','oc-0001','msg-b','{"type":"text","text":"OpenCode 查一下二维码组件的 useEffect() 泄漏"}'),
@@ -1129,7 +1140,7 @@ pub fn build_opencode_db(path: &Path) {
             ('m2-1','ocv2-0001','synthetic',1,1786100001000,1786100001000,
              '{"text":"<system-reminder>Note: the user opened QrScanner.tsx</system-reminder>","time":{"created":1786100001000}}'),
             ('m2-2','ocv2-0001','assistant',2,1786100002000,1786100002000,
-             '{"agent":"build","model":{"id":"nemotron-3.5-lightning-free","providerID":"opencode","variant":"default"},"time":{"created":1786100002000},"content":[{"type":"reasoning","text":"用户要看扫描组件"},{"type":"text","text":"看完了,组件没有泄漏。"},{"type":"wibble-block"}]}'),
+             '{"agent":"build","model":{"id":"nemotron-3.5-lightning-free","providerID":"opencode","variant":"default"},"time":{"created":1786100002000},"tokens":{"input":8,"output":3,"reasoning":2,"cache":{"read":3,"write":1}},"content":[{"type":"reasoning","text":"用户要看扫描组件"},{"type":"text","text":"看完了,组件没有泄漏。"},{"type":"wibble-block"}]}'),
             ('m2-3','ocv2-0001','wibble-row',3,1786100003000,1786100003000,'{}');
         "#,
     )

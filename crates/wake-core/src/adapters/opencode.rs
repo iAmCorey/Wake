@@ -364,7 +364,7 @@ impl OpencodeAdapter {
         &self,
         r: &SessionFileRef,
         decode_images: bool,
-    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32)> {
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32, Vec<UsageEvent>)> {
         let _image_budget = transcript_image_decode_budget(decode_images);
         let db = self
             .db_for_ref(r)
@@ -376,14 +376,22 @@ impl OpencodeAdapter {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("opencode session {} not in db", r.native_id))?;
+        // 会话的合计在 session 表的 token 列里(build_meta);每次调用花了多少、哪一刻、哪个模型
+        // 在助手消息行上。两边对不上时合计说了算,差的那部分入库时自成一行
+        let mut usage = Vec::new();
         let (messages, unknown) = match row.v2_messages {
-            true => parse_v2_messages(&ro, &r.native_id, decode_images)?,
+            true => parse_v2_messages(&ro, &r.native_id, decode_images, &mut usage)?,
             false => parse_v1_messages(
                 &ro,
                 &r.native_id,
                 decode_images,
                 &V1Query::OPENCODE,
-                |_, _, _, _| {},
+                |md, _, role, _| {
+                    if role == Role::Assistant {
+                        let model = md.get("modelID").and_then(Value::as_str);
+                        usage.extend(message_usage(md, model, false));
+                    }
+                },
             )?,
         };
         let count = messages
@@ -391,8 +399,32 @@ impl OpencodeAdapter {
             .filter(|m| m.kind == MessageKind::Text)
             .count() as i64;
         let meta = self.build_meta(r, &row, &db.path, count);
-        Ok((meta, messages, unknown))
+        Ok((meta, messages, unknown, usage))
     }
+}
+
+/// 一条助手消息行里记的那次调用的用量(OpenCode 系共用:OpenCode / Kilo 的两代消息表、ZCode、
+/// MiMo Code):`tokens.{input, output, reasoning, cache.{read, write}}`——input 不含缓存,推理并进
+/// 输出——时间取 `time.created`。`total_first`:这家的口径是 `tokens.total`(ZCode),各项对不上
+/// 时以它为准;其余的家合计就是各项之和。一个 token 都没记的给 None
+pub(crate) fn message_usage(
+    md: &Value,
+    model: Option<&str>,
+    total_first: bool,
+) -> Option<UsageEvent> {
+    let n = |pointer: &str| md.pointer(pointer).and_then(Value::as_i64).unwrap_or(0);
+    let kinds = TokenKinds::exclusive(
+        n("/tokens/input"),
+        n("/tokens/output").saturating_add(n("/tokens/reasoning")),
+        n("/tokens/cache/write"),
+        n("/tokens/cache/read"),
+    );
+    let kinds = if total_first {
+        kinds.fit(n("/tokens/total"))
+    } else {
+        kinds
+    };
+    (kinds.total() > 0).then(|| UsageEvent::new(Some(n("/time/created")), model, kinds))
 }
 
 /// v1 两表路径的取法:排序子句,与 message 表上的筛选。OpenCode 按 id(前缀时间有序)读整个
@@ -535,6 +567,7 @@ fn parse_v2_messages(
     ro: &SqliteRo,
     sid: &str,
     decode_images: bool,
+    usage: &mut Vec<UsageEvent>,
 ) -> Result<(Vec<TranscriptMessage>, u32)> {
     let mut messages: Vec<TranscriptMessage> = Vec::new();
     let mut parts = session_parts(ro, sid)?;
@@ -626,6 +659,7 @@ fn parse_v2_messages(
                     .pointer("/model/id")
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                usage.extend(message_usage(&md, model.as_deref(), false));
                 let mut acc = BlockAcc::default();
                 let split = parts.remove(&id).unwrap_or_default();
                 let inline = md.get("content").and_then(|c| c.as_array());
@@ -973,12 +1007,12 @@ impl AgentAdapter for OpencodeAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages, unknown) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(meta, &messages, unknown))
+        let (meta, messages, unknown, usage) = self.parse(r, false)?;
+        Ok(ParsedSession::derive(meta, &messages, unknown).with_usage(usage))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages, unknown) = self.parse(r, true)?;
+        let (meta, messages, unknown, _) = self.parse(r, true)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

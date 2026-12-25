@@ -549,7 +549,8 @@ fn run_scan_inner(
         for r in refs {
             if let Some((_, _, key)) = known.get(&r.file_path) {
                 if key.split(':').next() != Some(r.agent.as_str()) {
-                    let _ = store.remove_session(key);
+                    // 同一份文件马上以新的 key 入库:旧 key 的数字不留
+                    let _ = store.forget_session(key);
                     owner_changed.insert(r.file_path.clone());
                 }
             }
@@ -634,6 +635,17 @@ fn run_scan_inner(
             pruned = true;
         }
     }
+    // 转录没了、数字留着的会话:路径还在它那一家、那台 host 某个启用的位置底下才计入(位置被
+    // 移除 / 停用、远程机器删掉的不算,加回来就恢复;同一目录改挂到别家名下不算回来)。上面刚
+    // 出库的也在内,所以排在删除检测之后
+    match store.recount_gone(&|agent, host, path| {
+        owners
+            .owner_of(path)
+            .is_some_and(|ix| adapters[ix].agent().as_str() == agent && adapters[ix].host() == host)
+    }) {
+        Ok(changed) => pruned |= changed,
+        Err(e) => eprintln!("[scanner] recounting kept usage failed: {e:#}"),
+    }
     // 纯删除轮(location 移除后的补扫常是)也要让 UI 刷新:解析队列为空时
     // 下方循环一次不跑,不发这个事件,列表会一直挂着已删会话(Codex review P1)
     if pruned {
@@ -672,6 +684,7 @@ fn run_scan_inner(
                     item.r.mtime_ms,
                     &parsed.units,
                     &parsed.wake_lookups,
+                    &parsed.usage,
                     &rank_of(adapters, meta.agent),
                     None,
                     copy_key(item.adapter, &parsed.copy_of).as_deref(),
@@ -709,6 +722,7 @@ fn run_scan_inner(
                                 fb.mtime_ms,
                                 &parsed.units,
                                 &parsed.wake_lookups,
+                                &parsed.usage,
                                 &rank_of(adapters, meta.agent),
                                 Some((item.r.file_path.as_str(), item.r.mtime_ms)),
                                 copy_key(fb_adapter.as_ref(), &parsed.copy_of).as_deref(),
@@ -1275,6 +1289,7 @@ fn reparse_for_parent_change(
         reference.mtime_ms,
         &parsed.units,
         &parsed.wake_lookups,
+        &parsed.usage,
         &rank_of(adapters, agent),
         None,
         copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),
@@ -1351,7 +1366,7 @@ pub fn scan_files(
                     // 写入撞 file_path UNIQUE,会话永远停在旧家(Codex review P1)
                     if let Ok(Some(old_key)) = store.key_for_path(&r.file_path) {
                         if old_key.split(':').next() != Some(meta.agent.as_str()) {
-                            let _ = store.remove_session(&old_key);
+                            let _ = store.forget_session(&old_key);
                         }
                     }
                     // 副本裁决在写事务内(write_session_guarded):先查后写与
@@ -1363,6 +1378,7 @@ pub fn scan_files(
                             r.mtime_ms,
                             &parsed.units,
                             &parsed.wake_lookups,
+                            &parsed.usage,
                             &rank_of(adapters, meta.agent),
                             None,
                             copy_key(adapter.as_ref(), &parsed.copy_of).as_deref(),

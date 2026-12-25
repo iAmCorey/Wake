@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- Update: Token figures now count tokens on the day they were spent. "Tokens this week" on the home page includes what older sessions used this week, and Last 7 days in Insights shows Tokens too
+- Update: The Models board in Insights credits each model with the tokens spent on it. A session that switched models used to count entirely toward the last one
+- New: Your numbers stay when a transcript is gone. When Claude Code deletes an old session, or you delete or hide one in Wake, Insights and the year in review still count its sessions, prompts, tokens and active days. Only the numbers are kept, not the conversation
+- Update: The year in review counts tokens in the year they were spent, so a session that runs past New Year is split between the two years
+- Update: Insights and the numbers on the home page count archived sessions too
+- Update: Last 7 days in Insights shows increases in green and decreases in red
+- Fix: Token counts for some long Codex sessions were too low
+
 ## [0.11.6] — 2026-12-25
 
 - Fix: Token counts for Claude Code sessions were too high, because a reply saved as several lines was counted once per line. This also affected Insights and the year in review

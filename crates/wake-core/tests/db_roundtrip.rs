@@ -8,13 +8,7 @@ use wake_core::db::{self, IndexLock, Ownership, Store, Wait};
 use wake_core::models::*;
 
 mod common;
-use common::{meta, unit};
-
-fn temp_store() -> (tempfile::TempDir, Store) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = Store::open(&dir.path().join("test.db")).expect("open store");
-    (dir, store)
-}
+use common::{meta, temp_store, unit};
 
 /// 一次提问之后 agent 连跑几百步工具:最后一问照样找得到——会话不会被当成没提问、从新会话
 /// 开场的交接里消失;往回 200 条助手消息里一句话都没有的,不给最后一答
@@ -1208,7 +1202,8 @@ fn disabled_locations_roundtrip() {
 
 /// wake_lookups(agent 查 Wake 的每一次调用):随会话同事务写入、重解析即整体替换、
 /// 删会话时一并删;quick 路径(write_meta_only)不碰这张表。Insights 的 Agents asking
-/// Wake 按调用时刻归到最近 7 天、按渠道分列,缺时间戳的退回会话 updated_at
+/// Wake 按调用时刻归到最近 7 天、按渠道分列,缺时间戳的退回会话 updated_at;归档了的会话查的
+/// 也算(与整页数的是同一批会话)
 #[test]
 fn wake_lookups_follow_the_session_and_reach_insights() {
     let (_dir, store) = temp_store();
@@ -1224,7 +1219,16 @@ fn wake_lookups_follow_the_session_and_reach_insights() {
         };
     let write = |m: &SessionMeta, mtime: i64, lookups: &[WakeLookup]| {
         assert!(store
-            .write_session_guarded(m, mtime, &[], lookups, &|_| 0, None, Default::default())
+            .write_session_guarded(
+                m,
+                mtime,
+                &[],
+                lookups,
+                &[],
+                &|_| 0,
+                None,
+                Default::default()
+            )
             .unwrap());
     };
     let tally = |name: &str, mcp: i64, cli: i64| LookupTally {
@@ -1265,11 +1269,29 @@ fn wake_lookups_follow_the_session_and_reach_insights() {
     let mut none = meta("gemini:n", "没查过");
     none.agent = AgentId::Gemini;
     write(&none, 1, &[]);
+    let mut shelved = meta("opencode:s", "归档了,也查过");
+    shelved.agent = AgentId::Opencode;
+    shelved.archived = true;
+    shelved.updated_at = now - hour;
+    write(
+        &shelved,
+        1,
+        &[lookup(
+            1,
+            Some(now - hour),
+            LookupChannel::Mcp,
+            "wake_search",
+        )],
+    );
 
     assert_eq!(
         tallies(),
-        vec![tally("claude-code", 2, 1), tally("codex", 0, 1)],
-        "quick 写入不动这张表;窗外那次与零调用的家不出现"
+        vec![
+            tally("claude-code", 2, 1),
+            tally("codex", 0, 1),
+            tally("opencode", 1, 0)
+        ],
+        "quick 写入不动这张表;窗外那次与零调用的家不出现,归档了的照算"
     );
     write(
         &a,
@@ -1282,7 +1304,11 @@ fn wake_lookups_follow_the_session_and_reach_insights() {
         "重解析整体替换旧记录"
     );
     store.remove_session("claude-code:a").unwrap();
-    assert_eq!(tallies(), vec![tally("codex", 0, 1)], "删会话一并删记录");
+    assert_eq!(
+        tallies(),
+        vec![tally("codex", 0, 1), tally("opencode", 1, 0)],
+        "删会话一并删记录"
+    );
 }
 
 /// 引擎认出的副本按原件认领,但先过副本裁决:同一会话的旧备份收到事件时,不能借它认出的原件把
@@ -1301,7 +1327,7 @@ fn copy_claims_come_after_the_winner_check() {
     let mut backup = meta("codex:c", "旧备份");
     backup.file_path = "/backup/c.jsonl".into();
     assert!(!store
-        .write_session_guarded(&backup, 5, &[], &[], &|_| 0, None, Some("alma:t1"))
+        .write_session_guarded(&backup, 5, &[], &[], &[], &|_| 0, None, Some("alma:t1"))
         .unwrap());
     assert_eq!(
         store.get_session("codex:c").unwrap().unwrap().file_path,
@@ -1310,7 +1336,7 @@ fn copy_claims_come_after_the_winner_check() {
     assert!(!claimed());
 
     assert!(store
-        .write_session_guarded(&winner, 10, &[], &[], &|_| 0, None, Some("alma:t1"))
+        .write_session_guarded(&winner, 10, &[], &[], &[], &|_| 0, None, Some("alma:t1"))
         .unwrap());
     assert!(store.get_session("codex:c").unwrap().is_none());
     assert!(claimed());
@@ -1329,7 +1355,7 @@ fn guarded_write_respects_winner() {
     loser.file_path = "/backup/g.jsonl".into();
     assert!(
         !store
-            .write_session_guarded(&loser, 5, &[], &[], &|_| 0, None, Default::default())
+            .write_session_guarded(&loser, 5, &[], &[], &[], &|_| 0, None, Default::default())
             .unwrap(),
         "败方不该写入"
     );
@@ -1340,7 +1366,7 @@ fn guarded_write_respects_winner() {
 
     assert!(
         store
-            .write_session_guarded(&loser, 12, &[], &[], &|_| 0, None, Default::default())
+            .write_session_guarded(&loser, 12, &[], &[], &[], &|_| 0, None, Default::default())
             .unwrap(),
         "反超应接管"
     );
@@ -1360,7 +1386,7 @@ fn guarded_write_respects_winner() {
     cli.file_path = "/cli/h.jsonl".into();
     assert!(
         store
-            .write_session_guarded(&cli, 5, &[], &[], &rank_of, None, Default::default())
+            .write_session_guarded(&cli, 5, &[], &[], &[], &rank_of, None, Default::default())
             .unwrap(),
         "rank 靠前的较旧副本应接管"
     );
@@ -1370,7 +1396,7 @@ fn guarded_write_respects_winner() {
     );
     assert!(
         !store
-            .write_session_guarded(&ide, 12, &[], &[], &rank_of, None, Default::default())
+            .write_session_guarded(&ide, 12, &[], &[], &[], &rank_of, None, Default::default())
             .unwrap(),
         "rank 靠后的较新副本不得反超"
     );
@@ -1386,6 +1412,7 @@ fn guarded_write_respects_winner() {
                 12,
                 &[],
                 &[],
+                &[],
                 &rank_of,
                 Some(("/cli/h.jsonl", 4)),
                 Default::default()
@@ -1398,6 +1425,7 @@ fn guarded_write_respects_winner() {
             .write_session_guarded(
                 &ide,
                 12,
+                &[],
                 &[],
                 &[],
                 &rank_of,
@@ -1419,6 +1447,7 @@ fn guarded_write_respects_winner() {
             .write_session_guarded(
                 &third,
                 3,
+                &[],
                 &[],
                 &[],
                 &rank_of,
@@ -1444,6 +1473,7 @@ fn guarded_write_respects_winner() {
             .write_session_guarded(
                 &p_ide,
                 12,
+                &[],
                 &[],
                 &[],
                 &rank_of,
@@ -1529,7 +1559,7 @@ fn year_activity_counts_archived_sessions_in_one_snapshot() {
     }
 }
 
-/// Insights 统计口径:archived=0、prompts 只数主线 user、daily/hourly 按
+/// Insights 统计口径:归档了的照算、prompts 只数主线 user、daily/hourly 按
 /// 本地时区分桶(SQL 'localtime' 与 chrono Local 必须同界)、streak 允许
 /// 今天尚无活动时从昨天起算。日期全固定,不依赖真实时钟。
 #[test]
@@ -1596,7 +1626,7 @@ fn insights_snapshot_and_streaks() {
         )
         .unwrap();
 
-    // s3:archived,任何统计都不该出现
+    // s3:归档了的,和别的会话一样算(2026-12-25);1/1 一句,落在前 7 天窗里
     let mut m3 = meta("codex:i3", "已归档");
     m3.agent = AgentId::Codex;
     m3.file_path = "/tmp/fixtures/i3.jsonl".into();
@@ -1609,38 +1639,41 @@ fn insights_snapshot_and_streaks() {
     let d = store.insights(today).unwrap();
 
     assert_eq!(d.as_of, today);
-    assert_eq!(d.sessions, 2);
-    assert_eq!(d.prompts, 8, "主线 user:s1 五条(含无 ts)+ s2 三条(含未来)");
+    assert_eq!(d.sessions, 3);
+    assert_eq!(
+        d.prompts, 9,
+        "主线 user:s1 五条(含无 ts)+ s2 三条(含未来)+ 归档的 s3 一条"
+    );
     assert_eq!(d.tokens, 500);
     assert_eq!(d.project_count, 1);
-    assert_eq!(d.active_days(), 4, "未来日不算活跃天");
+    assert_eq!(d.active_days(), 5, "未来日不算活跃天");
     assert_eq!(
         d.busiest_day(),
         Some((chrono::NaiveDate::from_ymd_opt(2026, 1, 11).unwrap(), 3))
     );
     assert_eq!((d.current_streak, d.longest_streak), (3, 3));
-    assert_eq!(d.hourly[9], 2);
+    assert_eq!(d.hourly[9], 3);
     assert_eq!(d.hourly[14], 3);
     assert_eq!(d.hourly[22], 1);
-    assert_eq!(d.hourly.iter().sum::<i64>(), 6, "无 ts 与未来行不进 hourly");
-    // 2026-01-07 周三、01-10 周六、01-11 周日×3、01-12 周一(周一起始序)
-    assert_eq!(d.weekday, [1, 0, 1, 0, 0, 1, 3]);
-    assert_eq!(d.monthly[0], 6, "全部落在一月");
-    assert_eq!(d.monthly.iter().sum::<i64>(), 6);
+    assert_eq!(d.hourly.iter().sum::<i64>(), 7, "无 ts 与未来行不进 hourly");
+    // 2026-01-01 周四、01-07 周三、01-10 周六、01-11 周日×3、01-12 周一(周一起始序)
+    assert_eq!(d.weekday, [1, 0, 1, 1, 0, 1, 3]);
+    assert_eq!(d.monthly[0], 7, "全部落在一月");
+    assert_eq!(d.monthly.iter().sum::<i64>(), 7);
     assert_eq!(
         d.agents,
         vec![
+            UsageTally {
+                name: "codex".into(),
+                sessions: 2, // 归档的那条也算
+                prompts: 4,  // 榜单 prompts 无日期语义,未来行也计
+                tokens: 500,
+            },
             UsageTally {
                 name: "claude-code".into(),
                 sessions: 1,
                 prompts: 5, // 四条有 ts + 一条无 ts;sidechain 不算
                 tokens: 0,
-            },
-            UsageTally {
-                name: "codex".into(),
-                sessions: 1,
-                prompts: 3, // 榜单 prompts 无日期语义,未来行也计
-                tokens: 500,
             },
         ]
     );
@@ -1648,8 +1681,8 @@ fn insights_snapshot_and_streaks() {
         d.projects,
         vec![UsageTally {
             name: "proj".into(),
-            sessions: 2,
-            prompts: 8, // 两家主线 user 之和(含无 ts 与未来行)
+            sessions: 3,
+            prompts: 9, // 三条会话主线 user 之和(含无 ts 与未来行)
             tokens: 500,
         }]
     );
@@ -1671,23 +1704,23 @@ fn insights_snapshot_and_streaks() {
         ]
     );
 
-    // 会话按创建日分桶(fixture meta 的 created_at 同一毫秒,本地日由时区定),归档不计
+    // 会话按创建日分桶(fixture meta 的 created_at 同一毫秒,本地日由时区定),归档的也在内
     let created_day = chrono::Local
         .timestamp_millis_opt(m1.created_at)
         .single()
         .expect("unambiguous local time")
         .date_naive();
-    assert_eq!(d.daily_sessions, vec![(created_day, 2)]);
+    assert_eq!(d.daily_sessions, vec![(created_day, 3)]);
     // 趋势:as_of=1/13(周二)→ 本周从 1/12 起是末列 52;1/7、1/10、1/11 落在
-    // 1/5 那周 = 51。未来行与无 ts 行不进周桶
+    // 1/5 那周 = 51,归档那条的 1/1 落在再前一周 = 50。未来行与无 ts 行不进周桶
     let claude = &d.trend_agents[0];
     assert_eq!((claude.name.as_str(), claude.total()), ("claude-code", 4));
     assert_eq!((claude.weekly[51], claude.weekly[52]), (3, 1));
     assert_eq!(claude.weekly.len(), TREND_WEEKS);
     let codex = &d.trend_agents[1];
-    assert_eq!((codex.name.as_str(), codex.total()), ("codex", 2));
-    assert_eq!(codex.weekly[51], 2);
-    // Last 7 days(1/7–1/13)对前 7 天(12/31–1/6):prompts 6 / 0,活跃日 4 / 0;
+    assert_eq!((codex.name.as_str(), codex.total()), ("codex", 3));
+    assert_eq!((codex.weekly[50], codex.weekly[51]), (1, 2));
+    // Last 7 days(1/7–1/13)对前 7 天(12/31–1/6):prompts 6 / 1(归档那条的),活跃日 4 / 1;
     // 会话创建在 2023,两窗都是 0
     let (cur, prev) = d.last_week_pair();
     assert_eq!(
@@ -1695,10 +1728,19 @@ fn insights_snapshot_and_streaks() {
         WindowStats {
             sessions: 0,
             prompts: 6,
-            active_days: 4
+            active_days: 4,
+            // 会话是 2023 年开的,没有明细的 token 算在开会话那天
+            tokens: 0,
         }
     );
-    assert_eq!(prev, WindowStats::default());
+    assert_eq!(
+        prev,
+        WindowStats {
+            prompts: 1,
+            active_days: 1,
+            ..Default::default()
+        }
+    );
 
     // 超出 SQLite date() 范围的正 created_at(微秒戳/脏值):date() 回 NULL,
     // 该行跳过,快照不得整体失败(2026-09-03 Codex review)
@@ -1711,12 +1753,43 @@ fn insights_snapshot_and_streaks() {
         .insights(today)
         .expect("bad created_at must not abort insights");
     assert_eq!(d2.sessions, d.sessions + 1);
-    assert_eq!(d2.daily_sessions, vec![(created_day, 2)]);
+    assert_eq!(d2.daily_sessions, vec![(created_day, 3)]);
 
     // 断档超过一天 → current 归零,longest 保留
     let far = chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
     let d = store.insights(far).unwrap();
     assert_eq!((d.current_streak, d.longest_streak), (0, 3));
+}
+
+/// 同一会话在两台机器上各有一份镜像、归档状态不一样:按项目的表在**没归档的几份里**挑,列表里
+/// 看得见的那份不能因为另一台上更新的那份归档了就漏掉(2026-12-25 Codex review);会话数照旧只算一份
+#[test]
+fn insights_project_rows_keep_the_mirror_that_is_listed() {
+    let (_dir, store) = temp_store();
+    let local = meta("claude-code:m1", "本机这份,没归档");
+    let remote = SessionMeta {
+        host: "devbox".into(),
+        id: "m1".into(),
+        archived: true,
+        updated_at: local.updated_at + 60_000,
+        file_path: "/mirrors/devbox/m1.jsonl".into(),
+        ..meta("claude-code:devbox:m1", "另一台上的,归档了、更新")
+    };
+    for m in [&local, &remote] {
+        store
+            .write_session(m, m.updated_at, &[unit(0, Role::User, "ask")])
+            .unwrap();
+    }
+    let d = store
+        .insights(chrono::NaiveDate::from_ymd_opt(2026, 1, 13).unwrap())
+        .unwrap();
+    assert_eq!(d.sessions, 1, "两份镜像是同一个会话");
+    let rows: Vec<(&str, i64)> = d
+        .projects_recent
+        .iter()
+        .map(|p| (p.path.as_str(), p.sessions))
+        .collect();
+    assert_eq!(rows, [("/tmp/proj", 1)]);
 }
 
 /// agent 派出去的子会话(sessions.spawned)不算 Insights 里的会话,也不算提问:开头那句"用户
@@ -2254,7 +2327,7 @@ fn memory_source_overrides_roundtrip() {
     orphan.project_path = String::new();
     for s in [&local, &remote, &orphan] {
         store
-            .write_session_guarded(s, 1, &[], &[], &|_| 0, None, Default::default())
+            .write_session_guarded(s, 1, &[], &[], &[], &|_| 0, None, Default::default())
             .unwrap();
     }
     assert_eq!(
@@ -2441,7 +2514,7 @@ fn memories_resolve_their_project_through_the_anchor_session() {
     s1.project_path = "/work/app".into();
     s1.project_name = "app".into();
     store
-        .write_session_guarded(&s1, 5, &[], &[], &|_| 0, None, Default::default())
+        .write_session_guarded(&s1, 5, &[], &[], &[], &|_| 0, None, Default::default())
         .unwrap();
     assert_eq!(project_of(&anchored.key), "/work/app");
     assert_eq!(
@@ -2495,7 +2568,7 @@ fn memories_resolve_their_project_through_the_anchor_session() {
     s1.project_path = "/work/app-renamed".into();
     s1.project_name = "app-renamed".into();
     store
-        .write_session_guarded(&s1, 6, &[], &[], &|_| 0, None, Default::default())
+        .write_session_guarded(&s1, 6, &[], &[], &[], &|_| 0, None, Default::default())
         .unwrap();
     assert_eq!(project_of(&anchored.key), "/work/app-renamed");
 
@@ -2810,6 +2883,7 @@ fn claims_hide_the_copy_until_released() {
             copy.updated_at,
             &[],
             &[],
+            &[],
             &never_ranks,
             None,
             Default::default()
@@ -2832,6 +2906,7 @@ fn claims_hide_the_copy_until_released() {
             copy.updated_at,
             &[],
             &[],
+            &[],
             &never_ranks,
             None,
             Default::default()
@@ -2840,7 +2915,7 @@ fn claims_hide_the_copy_until_released() {
     assert!(store.get_session(&copy.key).unwrap().is_some());
 }
 
-/// 近 7 天 token:按创建日归进 Last 7 days 窗,子会话照算,归档与窗外的不算
+/// 近 7 天 token:按创建日归进 Last 7 days 窗,子会话与归档的照算,窗外的不算
 #[test]
 fn insights_tokens_in_last_seven_days() {
     let (_tmp, store) = temp_store();
@@ -2869,14 +2944,19 @@ fn insights_tokens_in_last_seven_days() {
     write("claude-code:c", days_ago(10), 1000, &|_| {});
     write("claude-code:d", days_ago(0), 50, &|m| m.archived = true);
     let d = store.insights(today).unwrap();
-    assert_eq!(d.tokens_7d, 500, "窗内两条(含子会话),窗外与归档的不算");
-    assert_eq!(d.tokens, 1500);
+    assert_eq!(
+        d.last_week_pair().0.tokens,
+        550,
+        "窗内三条(含子会话与归档的),窗外的不算"
+    );
+    assert_eq!(d.tokens, 1550);
 }
 
-/// 按项目的两张表:这周的各项会话数之和 = Last 7 days 的 Sessions(同窗、同去重、只算用户自己开的),
-/// 没归属的一组也算一项;全部的按最近活动排。agent 按条数多到少
+/// 按项目的两张表数的是点进去看得见的会话:这周的各项会话数之和 = Last 7 days 的 Sessions 减去
+/// 这周开了又归档的(同窗、同去重、只算用户自己开的),没归属的一组也算一项;全部的按最近活动排。
+/// agent 按条数多到少
 #[test]
-fn insights_projects_this_week_add_up_to_the_week_sessions() {
+fn insights_projects_this_week_count_the_listed_sessions() {
     let (_tmp, store) = temp_store();
     let today = chrono::Local::now().date_naive();
     let days_ago = |n: u64, hour: u32| {
@@ -2905,21 +2985,21 @@ fn insights_projects_this_week_add_up_to_the_week_sessions() {
     write("codex:a3", "/src/app", days_ago(3, 10), &|_| {});
     write("codex:b1", "/src/lib", days_ago(0, 9), &|_| {});
     write("gemini:u1", "", days_ago(4, 9), &|_| {});
-    // 不算的:子会话、归档的、窗外的
+    // 不算的:子会话、窗外的。归档的算进这周的会话数,不进按项目的表(点进去的列表里没有它)
     write("claude-code:sub", "/src/app", days_ago(1, 11), &|m| {
         m.spawned = true
     });
-    write("codex:gone", "/src/lib", days_ago(1, 11), &|m| {
+    write("codex:shelved", "/src/lib", days_ago(1, 11), &|m| {
         m.archived = true
     });
     write("claude-code:old", "/src/old", days_ago(20, 9), &|_| {});
 
     let d = store.insights(today).unwrap();
     let week = d.last_week_pair().0.sessions;
-    assert_eq!(week, 5);
+    assert_eq!(week, 6);
     assert_eq!(
         d.projects_week.iter().map(|p| p.sessions).sum::<i64>(),
-        week
+        week - 1
     );
     let rows: Vec<(&str, i64)> = d
         .projects_week

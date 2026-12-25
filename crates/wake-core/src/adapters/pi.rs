@@ -57,6 +57,7 @@ struct PiParse {
     messages: Vec<TranscriptMessage>,
     model: Option<String>,
     tokens_used: Option<i64>,
+    usage: Vec<UsageEvent>,
     unknown_lines: u32,
 }
 
@@ -73,6 +74,7 @@ fn parse_pi_jsonl(path: &Path, decode_images: bool) -> Result<PiParse> {
         messages: Vec::new(),
         model: None,
         tokens_used: None,
+        usage: Vec::new(),
         unknown_lines: 0,
     };
     // 消息渲染核心与 OpenClaw 共用(pi_format);Pi 是它的基础配置
@@ -120,6 +122,7 @@ fn parse_pi_jsonl(path: &Path, decode_images: bool) -> Result<PiParse> {
     p.messages = render.messages;
     p.model = render.model;
     p.tokens_used = render.tokens_used;
+    p.usage = render.usage;
     assign_seq(&mut p.messages);
     Ok(p)
 }
@@ -177,11 +180,10 @@ impl AgentAdapter for PiAdapter {
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let parsed = parse_pi_jsonl(Path::new(&r.file_path), false)?;
         let meta = build_meta(self.agent, r, &parsed);
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

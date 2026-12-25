@@ -393,7 +393,11 @@ struct CodexParse {
     /// rollout 首行 originator 的友好名。state DB 的 source 列会把
     /// Codex Desktop 与 IDE 扩展都归为 "vscode",originator 才分得开。
     source: Option<String>,
+    /// 整个线程的 token:逐次调用的明细(`TokenMeter`)之和;文件里没有 token_count 时是用量记录
+    /// 里的累计
     tokens_used: i64,
+    /// 每次模型调用花掉的 token
+    usage: Vec<UsageEvent>,
     created_at: i64,
     updated_at: i64,
     unknown_lines: u32,
@@ -401,6 +405,81 @@ struct CodexParse {
     spawn: Option<SpawnMeta>,
     /// 外壳产品借 Codex 开的会话(Alma 经 ACP):原件是外壳那边的哪个会话(`ParsedSession::copy_of`)
     copy_of: Option<(AgentId, String)>,
+}
+
+/// 一份 rollout 里的 token_count 事件 → 每次模型调用一笔。事件带两份数:整个线程到此为止的累计
+/// (`total_token_usage`)与刚结束的那次调用(`last_token_usage`):
+/// - 累计没变的事件是重复上报(本机 1677 条),跳过;
+/// - 变了就记那次调用。**不拿累计相减,也不只取最后一个累计**:累计计数器会在文件中途归零重数
+///   (本机 6 份,2026-12-25),只取最后一个累计就把归零之前的全丢了(少算 1.5 亿);
+/// - 第一条的累计比它那次调用大:多出来的是这份文件开始之前就花掉的(新版把一条长线程拆成两个
+///   文件,后一个文件接着前一个的累计数),记成一笔不带时间的,落在会话开始那一刻;
+/// - 老版本不写 `last_token_usage`:退回与上一条累计的差(归零之后是累计本身)。
+///
+/// input 里含着缓存读写(`TokenKinds::input_inclusive`),output 里含着推理
+#[derive(Default)]
+struct TokenMeter {
+    /// 上一条事件的累计
+    total: Option<i64>,
+    events: Vec<UsageEvent>,
+}
+
+impl TokenMeter {
+    /// 到这里为止记下的都在从父线程复制来的那段历史里(fork_turns):那几次调用是父线程花的,
+    /// 不算这个子线程的。累计的基线留着,子线程自己的头一条才不会被当成"接着别的文件数"
+    fn drop_inherited(&mut self) {
+        self.events.clear();
+    }
+
+    fn record(&mut self, info: &Value, at: i64, model: Option<&str>) {
+        let Some(total) = info
+            .pointer("/total_token_usage/total_tokens")
+            .and_then(Value::as_i64)
+        else {
+            return;
+        };
+        let before = self.total.replace(total);
+        if before == Some(total) {
+            return;
+        }
+        let last = info.get("last_token_usage");
+        let field = |key: &str| {
+            last.and_then(|last| last.get(key))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        };
+        let kinds = TokenKinds::input_inclusive(
+            field("input_tokens"),
+            field("output_tokens"),
+            field("cache_write_input_tokens"),
+            field("cached_input_tokens"),
+        );
+        let reported = field("total_tokens");
+        let call = if reported > 0 {
+            kinds.fit(reported)
+        } else if kinds.total() > 0 {
+            kinds
+        } else {
+            // 没有这次调用的数:与上一条累计的差
+            TokenKinds::unsplit(match before {
+                Some(before) if total >= before => total - before,
+                _ => total,
+            })
+        };
+        // 累计涨得比这次调用多(没归零):中间有调用没记下来——缺了一条 token_count、或那一行
+        // 坏了——差的补进这一笔,免得比只看累计的老算法还少
+        let call = match before {
+            Some(before) if total - before > call.total() => call.fit(total - before),
+            _ => call,
+        };
+        if before.is_none() && total > call.total() {
+            self.events
+                .push(UsageEvent::session_total(TokenKinds::unsplit(
+                    total - call.total(),
+                )));
+        }
+        self.events.push(UsageEvent::new(Some(at), model, call));
+    }
 }
 
 fn friendly_source(originator: &str) -> Option<String> {
@@ -576,7 +655,7 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
     let mut git_branch: Option<String> = None;
     let mut model: Option<String> = None;
     let mut source: Option<String> = None;
-    let mut tokens_used: i64 = 0;
+    let mut meter = TokenMeter::default();
     let mut created_at: i64 = 0;
     let mut updated_at: i64 = 0;
     let mut unknown_lines: u32 = 0;
@@ -627,6 +706,7 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                 .is_some_and(|ordinal| ordinal >= start)
             {
                 inherited = Some((messages.len(), event_fallback.len()));
+                meter.drop_inherited();
             }
         }
         let (typ, payload) = if legacy {
@@ -871,6 +951,7 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                             let to = payload.get("recipient").and_then(Value::as_str);
                             if !mine.is_empty() && to == Some(mine) {
                                 inherited = Some((messages.len(), event_fallback.len()));
+                                meter.drop_inherited();
                             }
                         }
                     }
@@ -881,13 +962,8 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
                 let pt = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match pt {
                     "token_count" => {
-                        if let Some(total) = payload
-                            .get("info")
-                            .and_then(|i| i.get("total_token_usage"))
-                            .and_then(|u| u.get("total_tokens"))
-                            .and_then(|v| v.as_i64())
-                        {
-                            tokens_used = total;
+                        if let Some(info) = payload.get("info").filter(|info| info.is_object()) {
+                            meter.record(info, ts, model.as_deref());
                         }
                     }
                     "user_message" => {
@@ -989,9 +1065,8 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
             _ => unknown_lines += 1,
         }
     }
-    if tokens_used == 0 {
-        tokens_used = usage_record_tokens;
-    }
+    let usage = meter.events;
+    let tokens_used = usage_total(&usage).unwrap_or(usage_record_tokens);
 
     // fork 段先折叠再判 has_real:折完只剩一条 Meta 的子线程要走得到
     // event_msg 回退,与普通会话同一条路。回退流只截断、**不留标记**——
@@ -1028,6 +1103,7 @@ fn parse_rollout(path: &Path, decode_images: bool) -> Result<CodexParse> {
         model,
         source,
         tokens_used,
+        usage,
         created_at,
         updated_at,
         unknown_lines,
@@ -1412,7 +1488,8 @@ impl AgentAdapter for CodexAdapter {
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let parsed = parse_rollout(Path::new(&r.file_path), false)?;
         let meta = build_meta(r, &parsed, &self.archived_dir);
-        let mut session = ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines);
+        let mut session = ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+            .with_usage(parsed.usage);
         session.copy_of = parsed.copy_of;
         Ok(session)
     }
@@ -1574,6 +1651,45 @@ impl AgentAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn token_count(total: i64, last: i64) -> Value {
+        serde_json::json!({
+            "total_token_usage": {"total_tokens": total},
+            "last_token_usage": {"input_tokens": last, "output_tokens": 0, "total_tokens": last},
+        })
+    }
+
+    /// 累计涨得比这次调用多:中间缺了一条 token_count,差的补进这一笔(分不出类别);归零重数的不补
+    #[test]
+    fn token_meter_fills_in_what_a_missing_count_left_out() {
+        let mut meter = TokenMeter::default();
+        meter.record(&token_count(100, 100), 1000, Some("m"));
+        meter.record(&token_count(300, 100), 2000, Some("m"));
+        meter.record(&token_count(50, 50), 3000, Some("m"));
+        assert_eq!(usage_total(&meter.events), Some(100 + 200 + 50));
+        assert_eq!(
+            meter.events[1].tokens,
+            TokenKinds {
+                input: 100,
+                unsplit: 100,
+                ..TokenKinds::default()
+            }
+        );
+        assert_eq!(meter.events[2].tokens.total(), 50);
+    }
+
+    /// 复制来的父线程历史里的计数不算子线程的;基线留着——子线程接着父线程的累计数、或从头再数,
+    /// 都只算它自己的那一次,不会被当成"接着别的文件数"补一笔
+    #[test]
+    fn token_meter_drops_what_the_parent_spent() {
+        for own_total in [1100, 100] {
+            let mut meter = TokenMeter::default();
+            meter.record(&token_count(1000, 1000), 1000, Some("m"));
+            meter.drop_inherited();
+            meter.record(&token_count(own_total, 100), 2000, Some("m"));
+            assert_eq!(usage_total(&meter.events), Some(100), "{own_total}");
+        }
+    }
 
     /// #83:只有确认过的 home、又不是 Codex 默认目录的,恢复时才设 CODEX_HOME
     #[test]

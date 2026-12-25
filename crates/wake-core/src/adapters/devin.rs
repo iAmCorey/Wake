@@ -157,7 +157,8 @@ impl DevinAdapter {
         let nodes = query_nodes(&ro.conn, &r.native_id)?;
         let chain = main_chain(nodes, row.main_chain_id);
         let decoded = decode_nodes(chain, &row.model);
-        let meta = build_meta(r, &row, &decoded.messages, decoded.tokens);
+        let tokens = usage_total(&decoded.usage).unwrap_or(0);
+        let meta = build_meta(r, &row, &decoded.messages, tokens);
         Ok((meta, decoded))
     }
 }
@@ -354,8 +355,9 @@ fn metric_i64(metrics: &Value, key: &str) -> i64 {
 
 struct Decoded {
     messages: Vec<TranscriptMessage>,
-    /// 在消息取舍之外单独累计:content 为空但消耗了 token 的 assistant 收尾节点照样入账
-    tokens: i64,
+    /// 每个带 metrics 的节点一笔。在消息取舍之外单独累计:content 为空但消耗了 token 的
+    /// assistant 收尾节点照样入账
+    usage: Vec<UsageEvent>,
     /// 解不开的 chat_message 与词汇表外的 role:格式漂移的金丝雀
     unknown: u32,
 }
@@ -363,7 +365,7 @@ struct Decoded {
 /// 主链逐节点解码
 fn decode_nodes(chain: Vec<DevinNode>, session_model: &str) -> Decoded {
     let mut messages: Vec<TranscriptMessage> = Vec::new();
-    let mut tokens = 0i64;
+    let mut usage: Vec<UsageEvent> = Vec::new();
     let mut unknown = 0u32;
     // tool_call_id → (消息下标, tool_calls 下标)
     let mut by_id: HashMap<String, (usize, usize)> = HashMap::new();
@@ -373,10 +375,18 @@ fn decode_nodes(chain: Vec<DevinNode>, session_model: &str) -> Decoded {
             continue;
         };
         if let Some(metrics) = v.pointer("/metadata/metrics") {
-            tokens += metric_i64(metrics, "input_tokens")
-                + metric_i64(metrics, "output_tokens")
-                + metric_i64(metrics, "cache_read_tokens")
-                + metric_i64(metrics, "cache_creation_tokens");
+            let kinds = TokenKinds::exclusive(
+                metric_i64(metrics, "input_tokens"),
+                metric_i64(metrics, "output_tokens"),
+                metric_i64(metrics, "cache_creation_tokens"),
+                metric_i64(metrics, "cache_read_tokens"),
+            );
+            // 逐请求的实发模型,没记的入库时用会话的
+            let model = v
+                .pointer("/metadata/generation_model")
+                .and_then(Value::as_str)
+                .or(Some(session_model));
+            usage.push(UsageEvent::new(Some(node.created_ms), model, kinds));
         }
         match v.get("role").and_then(Value::as_str) {
             Some("user") => {
@@ -458,7 +468,7 @@ fn decode_nodes(chain: Vec<DevinNode>, session_model: &str) -> Decoded {
     assign_seq(&mut messages);
     Decoded {
         messages,
-        tokens,
+        usage,
         unknown,
     }
 }
@@ -493,11 +503,10 @@ impl AgentAdapter for DevinAdapter {
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let (meta, decoded) = self.parse(r)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &decoded.messages,
-            decoded.unknown,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &decoded.messages, decoded.unknown)
+                .with_usage(decoded.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {

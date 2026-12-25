@@ -47,6 +47,55 @@ use wake_core::models::*;
 mod common;
 use common::fixture;
 
+/// 用量明细的简写,断言用:`时间 模型 各类 token`,只写不为 0 的类别(in / out / w5m / w1h / w / r /
+/// rest = 输入 / 输出 / 缓存写入 5 分钟、1 小时、没说多久 / 缓存读取 / 分不出类别的),提示长度档
+/// 不是 0、快速模式的写在末尾;来源不记的时间与模型写 `-`
+fn usage_lines(s: &ParsedSession) -> Vec<String> {
+    s.usage
+        .iter()
+        .map(|event| {
+            let at = event.timestamp.map_or("-".to_string(), |ms| {
+                chrono::DateTime::from_timestamp_millis(ms)
+                    .expect("timestamp in range")
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            });
+            let k = &event.tokens;
+            let mut line = format!("{at} {}", event.model.as_deref().unwrap_or("-"));
+            for (name, n) in [
+                ("in", k.input),
+                ("out", k.output),
+                ("w5m", k.cache_write_5m),
+                ("w1h", k.cache_write_1h),
+                ("w", k.cache_write),
+                ("r", k.cache_read),
+                ("rest", k.unsplit),
+                ("tier", event.tier as i64),
+            ] {
+                if n != 0 {
+                    line.push_str(&format!(" {name}={n}"));
+                }
+            }
+            if event.fast {
+                line.push_str(" fast");
+            }
+            line
+        })
+        .collect()
+}
+
+/// 明细正好是这几笔(`usage_lines` 的写法),并守住各家共同的契约:没有空的一笔,加起来不超过
+/// 会话的合计(差的那部分是来源另报的合计,入库时自成一行)
+fn assert_usage(s: &ParsedSession, lines: &[&str]) {
+    assert_eq!(usage_lines(s), lines);
+    assert!(s.usage.iter().all(|event| event.tokens.total() > 0));
+    assert!(
+        usage_total(&s.usage) <= s.meta.tokens_used,
+        "{:?} > {:?}",
+        usage_lines(s),
+        s.meta.tokens_used
+    );
+}
+
 // ---------------------------------------------------------------- 测试环境
 
 struct TestEnv {
@@ -584,6 +633,11 @@ fn claude_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("claude-opus-4-1"));
     // msg_01 拆成两行、各带一份 usage(先写的那行 output 还没数完):只算一次,取大的,含缓存读取
     assert_eq!(s.meta.tokens_used, Some(100 + 50 + 10 + 5000));
+    // 一次调用一笔:时间是这次调用头一行的,类别各归各位
+    assert_usage(
+        &s,
+        &["2026-08-01T10:00:05Z claude-opus-4-1 in=100 out=50 w=10 r=5000"],
+    );
     assert_eq!(s.meta.message_count, 3);
     assert_eq!(s.meta.created_at, ms("2026-08-01T09:59:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-01T10:02:00Z"));
@@ -710,6 +764,10 @@ fn claude_subagents_become_child_sessions() {
     assert!(child.meta.spawned, "子代理是 agent 派出去的");
     assert_eq!(child.meta.message_count, 2);
     assert_eq!(child.meta.tokens_used, Some(15));
+    assert_usage(
+        &child,
+        &["2026-10-01T10:00:20Z claude-opus-5-5 in=10 out=5"],
+    );
     assert_seq_contract(adapter.as_ref(), &by_sidecar);
     let workflow = listed.iter().find(|r| r.native_id == step).unwrap();
     let step_meta = adapter.parse_session(workflow).unwrap().meta;
@@ -1006,6 +1064,13 @@ fn claude_branches_fold_the_copied_history_and_nest_under_the_original() {
     assert_eq!(sa.meta.title, "修复登录超时");
     assert_eq!(sa.meta.message_count, 4);
     assert_eq!(sa.meta.tokens_used, Some(350));
+    assert_usage(
+        &sa,
+        &[
+            "2026-09-01T08:00:05Z claude-opus-5-5 in=100 out=20",
+            "2026-09-01T08:10:05Z claude-opus-5-5 in=200 out=30",
+        ],
+    );
 
     // 分支:复制来的两条折成一条 Meta,自己的一问一答从 seq 1 起
     let sb = adapter.parse_session(&ref_b).unwrap();
@@ -1030,6 +1095,8 @@ fn claude_branches_fold_the_copied_history_and_nest_under_the_original() {
     assert_eq!(sb.meta.message_count, 2);
     assert_eq!(sb.meta.title, "换个思路:登录改成异步队列", "照抄的标题不用");
     assert_eq!(sb.meta.tokens_used, Some(340), "复制来的那次调用不重复计");
+    // 明细里也只有分支自己的那次调用
+    assert_usage(&sb, &["2026-09-02T09:00:15Z claude-opus-5-5 in=300 out=40"]);
     assert_eq!(sb.meta.created_at, ms("2026-09-02T09:00:10Z"));
 
     assert_eq!(
@@ -1049,6 +1116,14 @@ fn claude_branches_fold_the_copied_history_and_nest_under_the_original() {
     assert_eq!(sb.meta.message_count, 4);
     assert_eq!(sb.meta.title, "修复登录超时");
     assert_eq!(sb.meta.tokens_used, Some(460));
+    // 展开后复制来的那次调用带着原来的时间在明细里(原会话的数字留着时,入库那一步不算它,见 usage_floors)
+    assert_usage(
+        &sb,
+        &[
+            "2026-09-01T08:00:05Z claude-opus-5-5 in=100 out=20",
+            "2026-09-02T09:00:15Z claude-opus-5-5 in=300 out=40",
+        ],
+    );
     assert_eq!(adapter.parent_links(), Some(Vec::new()));
 }
 
@@ -1254,6 +1329,8 @@ fn codex_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("gpt-5.2-codex"));
     assert_eq!(s.meta.git_branch.as_deref(), Some("feat/qr"));
     assert_eq!(s.meta.tokens_used, Some(4321));
+    // 老版本的 token_count 只有累计、没有这次调用的数:取累计的差,分不出类别
+    assert_usage(&s, &["2026-08-02T09:15:11Z gpt-5.2-codex rest=4321"]);
     assert_eq!(s.meta.message_count, 3);
     assert!(!s.meta.archived);
     assert_eq!(s.meta.created_at, ms("2026-08-02T09:15:00Z"));
@@ -1686,6 +1763,41 @@ fn codex_spawn_title_survives_codex_auto_title() {
     assert_eq!(merged.title, "Renamed by user");
 }
 
+/// 复制进子线程的父线程历史里若带着 token_count,那几次调用是父线程花的,不算子线程的
+/// (2026-12-25 Codex review);子线程接着父线程的累计往下数,只算它自己的那一次
+#[test]
+fn codex_spawned_subagent_does_not_count_what_the_parent_spent() {
+    setup();
+    let home = tempfile::tempdir().unwrap();
+    let (_, child_id, child_path) = common::stage_codex_spawn_pair(home.path());
+    let count = |at: &str, total: i64, last: i64| {
+        serde_json::json!({"timestamp": at, "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": total},
+                "last_token_usage": {"input_tokens": last, "output_tokens": 0, "total_tokens": last}}}})
+    };
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&child_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // 继承段(首行说子线程自己的历史从第 7 行起)里插一条父线程的计数,末尾加一条自己的
+    rows.insert(4, count("2026-09-16T09:10:00.000Z", 1000, 1000));
+    rows.push(count("2026-09-16T09:31:02.000Z", 1100, 100));
+    rows[0]["payload"]["subagent_history_start_ordinal"] = serde_json::json!(8);
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        row["ordinal"] = serde_json::json!(ordinal);
+    }
+    fs::write(&child_path, jsonl(&rows)).unwrap();
+
+    let adapter = CodexAdapter::new().with_custom_root(home.path().to_path_buf());
+    let refs = adapter.list_session_files().unwrap();
+    let child = refs.iter().find(|r| r.native_id == child_id).unwrap();
+    let s = adapter.parse_session(child).unwrap();
+    assert_eq!(s.meta.tokens_used, Some(100));
+    assert_usage(&s, &["2026-09-16T09:31:02Z - in=100"]);
+}
+
 /// 子线程首行:去掉权威 ordinal,返回改过的首行 JSON 供调用方继续改
 fn strip_history_ordinal(child_path: &Path) -> serde_json::Value {
     let text = fs::read_to_string(child_path).unwrap();
@@ -1921,6 +2033,14 @@ fn qoder_parse_contract() {
     assert_eq!(s.meta.git_branch.as_deref(), Some("feature/qoder"));
     assert_eq!(s.meta.model.as_deref(), Some("qoder-performance"));
     assert_eq!(s.meta.tokens_used, Some(160));
+    // total_tokens 比各项之和多的那部分分不出类别
+    assert_usage(
+        &s,
+        &[
+            "2026-08-08T09:01:50Z qoder-performance in=90 out=20 rest=10",
+            "2026-08-08T09:05:00Z qoder-performance in=30 out=10",
+        ],
+    );
     assert_eq!(s.meta.message_count, 4);
     assert_eq!(s.meta.source.as_deref(), Some("CLI"));
     assert_eq!(s.unknown_line_count, 1);
@@ -2220,6 +2340,15 @@ fn cursor_ide_parse_contract() {
         assert_eq!(meta.model.as_deref(), Some("claude-4.5-sonnet"));
         assert_eq!(meta.tokens_used, Some(1200 + 80 + 1500 + 120));
     }
+    // 记了 token 的气泡各一笔,只分得出输入与输出;这两条回复的气泡自己没记模型,用前面那条
+    // 提问的气泡记的(这几个版本把模型写在提问上)——不然中途换过模型的会话会全算给最后那个
+    assert_usage(
+        &s,
+        &[
+            "2026-08-09T10:00:08Z claude-4.5-sonnet in=1200 out=80",
+            "2026-08-09T10:00:12Z claude-4.5-sonnet in=1500 out=120",
+        ],
+    );
 
     // 空壳流式气泡(bb)、已被清理的气泡(cc)与 value 为 NULL 的气泡行(dd)
     // 都不产出消息,也不让整段解析失败
@@ -2438,6 +2567,8 @@ fn opencode_parse_contract() {
     assert_eq!(s.meta.tokens_used, Some(175)); // input+output+reasoning
     assert!(!s.meta.archived); // time_archived NULL
     assert_eq!(s.meta.created_at, 1786000000000);
+    // 每次调用的数在助手消息行上(推理并进输出),模型是这次调用用的、不是会话最后选的;会话列的合计比它多出来的 25 入库时自成一行
+    assert_usage(&s, &["2026-08-06T07:10:00Z claude-haiku-4-5 in=90 out=60"]);
     assert_eq!(s.meta.updated_at, 1786000600000);
     assert_eq!(s.meta.message_count, 2);
     assert_eq!(s.unknown_line_count, 1); // wibble-part
@@ -2941,6 +3072,11 @@ fn opencode_v2_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("nemotron-3.5-lightning-free"));
     assert_eq!(s.meta.source.as_deref(), Some("opencode2")); // beta 版本号 → 徽章/resume 换 bin
     assert_eq!(s.meta.tokens_used, Some(17));
+    // 新消息表同一个形状
+    assert_usage(
+        &s,
+        &["2026-08-07T10:53:22Z nemotron-3.5-lightning-free in=8 out=5 w=1 r=3"],
+    );
     assert_eq!(s.meta.created_at, 1786100000000);
     // wibble-row(未知消息 type)+ wibble-block(未知内容块)各计一次
     assert_eq!(s.unknown_line_count, 2);
@@ -3252,6 +3388,14 @@ fn pi_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("gpt-5.5"));
     assert_eq!(s.meta.tokens_used, Some(4242 + 4300)); // 两次调用,含合并前的工具调用
     assert_eq!(t.meta.tokens_used, s.meta.tokens_used);
+    // 合计以 totalTokens 为准:fixture 没写缓存那两项,多出来的分不出类别
+    assert_usage(
+        &s,
+        &[
+            "2026-08-06T10:00:08Z gpt-5.5 in=100 out=20 rest=4122",
+            "2026-08-06T10:00:12Z gpt-5.5 in=200 out=30 rest=4070",
+        ],
+    );
     assert_eq!(s.meta.message_count, 2);
     assert_eq!(s.meta.created_at, ms("2026-08-06T10:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-06T10:00:12Z"));
@@ -3323,6 +3467,13 @@ fn finch_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("deepseek-v4.1-flash"));
     // 被重新生成掉的那条 assistant 不在当前分支上:它的 usage 不算
     assert_eq!(s.meta.tokens_used, Some(4242 + 430));
+    assert_usage(
+        &s,
+        &[
+            "2026-11-20T10:00:04Z deepseek-v4.1-flash in=4000 out=200 rest=42",
+            "2026-11-20T10:00:12Z deepseek-v4.1-flash in=380 out=50",
+        ],
+    );
     assert_eq!(t.meta.tokens_used, s.meta.tokens_used);
     assert_eq!(s.meta.message_count, 3);
     assert_eq!(s.meta.created_at, 1795168800000);
@@ -3378,6 +3529,11 @@ fn finch_parse_contract() {
     assert_eq!(fs.meta.created_at, 1795251600000);
     // 用量只算分支自己的(复制来的 4242 已经算在父会话上)
     assert_eq!(fs.meta.tokens_used, Some(400));
+    // fork 复制来的那段的调用不在明细里
+    assert_usage(
+        &fs,
+        &["2026-11-21T09:05:00Z deepseek-v4.1-flash in=300 out=100"],
+    );
     // 复制来的两条 Text 折成一条 Meta 标记,分支自己的两句照常
     assert_eq!(
         roles_kinds(&ft.mainline),
@@ -4527,6 +4683,14 @@ fn dsh_parse_contract() {
                                                                    // surfaceOp={op:replace} 那条是 compaction 的缩短版:整条跳过,它挂的
                                                                    // 99999 不计——它不是新的模型调用,原始节点也不该被它遮蔽
     assert_eq!(s.meta.tokens_used, Some(3440));
+    assert_usage(
+        &s,
+        &[
+            "2026-08-07T10:53:23Z deepseek-chat-v4 in=1200 out=80 r=200",
+            "2026-08-07T10:53:25Z deepseek-chat-v4 in=1500 out=60",
+            "2026-08-07T10:53:26.700Z deepseek-chat-v4 in=300 out=100",
+        ],
+    );
     assert_eq!(s.meta.created_at, 1786100000000); // header createdAt(epoch ms)
     assert_eq!(s.meta.updated_at, 1786100007000); // 最后事件 time
     assert_eq!(s.meta.message_count, 2); // 注入上下文归 Meta 不计;replace/空载体都不产生气泡
@@ -4589,6 +4753,10 @@ fn dsh_subagent_keeps_only_its_own_turns() {
     assert_eq!(s.meta.model.as_deref(), Some("deepseek-v4-flash"));
     assert_eq!(s.meta.tokens_used, Some(1820)); // 复制来的 1480 是父会话的
     assert_eq!(s.meta.created_at, 1786100005000);
+    assert_usage(
+        &s,
+        &["2026-08-07T10:53:26Z deepseek-v4-flash in=1700 out=120"],
+    );
     assert_eq!(s.meta.message_count, 2);
     assert_eq!(s.unknown_line_count, 0);
     assert_eq!(
@@ -5014,6 +5182,8 @@ fn craft_agents_parse_contract() {
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.model.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(s.meta.tokens_used, Some(1500));
+    // 只有会话级的合计:一笔,时间与模型入库时跟会话走
+    assert_usage(&s, &["- - in=1200 out=300"]);
     assert_eq!(s.meta.created_at, 1786200000000);
     assert_eq!(s.meta.updated_at, 1786200060000);
     assert_eq!(s.meta.message_count, 3);
@@ -5380,6 +5550,14 @@ fn zcode_parse_contract() {
     // 中途换过模型,取最后用的;token 按调用累加(120 + 30)
     assert_eq!(s.meta.model.as_deref(), Some("GLM-5.3-Flash"));
     assert_eq!(s.meta.tokens_used, Some(150));
+    // 同一会话换过模型:各次调用记各自的
+    assert_usage(
+        &s,
+        &[
+            "2026-09-10T00:26:45Z GLM-5.3 in=100 out=20",
+            "2026-09-10T00:27:35Z GLM-5.3-Flash in=25 out=5",
+        ],
+    );
     assert_eq!(s.meta.created_at, 1789000000000);
     assert_eq!(s.meta.updated_at, 1789000060000);
     assert_eq!(s.meta.message_count, 4);
@@ -5450,6 +5628,8 @@ fn zcode_parse_contract() {
     let t8 = adapter.parse_transcript(&r8).unwrap();
     assert_eq!(s8.meta.title, "Fork of ZCode QR fix");
     assert_eq!(s8.meta.tokens_used, Some(7));
+    // 只写了 tokens.total 的调用:分不出类别
+    assert_usage(&s8, &["2026-09-10T00:40:05Z GLM-5.3-Flash rest=7"]);
     assert_eq!(s8.meta.model.as_deref(), Some("GLM-5.3-Flash"));
     assert_eq!(s8.meta.message_count, 2);
     assert_eq!(t8.unknown_line_count, 0);
@@ -5931,6 +6111,14 @@ fn devin_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("swe-2-max"));
     // 主链 (200+20+800) + (300+40);重试侧枝 n5 的 550 不进账
     assert_eq!(s.meta.tokens_used, Some(1360));
+    // 逐请求的实发模型
+    assert_usage(
+        &s,
+        &[
+            "2026-09-10T00:26:48Z swe-2-high in=200 out=20 r=800",
+            "2026-09-10T00:26:52Z swe-2-max in=300 out=40",
+        ],
+    );
     assert_eq!(s.meta.created_at, 1789000000000);
     assert_eq!(s.meta.updated_at, 1789000060000);
     assert_eq!(s.meta.message_count, 3);
@@ -6179,6 +6367,14 @@ fn mimo_code_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("mimo-v2.5-pro"));
     assert_eq!(s.meta.tokens_used, Some(695)); // 含缓存读取 500
     assert_eq!(s.meta.created_at, 1790000000000);
+    assert_usage(
+        &s,
+        &[
+            "2026-09-21T14:13:55Z mimo-v2.5-pro in=100 out=50 r=500",
+            "2026-09-21T14:14:10Z mimo-v2.5-pro in=20 out=5",
+            "2026-09-21T14:14:40Z mimo-v2.5-pro in=10 out=10",
+        ],
+    );
     assert_eq!(s.meta.updated_at, 1790000080000);
     assert_eq!(s.meta.message_count, 3);
     assert!(!s.meta.archived);
@@ -6981,6 +7177,7 @@ fn kilo_legacy_parse_contract() {
     );
     assert_eq!(p1.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(p1.meta.tokens_used, Some(150));
+    assert_usage(&p1, &["- - in=100 out=50"]);
     assert_eq!(p1.meta.source.as_deref(), Some("VS Code"));
     assert_eq!(
         p1.meta.created_at, 1_736_400_000_000,
@@ -7353,6 +7550,8 @@ fn hermes_parse_contract() {
     assert_eq!(s.meta.title, "Hermes QR fix"); // 库内标题优先
     assert_eq!(s.meta.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(s.meta.tokens_used, Some(450));
+    // 会话级的合计,类别分得出
+    assert_usage(&s, &["- - in=300 out=50 r=100"]);
     assert_eq!(s.meta.source.as_deref(), Some("CLI")); // 库里记 cli
     assert_eq!(s.meta.project_path, ""); // 库里没有 cwd
     assert_eq!(s.meta.created_at, ms("2026-08-08T07:00:00Z"));
@@ -7563,6 +7762,13 @@ fn openclaw_parse_contract() {
     assert_eq!(s.meta.model.as_deref(), Some("claude-opus-5"));
     assert_eq!(s.meta.tokens_used, Some(7100 + 7300)); // 活跃分支两次调用之和
     assert_eq!(t.meta.tokens_used, s.meta.tokens_used);
+    assert_usage(
+        &s,
+        &[
+            "2026-08-08T09:00:08Z claude-opus-5 in=100 out=20 rest=6980",
+            "2026-08-08T09:00:12Z claude-opus-5 in=200 out=30 rest=7070",
+        ],
+    );
     assert_eq!(s.meta.source.as_deref(), Some("telegram"));
     assert_eq!(s.meta.created_at, ms("2026-08-08T09:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-08T09:00:30Z"));
@@ -8518,6 +8724,15 @@ fn codebuddy_parse_contract() {
         "requestModelName last-wins"
     );
     assert_eq!(s.meta.tokens_used, Some(1280 + 1440 + 1560));
+    // prompt_tokens 里含着的缓存前缀减出来
+    assert_usage(
+        &s,
+        &[
+            "2026-06-09T10:13:21.100Z Hy3 in=600 out=80 r=600",
+            "2026-06-09T10:13:21.400Z Hy3 in=1400 out=40",
+            "2026-06-09T10:13:22.300Z Hy3-Pro in=1500 out=60",
+        ],
+    );
     assert_eq!(s.meta.project_path, "/Users/fixture/src/wakefx");
     assert_eq!(s.meta.project_name, "wakefx");
     assert_eq!(s.meta.created_at, 1781000000000);
@@ -9996,6 +10211,14 @@ fn alma_parse_contract() {
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     // 当前显示那一支:a1 的 100 + a2b 的 300;编辑前的回答与重新生成的那一版不算
     assert_eq!(s.meta.tokens_used, Some(400));
+    // usage_records 一行一次调用:input 里含着缓存读写,模型取冒号后面那段
+    assert_usage(
+        &s,
+        &[
+            "2026-12-14T09:00:10Z gpt-6.3-astra in=90 out=10",
+            "2026-12-14T09:08:10Z gpt-6.3-astra in=50 out=20 w=30 r=200",
+        ],
+    );
     assert_eq!(s.meta.created_at, ms("2026-12-14T09:00:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-12-14T09:10:00Z"));
     assert!(!s.meta.spawned);
@@ -10243,6 +10466,45 @@ fn alma_degrades_on_old_schema() {
     assert_eq!(s.meta.message_count, 2);
     // 不认识的 part 记一笔未知行
     assert_eq!(s.unknown_line_count, 1);
+}
+
+/// 用量记录的明细列是陆续加的:老一点的库有模型、时间、输入输出,没有两列缓存。在的列照用,
+/// 不因为缺一列就连那次调用的模型和时间一起不要(2026-12-25 Codex review)
+#[test]
+fn alma_reads_the_usage_columns_that_are_there() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat_threads.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL, timestamp TEXT NOT NULL,
+            metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE usage_records (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, model TEXT, input_tokens INTEGER DEFAULT 0,
+            output_tokens INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, timestamp TEXT NOT NULL);
+        INSERT INTO chat_threads VALUES ('mid-1', '半新的库', 'openai:gpt-6', '{}',
+            '2026-01-01T00:00:00.000Z', '2026-01-02T00:01:00.000Z');
+        INSERT INTO chat_messages VALUES
+            ('mid-1--u', 'mid-1', NULL, 0, '{"id":"u","role":"user","parts":[{"type":"text","text":"先问一句"}]}',
+             '2026-01-01T00:00:01.000Z', '{}', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z'),
+            ('mid-1--a', 'mid-1', 'mid-1--u', 1, '{"id":"a","role":"assistant","parts":[{"type":"text","text":"答一句"}]}',
+             '2026-01-01T00:00:30.000Z', '{}', '2026-01-01T00:00:30.000Z', '2026-01-01T00:00:30.000Z');
+        INSERT INTO usage_records VALUES
+            ('ur-1', 'mid-1--a', 'mid-1', 'openai:gpt-5-mini', 90, 10, 100, '2026-01-01T00:00:29.000Z');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+    let adapter = AlmaAdapter::new().with_custom_root(db);
+    let listed = adapter.list_session_files().unwrap();
+    let s = adapter.parse_session(&listed[0]).unwrap();
+    assert_eq!(s.meta.tokens_used, Some(100));
+    // 那次调用自己的模型与时间,不是会话最后用的模型、也不是消息的时间
+    assert_usage(&s, &["2026-01-01T00:00:29Z gpt-5-mini in=90 out=10"]);
 }
 
 /// 自定义 location:选数据目录或库文件本身都行;库不在是确定没有(读不出的库在共用的
@@ -10525,6 +10787,7 @@ fn droid_parse_contract() {
     assert!(worker.meta.spawned);
     assert_eq!(worker.meta.model.as_deref(), Some("Gemini-2.5-Pro-0"));
     assert_eq!(worker.meta.tokens_used, Some(50));
+    assert_usage(&worker, &["- - in=40 out=10"]);
     // 派活那句没记入口
     assert_eq!(worker.meta.source, None);
 
@@ -10746,4 +11009,202 @@ fn droid_unreadable_folders_freeze_instead_of_emptying() {
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(unread, "首行读不出来按留下算");
     assert!(!fresh.child_outlives_parent(&worker_path));
+}
+
+// ---------------------------------------------------------------- 用量明细
+
+/// Claude Code:缓存写入按保留时长分开,快速模式与提示长度档记在每次调用上,同一会话里换过的
+/// 模型各记各的;一次调用拆成的几行只算一次
+#[test]
+fn claude_usage_keeps_kinds_models_and_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects/-Users-tester-Github-usagefx");
+    fs::create_dir_all(&dir).unwrap();
+    let id = "0a5a6e00-0000-4000-8000-00000000u5a9";
+    let assistant = |uuid: &str, at: &str, msg: &str, model: &str, usage: serde_json::Value| {
+        serde_json::json!({
+            "isSidechain": false, "cwd": "/Users/tester/Github/usagefx", "sessionId": id,
+            "type": "assistant", "uuid": uuid, "timestamp": at,
+            "message": { "id": msg, "role": "assistant", "model": model, "usage": usage,
+                "content": [{ "type": "text", "text": format!("reply {uuid}") }] },
+        })
+    };
+    let lines = [
+        serde_json::json!({
+            "isSidechain": false, "cwd": "/Users/tester/Github/usagefx", "sessionId": id,
+            "type": "user", "uuid": "u1", "timestamp": "2026-11-02T23:59:00.000Z",
+            "message": { "role": "user", "content": "Count what this costs" },
+        }),
+        // 同一次调用的两行:先写的那行 output 还没数完
+        assistant(
+            "a1",
+            "2026-11-02T23:59:10.000Z",
+            "msg_1",
+            "claude-opus-5-5",
+            serde_json::json!({
+            "input_tokens": 12, "output_tokens": 1, "cache_creation_input_tokens": 900,
+            "cache_read_input_tokens": 150000,
+            "cache_creation": { "ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 600 },
+            "speed": "standard" }),
+        ),
+        assistant(
+            "a2",
+            "2026-11-02T23:59:30.000Z",
+            "msg_1",
+            "claude-opus-5-5",
+            serde_json::json!({
+            "input_tokens": 12, "output_tokens": 70, "cache_creation_input_tokens": 900,
+            "cache_read_input_tokens": 150000,
+            "cache_creation": { "ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 600 },
+            "speed": "standard" }),
+        ),
+        // 换了模型、开了快速模式
+        assistant(
+            "a3",
+            "2026-11-03T00:00:05.000Z",
+            "msg_2",
+            "claude-haiku-5-5",
+            serde_json::json!({
+            "input_tokens": 5, "output_tokens": 9, "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40, "speed": "fast" }),
+        ),
+        // 拆分与总数对不上(中途换过模型的调用):总数是准的,多的按总数封顶
+        assistant(
+            "a4",
+            "2026-11-03T00:00:20.000Z",
+            "msg_3",
+            "claude-opus-5-5",
+            serde_json::json!({
+            "input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 100,
+            "cache_read_input_tokens": 0,
+            "cache_creation": { "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 250 } }),
+        ),
+        // 系统合成的占位回复不花 token
+        assistant(
+            "a5",
+            "2026-11-03T00:00:30.000Z",
+            "msg_4",
+            "<synthetic>",
+            serde_json::json!({
+            "input_tokens": 0, "output_tokens": 0 }),
+        ),
+    ];
+    let path = dir.join(format!("{id}.jsonl"));
+    fs::write(&path, jsonl(&lines)).unwrap();
+    let adapter = ClaudeAdapter::new().with_custom_root(tmp.path().join("projects"));
+    let s = adapter
+        .parse_session(&adapter.file_ref(&path).expect("claude file_ref"))
+        .unwrap();
+    assert_eq!(
+        usage_lines(&s),
+        [
+            "2026-11-02T23:59:10Z claude-opus-5-5 in=12 out=70 w5m=300 w1h=600 r=150000 tier=1",
+            "2026-11-03T00:00:05Z claude-haiku-5-5 in=5 out=9 r=40 fast",
+            "2026-11-03T00:00:20Z claude-opus-5-5 in=1 out=1 w1h=100",
+        ]
+    );
+    assert_eq!(s.meta.tokens_used, usage_total(&s.usage));
+    assert_eq!(s.meta.tokens_used, Some(150_982 + 54 + 102));
+    assert_eq!(
+        s.meta.model.as_deref(),
+        Some("claude-opus-5-5"),
+        "会话的模型是最后用的"
+    );
+    assert_eq!(
+        adapter
+            .parse_transcript(&adapter.file_ref(&path).unwrap())
+            .unwrap()
+            .meta
+            .tokens_used,
+        s.meta.tokens_used
+    );
+}
+
+/// Codex:token_count 事件一次调用记一笔。累计没变的是重复上报;累计计数器中途归零重数的不丢
+/// 归零之前的;第一条累计比它那次调用大的,多出来的是这份文件开始之前花的
+#[test]
+fn codex_counts_every_call_once_across_counter_resets() {
+    setup();
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/11/03");
+    fs::create_dir_all(&day).unwrap();
+    let id = "01a12345-0000-7000-8000-0000000c0de5";
+    let usage = |input: i64, cached: i64, output: i64| {
+        serde_json::json!({
+            "input_tokens": input, "cached_input_tokens": cached, "cache_write_input_tokens": 0,
+            "output_tokens": output, "reasoning_output_tokens": 0, "total_tokens": input + output
+        })
+    };
+    let count = |at: &str, total: serde_json::Value, last: serde_json::Value| {
+        serde_json::json!({"timestamp": at, "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": total,
+                "last_token_usage": last, "model_context_window": 272000}}})
+    };
+    let turn = |at: &str, model: &str| {
+        serde_json::json!({"timestamp": at, "type": "turn_context",
+            "payload": {"cwd": "/work/wake", "model": model}})
+    };
+    let lines = [
+        serde_json::json!({"timestamp": "2026-11-03T08:00:00.000Z", "type": "session_meta",
+            "payload": {"id": id, "timestamp": "2026-11-03T08:00:00.000Z", "cwd": "/work/wake",
+                "originator": "codex_cli_rs", "source": "cli", "cli_version": "0.170.0"}}),
+        serde_json::json!({"timestamp": "2026-11-03T08:00:01.000Z", "type": "response_item",
+            "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Count every call"}]}}),
+        turn("2026-11-03T08:00:02.000Z", "gpt-6-astra"),
+        // 第一条:累计 5000,这次调用 1100——多出来的 3900 是这份文件开始之前花的
+        count(
+            "2026-11-03T08:00:10.000Z",
+            usage(4800, 0, 200),
+            usage(1000, 800, 100),
+        ),
+        // 没有 info 的、累计没变的重复上报都不算
+        serde_json::json!({"timestamp": "2026-11-03T08:00:11.000Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": null}}),
+        count(
+            "2026-11-03T08:00:12.000Z",
+            usage(4800, 0, 200),
+            usage(1000, 800, 100),
+        ),
+        turn("2026-11-03T08:10:00.000Z", "gpt-6.2-astra"),
+        count(
+            "2026-11-03T08:10:05.000Z",
+            usage(7000, 0, 250),
+            usage(2200, 2000, 50),
+        ),
+        // 计数器归零重数:累计变小了,这次调用照记
+        count(
+            "2026-11-03T08:20:00.000Z",
+            usage(300, 0, 30),
+            usage(300, 0, 30),
+        ),
+        count(
+            "2026-11-03T08:20:30.000Z",
+            usage(700, 0, 80),
+            usage(400, 300, 50),
+        ),
+    ];
+    let path = day.join(format!("rollout-2026-11-03T08-00-00-{id}.jsonl"));
+    fs::write(&path, jsonl(&lines)).unwrap();
+    let adapter = CodexAdapter::new().with_custom_root(home.path().to_path_buf());
+    let r = adapter.file_ref(&path).expect("codex file_ref");
+    let s = adapter.parse_session(&r).unwrap();
+    assert_eq!(
+        usage_lines(&s),
+        [
+            "- - rest=3900",
+            // input 里含着缓存读取:减出来
+            "2026-11-03T08:00:10Z gpt-6-astra in=200 out=100 r=800",
+            "2026-11-03T08:10:05Z gpt-6.2-astra in=200 out=50 r=2000",
+            "2026-11-03T08:20:00Z gpt-6.2-astra in=300 out=30",
+            "2026-11-03T08:20:30Z gpt-6.2-astra in=100 out=50 r=300",
+        ]
+    );
+    // 只取最后一个累计的话是 780;归零之前的 7250 不能丢
+    assert_eq!(s.meta.tokens_used, Some(7250 + 780));
+    assert_eq!(s.meta.tokens_used, usage_total(&s.usage));
+    assert_eq!(
+        adapter.parse_transcript(&r).unwrap().meta.tokens_used,
+        s.meta.tokens_used
+    );
 }

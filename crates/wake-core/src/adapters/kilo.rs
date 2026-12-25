@@ -368,7 +368,7 @@ impl KiloLegacyAdapter {
         &self,
         r: &SessionFileRef,
         decode_images: bool,
-    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32)> {
+    ) -> Result<(SessionMeta, Vec<TranscriptMessage>, u32, TokenKinds)> {
         let _image_budget = transcript_image_decode_budget(decode_images);
         let api = Path::new(&r.file_path);
         let task_dir = api
@@ -391,8 +391,23 @@ impl KiloLegacyAdapter {
             &parsed,
             root.and_then(|root| root.editor),
         );
-        Ok((meta, parsed.messages, parsed.unknown))
+        Ok((
+            meta,
+            parsed.messages,
+            parsed.unknown,
+            item_tokens(item.as_ref()),
+        ))
     }
+}
+
+/// history_item 里任务级的累计(旧版扩展不逐次记),四项互不重叠
+fn item_tokens(item: Option<&Value>) -> TokenKinds {
+    TokenKinds::exclusive(
+        item_i64(item, "tokensIn"),
+        item_i64(item, "tokensOut"),
+        item_i64(item, "cacheWrites"),
+        item_i64(item, "cacheReads"),
+    )
 }
 
 fn item_i64(item: Option<&Value>, key: &str) -> i64 {
@@ -444,10 +459,7 @@ fn build_meta(
         .unwrap_or(0);
     let last = parsed.last_ts.max(item_i64(item, "ts"));
     // 输入 + 输出 + 缓存写入 + 缓存读取(口径见 `SessionMeta::tokens_used`)
-    let tokens: i64 = ["tokensIn", "tokensOut", "cacheWrites", "cacheReads"]
-        .iter()
-        .map(|key| item_i64(item, key))
-        .sum();
+    let tokens = item_tokens(item).total();
     let message_count = parsed
         .messages
         .iter()
@@ -938,12 +950,12 @@ impl AgentAdapter for KiloLegacyAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, messages, unknown) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(meta, &messages, unknown))
+        let (meta, messages, unknown, tokens) = self.parse(r, false)?;
+        Ok(ParsedSession::derive(meta, &messages, unknown).with_total(tokens))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, messages, unknown) = self.parse(r, true)?;
+        let (meta, messages, unknown, _) = self.parse(r, true)?;
         Ok(ParsedTranscript {
             meta,
             mainline: messages,

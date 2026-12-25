@@ -184,12 +184,16 @@ impl DroidAdapter {
         }
     }
 
-    fn parse(&self, r: &SessionFileRef, decode_images: bool) -> Result<(SessionMeta, DroidParse)> {
+    fn parse(
+        &self,
+        r: &SessionFileRef,
+        decode_images: bool,
+    ) -> Result<(SessionMeta, DroidParse, TokenKinds)> {
         let path = Path::new(&r.file_path);
         let fold = self.folds_inherited(path, None);
         let parsed = parse_droid_jsonl(path, decode_images, fold)?;
         let settings = read_settings(path)?;
-        Ok((build_meta(r, &parsed, &settings), parsed))
+        Ok((build_meta(r, &parsed, &settings), parsed, settings.tokens))
     }
 }
 
@@ -448,7 +452,8 @@ fn has_conversation(path: &Path) -> bool {
 #[derive(Default)]
 struct Settings {
     model: Option<String>,
-    tokens: Option<i64>,
+    /// 会话自己调用的累计,按类别分开(droid 不逐次记)
+    tokens: TokenKinds,
     archived: bool,
 }
 
@@ -468,24 +473,22 @@ fn read_settings(transcript: &Path) -> std::io::Result<Settings> {
     // 会话自己调用的累计(不含它派出去的子代理,那个是 inclusiveTokenUsage)。thinkingTokens 是
     // outputTokens 里的一部分、factoryCredits 是计费点数,都不加
     let usage = v.get("tokenUsage");
-    let tokens: i64 = [
-        "inputTokens",
-        "outputTokens",
-        "cacheCreationTokens",
-        "cacheReadTokens",
-    ]
-    .iter()
-    .map(|key| {
+    let count = |key: &str| {
         usage
-            .and_then(|u| u.get(*key))
+            .and_then(|u| u.get(key))
             .and_then(Value::as_i64)
             .unwrap_or(0)
-    })
-    .sum();
+    };
+    let tokens = TokenKinds::exclusive(
+        count("inputTokens"),
+        count("outputTokens"),
+        count("cacheCreationTokens"),
+        count("cacheReadTokens"),
+    );
     Ok(Settings {
         // 自带 key 的模型 id 带 `custom:` 前缀
         model: text_at(&v, "model").map(|m| m.strip_prefix("custom:").unwrap_or(m).to_string()),
-        tokens: (tokens > 0).then_some(tokens),
+        tokens,
         archived: v.get("archivedAt").is_some_and(|at| !at.is_null()),
     })
 }
@@ -784,7 +787,7 @@ fn build_meta(r: &SessionFileRef, parsed: &DroidParse, settings: &Settings) -> S
             .model
             .clone()
             .or_else(|| parsed.messages.iter().rev().find_map(|m| m.model.clone())),
-        tokens_used: settings.tokens,
+        tokens_used: Some(settings.tokens.total()).filter(|tokens| *tokens > 0),
         archived: settings.archived,
         source: surface.map(surface_label),
         spawned: parsed.head.links.spawned || surface.is_some_and(automated),
@@ -842,16 +845,12 @@ impl AgentAdapter for DroidAdapter {
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
-        let (meta, parsed) = self.parse(r, false)?;
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        let (meta, parsed, tokens) = self.parse(r, false)?;
+        Ok(ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines).with_total(tokens))
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
-        let (meta, mut parsed) = self.parse(r, true)?;
+        let (meta, mut parsed, _) = self.parse(r, true)?;
         self.link_children(&r.native_id, &mut parsed.messages);
         Ok(ParsedTranscript {
             meta,

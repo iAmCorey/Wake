@@ -312,7 +312,8 @@ struct DshParse {
     last_ts: i64,
     messages: Vec<TranscriptMessage>,
     model: Option<String>,
-    tokens_used: Option<i64>,
+    /// 每次模型调用花掉的 token;会话的合计就是它们的和
+    usage: Vec<UsageEvent>,
     unknown_lines: u32,
     /// fork 的截点落在第几条消息上:之前的消息是从父会话原样复制来的
     inherited: Option<usize>,
@@ -326,7 +327,7 @@ impl DshParse {
         self.title = None;
         self.label = None;
         self.model = None;
-        self.tokens_used = None;
+        self.usage.clear();
     }
 
     /// 还在从父会话复制来的那段里(收尾要折掉):里面的图片不必解码,也别占掉会话自己的解码额度
@@ -346,7 +347,7 @@ fn parse_dsh_log(path: &Path, decode_images: bool) -> Result<DshParse> {
         last_ts: 0,
         messages: Vec::new(),
         model: None,
-        tokens_used: None,
+        usage: Vec::new(),
         unknown_lines: 0,
         inherited: None,
     };
@@ -490,18 +491,15 @@ fn parse_dsh_log(path: &Path, decode_images: bool) -> Result<DshParse> {
                     // TokenUsage 是"one model call"的账、三项 input 互斥(billed =
                     // 三项之和),所以**按调用累加**,不能 last-wins:一个 turn 多个
                     // step,last-wins 只会剩最后一次调用的量
-                    let sum = [
-                        "inputTokens",
-                        "outputTokens",
-                        "cacheReadTokens",
-                        "cacheWriteTokens",
-                    ]
-                    .iter()
-                    .filter_map(|k| u.get(*k).and_then(|v| v.as_i64()))
-                    .sum::<i64>();
-                    if sum > 0 {
-                        p.tokens_used = Some(p.tokens_used.unwrap_or(0) + sum);
-                    }
+                    let n = |key: &str| u.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+                    let kinds = TokenKinds::exclusive(
+                        n("inputTokens"),
+                        n("outputTokens"),
+                        n("cacheWriteTokens"),
+                        n("cacheReadTokens"),
+                    );
+                    p.usage
+                        .push(UsageEvent::new(Some(ts), model.as_deref(), kinds));
                 }
                 if parsed_message.text.is_empty()
                     && tools.is_empty()
@@ -637,7 +635,7 @@ fn build_meta(r: &SessionFileRef, p: &DshParse) -> SessionMeta {
         size_bytes: r.size,
         git_branch: None,
         model: p.model.clone(),
-        tokens_used: p.tokens_used,
+        tokens_used: usage_total(&p.usage),
         archived: false,
         source: None,
         spawned: p.header.as_ref().is_some_and(|h| h.subagent),
@@ -722,11 +720,10 @@ impl AgentAdapter for DshAdapter {
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {
         let parsed = parse_dsh_log(Path::new(&r.file_path), false)?;
         let meta = build_meta(r, &parsed);
-        Ok(ParsedSession::derive(
-            meta,
-            &parsed.messages,
-            parsed.unknown_lines,
-        ))
+        Ok(
+            ParsedSession::derive(meta, &parsed.messages, parsed.unknown_lines)
+                .with_usage(parsed.usage),
+        )
     }
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
@@ -788,7 +785,7 @@ impl AgentAdapter for DshAdapter {
 mod tests {
     use super::{log_generation, parse_dsh_log, parse_header, DshAdapter, DshHeader, DshParse};
     use crate::adapters::AgentAdapter;
-    use crate::models::{MessageKind, Role, TranscriptMessage};
+    use crate::models::{usage_total, MessageKind, Role, TranscriptMessage};
 
     /// 首行再加几个字段(`extra` 是接在 createdAt 后面的 JSON 片段)
     fn header(extra: &str) -> DshHeader {
@@ -868,7 +865,7 @@ mod tests {
         );
         assert_eq!(parsed.title, None, "父会话的标题不算");
         assert_eq!(parsed.model.as_deref(), Some("child-model"));
-        assert_eq!(parsed.tokens_used, Some(42));
+        assert_eq!(usage_total(&parsed.usage), Some(42));
         assert_eq!(
             parsed.header.as_ref().and_then(|h| h.parent.as_deref()),
             Some("p1")

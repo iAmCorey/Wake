@@ -3,8 +3,9 @@
 //! 提示。只是会话页的这一个空状态;记忆、技能等页的空状态不动
 //!
 //! 两套内容,判据只有一个——这周(与 Insights「Last 7 days」同一个滚动 7 天)有没有会话:
-//! - 本周版:sessions this week / tokens this week / day streak,"Projects this week" 列这周有
-//!   会话的项目(各行会话数之和 = sessions this week);
+//! - 本周版:sessions this week / tokens this week(这 7 天里花掉的,按每次调用的时间;早先开、
+//!   这周还在跑的会话这周花的也算)/ day streak,"Projects this week" 列这周有会话的项目(各行
+//!   只数点进去看得见的:归档了的、转录没了的在 sessions this week 里,不在这几行里);
 //! - 累计版:sessions / tokens / active days(= Insights 概览那三个数),"Recent projects" 列最近
 //!   活动的项目、不限时间窗。
 //!
@@ -103,7 +104,7 @@ impl Workbench {
                 .collect();
             anyhow::Ok(HomeSummary {
                 sessions_week: week.sessions,
-                tokens_week: insights.tokens_7d,
+                tokens_week: week.tokens,
                 streak: insights.current_streak,
                 sessions_all: insights.sessions,
                 tokens_all: insights.tokens,

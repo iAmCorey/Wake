@@ -385,26 +385,35 @@ fn tally(
     let mut agents: HashMap<AgentId, AgentYear> = HashMap::new();
     let mut models: HashMap<&str, (i64, i64)> = HashMap::new();
     let (mut sessions, mut tokens) = (restored_sessions, 0);
+    fn year_of(agents: &mut HashMap<AgentId, AgentYear>, agent: AgentId) -> &mut AgentYear {
+        agents.entry(agent).or_insert(AgentYear {
+            agent,
+            sessions: 0,
+            tokens: 0,
+        })
+    }
     for session in &activity.sessions {
-        tokens += session.tokens;
         sessions += i64::from(!session.spawned);
         if let Some(agent) = AgentId::from_str(&session.agent) {
-            let entry = agents.entry(agent).or_insert(AgentYear {
-                agent,
-                sessions: 0,
-                tokens: 0,
-            });
-            entry.tokens += session.tokens;
-            entry.sessions += i64::from(!session.spawned);
+            year_of(&mut agents, agent).sessions += i64::from(!session.spawned);
         }
         // 同一个模型带不带日期后缀算一个。子代理的 token 算、会话不算(同上面的总数与
         // Insights 的模型榜单):用户没直接用过的模型不该只因派出去的子代理多而当选
         if let Some(model) = session.model.as_deref().map(model_name) {
             if !model.is_empty() {
-                let entry = models.entry(model).or_default();
-                entry.0 += session.tokens;
-                entry.1 += i64::from(!session.spawned);
+                models.entry(model).or_default().1 += i64::from(!session.spawned);
             }
+        }
+    }
+    // token 按花掉的时间归年、按每次调用的模型归模型(`Store::year_activity`)
+    for spent in &activity.tokens {
+        tokens += spent.tokens;
+        if let Some(agent) = AgentId::from_str(&spent.agent) {
+            year_of(&mut agents, agent).tokens += spent.tokens;
+        }
+        let model = model_name(&spent.model);
+        if !model.is_empty() {
+            models.entry(model).or_default().0 += spent.tokens;
         }
     }
     if restored_sessions > 0 {
@@ -1429,7 +1438,7 @@ fn halve_until(png: &[u8], target: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{YearPrompt, YearSession};
+    use crate::db::{YearPrompt, YearSession, YearTokens};
 
     fn day(m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, m, d).unwrap()
@@ -1622,11 +1631,15 @@ mod tests {
             agent: agent.into(),
             ts,
         };
-        let session = |agent: &str, spawned: bool, tokens: i64, model: &str| YearSession {
+        let session = |agent: &str, spawned: bool, model: &str| YearSession {
             spawned,
-            tokens,
             model: Some(model.into()),
             agent: agent.into(),
+        };
+        let spent = |agent: &str, model: &str, tokens: i64| YearTokens {
+            agent: agent.into(),
+            model: model.into(),
+            tokens,
         };
         let activity = YearActivity {
             prompts: vec![
@@ -1635,10 +1648,18 @@ mod tests {
                 prompt("claude-code", ms(3, 2, 11)),
             ],
             sessions: vec![
-                session("codex", false, 10, "gpt-5-2025-08-07"),
-                session("codex", true, 5, "gpt-5"),
-                session("cursor", false, 0, "auto"),
-                session("cursor", false, 0, "auto"),
+                session("codex", false, "gpt-5-2025-08-07"),
+                session("codex", true, "gpt-5"),
+                session("cursor", false, "auto"),
+                session("cursor", false, "auto"),
+            ],
+            // token 按每次调用的模型算,不按会话最后用的:同一个会话里换过的模型各记各的,
+            // 来源不记模型的(空)只进合计
+            tokens: vec![
+                spent("codex", "gpt-5-2025-08-07", 6),
+                spent("codex", "gpt-5", 5),
+                spent("codex", "o3", 3),
+                spent("codex", "", 1),
             ],
             claude_ids: HashSet::new(),
         };
@@ -1692,7 +1713,6 @@ mod tests {
         // 不记 token 的 agent:用户在自己的会话里用 auto,派出去的三个子代理用 fast
         let session = |spawned: bool, model: &str| YearSession {
             spawned,
-            tokens: 0,
             model: Some(model.into()),
             agent: "cursor".into(),
         };
@@ -1704,6 +1724,7 @@ mod tests {
                 session(true, "fast"),
                 session(true, "fast"),
             ],
+            tokens: Vec::new(),
             claude_ids: HashSet::new(),
         };
         let r = tally(2026, day(12, 10), &activity, &Restored::default());
