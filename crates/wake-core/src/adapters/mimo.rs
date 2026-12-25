@@ -5,7 +5,7 @@
 //!
 //! - session 表没有 model / tokens 三列(fork 自 2026-01 的 OpenCode,那时还没有这几列),
 //!   OpenCode 的枚举 SQL 对它 prepare 就失败。模型取助手消息的 `modelID`,token 按调用累加
-//!   `tokens.input / output / reasoning`(与 OpenCode 会话列同一个口径)。
+//!   `tokens.input / output / reasoning / cache`(与 OpenCode 会话列同一个口径)。
 //! - 一个会话里不止一条"道":`message.agent_id` 为 `main` 的是主线,同会话的子代理(actor 的
 //!   subagent 模式,`explore-1` 这类)各写各的道。会话本身显示哪条照 MiMo 自己界面的
 //!   `selectMessages`:有 main 用 main;peer 模式派出的子会话把自己那几轮写在以子会话 id 命名的
@@ -578,13 +578,19 @@ fn parse_messages(
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let copied = row.created_ms > 0 && ts > 0 && ts < row.created_ms;
-            // 一次调用 = input + output + reasoning,与 OpenCode 会话列同一个口径;拼不出消息的
-            // 失败 turn 照算
+            // 一次调用 = input + output + reasoning + 缓存读写(input 不含缓存),与 OpenCode 会话列
+            // 同一个口径;拼不出消息的失败 turn 照算
             if role == Role::Assistant && !copied {
-                tokens += ["input", "output", "reasoning"]
-                    .iter()
-                    .filter_map(|k| md.get("tokens")?.get(k)?.as_i64())
-                    .sum::<i64>();
+                tokens += [
+                    "/tokens/input",
+                    "/tokens/output",
+                    "/tokens/reasoning",
+                    "/tokens/cache/read",
+                    "/tokens/cache/write",
+                ]
+                .iter()
+                .filter_map(|field| md.pointer(field)?.as_i64())
+                .sum::<i64>();
             }
             let Some(m) = message else { return };
             built += 1;

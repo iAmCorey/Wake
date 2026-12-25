@@ -443,9 +443,11 @@ fn build_meta(
         .min()
         .unwrap_or(0);
     let last = parsed.last_ts.max(item_i64(item, "ts"));
-    // Claude 的口径:输入 + 输出 + 缓存写入(缓存读取不算新用量)
-    let tokens =
-        item_i64(item, "tokensIn") + item_i64(item, "tokensOut") + item_i64(item, "cacheWrites");
+    // 输入 + 输出 + 缓存写入 + 缓存读取(口径见 `SessionMeta::tokens_used`)
+    let tokens: i64 = ["tokensIn", "tokensOut", "cacheWrites", "cacheReads"]
+        .iter()
+        .map(|key| item_i64(item, key))
+        .sum();
     let message_count = parsed
         .messages
         .iter()

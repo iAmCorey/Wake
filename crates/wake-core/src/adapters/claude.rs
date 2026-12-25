@@ -757,7 +757,7 @@ fn parse_claude_jsonl(
     let mut cwd = String::new();
     let mut git_branch: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut tokens_used: i64 = 0;
+    let mut usage_ledger = UsageLedger::default();
     let mut created_at: i64 = 0;
     let mut updated_at: i64 = 0;
     let mut unknown_lines: u32 = 0;
@@ -965,18 +965,18 @@ fn parse_claude_jsonl(
 
         // ---- assistant ----
         let Some(message) = message else { continue };
-        let msg_id = message.get("id").and_then(|v| v.as_str()).map(String::from);
-        if !continues_pending(&pending, msg_id.as_deref()) {
+        let msg_id = message.get("id").and_then(Value::as_str);
+        if !continues_pending(&pending, msg_id) {
             flush_assistant(&mut pending, &mut messages, &mut tool_index);
             pending = Some(PendingAssistant {
-                msg_id: msg_id.clone(),
+                msg_id: msg_id.map(String::from),
                 timestamp: ts_opt(ts),
                 ..Default::default()
             });
         }
         let p = pending.as_mut().unwrap();
         if p.msg_id.is_none() {
-            p.msg_id = msg_id;
+            p.msg_id = msg_id.map(String::from);
         }
         // "<synthetic>" = 系统合成消息(中断提示等)的占位 model,不是真实模型
         if let Some(m) = message.get("model").and_then(|v| v.as_str()) {
@@ -987,18 +987,7 @@ fn parse_claude_jsonl(
         }
         // 复制来的助手消息带着原件那次调用的 usage,算进分支就重复计了
         if let Some(usage) = message.get("usage").filter(|_| !in_prefix) {
-            tokens_used += usage
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + usage
-                    .get("output_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                + usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+            usage_ledger.record(msg_id, usage);
         }
         match message.get("content") {
             Some(Value::Array(blocks)) => {
@@ -1077,7 +1066,7 @@ fn parse_claude_jsonl(
         cwd,
         git_branch,
         model,
-        tokens_used,
+        tokens_used: usage_ledger.total(),
         created_at,
         updated_at,
         unknown_lines,

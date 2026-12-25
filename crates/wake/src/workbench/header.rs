@@ -23,8 +23,8 @@ pub(super) struct PromptEntry {
     pub(super) tool_calls: usize,
 }
 
-/// 哪些消息算"提问":用户写的正文。系统注入的(Meta)与上下文压缩摘要不算;清洗后为空
-/// 的,有图片的留下(写 "Image"),原文是命令输出(`<local-command-`)的跳过,其余退回原文
+/// 哪些消息算"提问":用户写的正文。系统注入的(Meta,命令输出也在其中)与上下文压缩摘要不算;
+/// 清洗后为空的,有图片的留下(写 "Image"),其余退回原文
 pub(super) fn prompt_entries(messages: &[TranscriptMessage]) -> Vec<PromptEntry> {
     let mut entries: Vec<PromptEntry> = messages
         .iter()
@@ -37,7 +37,6 @@ pub(super) fn prompt_entries(messages: &[TranscriptMessage]) -> Vec<PromptEntry>
                     wake_core::adapters::prompt_text(&m.text).unwrap_or_default(),
                 ),
                 None if !m.images.is_empty() => (None, String::new()),
-                None if m.text.trim_start().starts_with("<local-command-") => return None,
                 None => {
                     let raw = one_line(&m.text, 120);
                     if raw.trim().is_empty() {
@@ -424,7 +423,7 @@ mod tests {
             msg(
                 4,
                 MessageRole::User,
-                MessageKind::Text,
+                MessageKind::Meta,
                 "<local-command-stdout>ok</local-command-stdout>",
             ),
             msg(5, MessageRole::User, MessageKind::CompactSummary, "summary"),

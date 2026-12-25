@@ -499,11 +499,10 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
     let mut messages = Vec::new();
     let mut pending: Option<PendingAssistant> = None;
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut usage_seen = HashSet::new();
+    let mut usage_ledger = UsageLedger::default();
     let mut cwd = String::new();
     let mut git_branch = None;
     let mut model = runtime_model;
-    let mut tokens_used = 0i64;
     let mut created_at = 0i64;
     let mut updated_at = 0i64;
 
@@ -643,14 +642,8 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
                 model = Some(value);
             }
         }
-        let usage_key = msg_id
-            .clone()
-            .or_else(|| optional_string(row.get("uuid")))
-            .unwrap_or_default();
-        if usage_seen.insert(usage_key) {
-            if let Some(usage) = message.get("usage") {
-                tokens_used += usage_tokens(usage);
-            }
+        if let Some(usage) = message.get("usage") {
+            usage_ledger.record(msg_id.as_deref(), usage);
         }
         match message.get("content") {
             Some(Value::String(text)) if !text.trim().is_empty() => {
@@ -715,7 +708,7 @@ fn parse_qoder_jsonl(path: &Path, decode_images: bool) -> Result<QoderParse> {
         cwd,
         git_branch,
         model,
-        tokens_used,
+        tokens_used: usage_ledger.total(),
         created_at,
         updated_at,
         unknown_lines: unknown,

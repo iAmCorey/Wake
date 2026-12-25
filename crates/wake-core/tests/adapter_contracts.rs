@@ -322,6 +322,58 @@ fn claude_inline_images_only_decode_for_transcripts() {
     );
 }
 
+/// 图片在前、注入内容在后的一行:扫描不解码(开头是 `[image]`)、详情解码(开头没有字),
+/// 两边都得判成隐藏内容,不然搜得到的那条在详情里不见了
+#[test]
+fn injected_content_behind_an_image_is_hidden_in_both_parses() {
+    setup();
+    let home = tempfile::tempdir().unwrap();
+    let id = "77777777-aaaa-bbbb-cccc-000000000077";
+    let row = |n: u32, content: serde_json::Value| {
+        serde_json::json!({
+            "type": "user", "uuid": format!("t-{n}"), "sessionId": id, "cwd": "/tmp/demo",
+            "timestamp": format!("2026-08-01T10:00:{n:02}.000Z"),
+            "message": {"role": "user", "content": content},
+        })
+    };
+    let image = serde_json::json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let rows = [
+        row(1, serde_json::json!("Draw the demo chart")),
+        row(
+            2,
+            serde_json::json!([image, {"type": "text", "text": "<bash-stdout>ok</bash-stdout>"}]),
+        ),
+    ];
+    let path = home
+        .path()
+        .join("projects")
+        .join("-tmp-demo")
+        .join(format!("{id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, jsonl(&rows)).unwrap();
+    let root = || home.path().to_path_buf();
+    let adapters: [Box<dyn AgentAdapter>; 2] = [
+        ClaudeAdapter::new().with_custom_root(root()),
+        QoderAdapter::new().with_custom_root(root()),
+    ];
+    for adapter in adapters {
+        let r = adapter.file_ref(&path).expect("file_ref");
+        let session = adapter.parse_session(&r).unwrap();
+        let transcript = adapter.parse_transcript(&r).unwrap();
+        let name = session.meta.agent;
+        let hidden = transcript.mainline.last().unwrap();
+        assert_eq!(hidden.images.len(), 1, "{name:?}: 图片真的解码了");
+        assert_eq!(hidden.kind, MessageKind::Meta, "{name:?}");
+        let units: Vec<_> = session.units.iter().map(|u| u.text.as_str()).collect();
+        assert_eq!(units, ["Draw the demo chart"], "{name:?}");
+        assert_eq!(
+            session.meta.message_count, transcript.meta.message_count,
+            "{name:?}"
+        );
+    }
+}
+
 #[test]
 fn codex_inline_images_decode_and_strip_desktop_wrappers() {
     setup();
@@ -530,7 +582,8 @@ fn claude_parse_contract() {
     assert_eq!(s.meta.project_name, "wakefx");
     assert_eq!(s.meta.git_branch.as_deref(), Some("main"));
     assert_eq!(s.meta.model.as_deref(), Some("claude-opus-4-1"));
-    assert_eq!(s.meta.tokens_used, Some(160));
+    // msg_01 拆成两行、各带一份 usage(先写的那行 output 还没数完):只算一次,取大的,含缓存读取
+    assert_eq!(s.meta.tokens_used, Some(100 + 50 + 10 + 5000));
     assert_eq!(s.meta.message_count, 3);
     assert_eq!(s.meta.created_at, ms("2026-08-01T09:59:00Z"));
     assert_eq!(s.meta.updated_at, ms("2026-08-01T10:02:00Z"));
@@ -2936,6 +2989,7 @@ fn opencode_reads_assistant_content_from_session_part() {
             id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER, model TEXT,
             tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER,
             time_archived INTEGER, version TEXT
         );
         CREATE TABLE session_message (
@@ -2951,7 +3005,7 @@ fn opencode_reads_assistant_content_from_session_part() {
         INSERT INTO session_v2 VALUES
             ('ocp-0001', NULL, '/Users/tester/Github/wakefx', 'OpenCode split parts',
              1795000000000, 1795000600000, '{"id":"demo-model","providerID":"opencode"}',
-             10, 5, 2, NULL, '2.3.0');
+             10, 5, 2, 900, 30, NULL, '2.3.0');
         INSERT INTO session_message VALUES
             ('p-0','ocp-0001','user',0,1795000000000,1795000000000,
              '{"text":"OpenCode 查一下二维码组件"}'),
@@ -3064,6 +3118,9 @@ fn opencode_reads_assistant_content_from_session_part() {
         .expect("opencode list again");
     assert_eq!(again[0].size, stored);
     assert_eq!(again[0].mtime_ms, 1795000700000);
+
+    // tokens_input 不含缓存,缓存读写另有两列
+    assert_eq!(s.meta.tokens_used, Some(10 + 5 + 2 + 900 + 30));
 }
 
 #[test]
@@ -5712,7 +5769,8 @@ fn opencode_copies_in_both_databases_follow_the_winning_copy() {
             conn.execute_batch(
                 "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT,
                      time_created INTEGER, time_updated INTEGER, model TEXT, tokens_input INTEGER,
-                     tokens_output INTEGER, tokens_reasoning INTEGER, time_archived INTEGER,
+                     tokens_output INTEGER, tokens_reasoning INTEGER,
+                     tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_archived INTEGER,
                      version TEXT, parent_id TEXT);
                  CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
                  INSERT INTO session (id, directory, title, time_created, time_updated, version)
@@ -6119,7 +6177,7 @@ fn mimo_code_parse_contract() {
     assert_eq!(s.meta.title, "MiMo 二维码泄漏排查");
     assert_eq!(s.meta.project_path, "/Users/tester/Github/wakefx");
     assert_eq!(s.meta.model.as_deref(), Some("mimo-v2.5-pro"));
-    assert_eq!(s.meta.tokens_used, Some(195));
+    assert_eq!(s.meta.tokens_used, Some(695)); // 含缓存读取 500
     assert_eq!(s.meta.created_at, 1790000000000);
     assert_eq!(s.meta.updated_at, 1790000080000);
     assert_eq!(s.meta.message_count, 3);
@@ -6979,7 +7037,11 @@ fn kilo_legacy_parse_contract() {
         p2.meta.project_path, "/Users/tester/Github/wakefx",
         "history_item 压过编辑器快照"
     );
-    assert_eq!(p2.meta.tokens_used, Some(1600), "输入 + 输出 + 缓存写入");
+    assert_eq!(
+        p2.meta.tokens_used,
+        Some(6600),
+        "输入 + 输出 + 缓存写入 + 缓存读取"
+    );
     assert_eq!(p2.meta.created_at, 1_736_500_000_000, "UUID v7 的前 48 位");
     assert_eq!(p2.unknown_line_count, 1, "表外的块要计数");
     let t2 = legacy.parse_transcript(&r2).unwrap();

@@ -209,14 +209,13 @@ fn flagged_kind(row: &Value) -> Option<MessageKind> {
     }
 }
 
-/// 没有标记时看剥掉 IDE 上下文之后的开头:压缩摘要,队友汇报、本地命令输出、Stop hook 的反馈
+/// 没有标记时看剥掉 IDE 上下文之后的开头:压缩摘要,队友汇报、Stop hook 的反馈
 fn prefixed_kind(text: &str) -> Option<MessageKind> {
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| text.starts_with(p));
     if starts(&["<cb_summary>", "<conversation_history_summary>"]) {
         Some(MessageKind::CompactSummary)
     } else if starts(&[
         "<teammate-message",
-        "<local-command-stdout>",
         "A session-scoped Stop hook",
         "Stop hook feedback:",
     ]) {

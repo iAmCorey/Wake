@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix: Token counts for Claude Code sessions were too high, because a reply saved as several lines was counted once per line. This also affected Insights and the year in review
+- Update: Token counts now include tokens read from cache for every agent, so agents can be compared with each other. Totals for Claude Code, OpenCode, Kilo Code and MiMo Code go up
+- Fix: Command output and Codex's own markers no longer count as prompts you sent
+
 ## [0.11.5] — 2026-12-24
 
 - Fix: Sessions from recent OpenCode versions show the assistant's replies again, not only what you typed (#97)

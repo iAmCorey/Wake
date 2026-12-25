@@ -1087,6 +1087,7 @@ pub fn build_opencode_db(path: &Path) {
             id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER, model TEXT,
             tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER,
             time_archived INTEGER, version TEXT
         );
         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
@@ -1094,7 +1095,7 @@ pub fn build_opencode_db(path: &Path) {
         INSERT INTO session VALUES
             ('oc-0001', NULL, '/Users/tester/Github/wakefx', 'OpenCode 二维码排查',
              1786000000000, 1786000600000, '{"providerID":"anthropic","id":"claude-sonnet-4-5"}',
-             100, 50, 25, NULL, '1.14.50');
+             100, 50, 25, 0, 0, NULL, '1.14.50');
         INSERT INTO message VALUES
             ('msg-a','oc-0001','{"id":"msg-a","role":"user","time":{"created":1786000050000}}',1786000050000),
             ('msg-b','oc-0001','{"id":"msg-b","role":"user","time":{"created":1786000100000}}',1786000100000),
@@ -1111,6 +1112,7 @@ pub fn build_opencode_db(path: &Path) {
             id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER, model TEXT,
             tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER,
             time_archived INTEGER, version TEXT
         );
         CREATE TABLE session_message (
@@ -1120,7 +1122,7 @@ pub fn build_opencode_db(path: &Path) {
         INSERT INTO session_v2 VALUES
             ('ocv2-0001', NULL, '/Users/tester/Github/wakefx', 'OpenCode v2 greeting',
              1786100000000, 1786100300000, '{"id":"nemotron-3.5-lightning-free","providerID":"opencode"}',
-             10, 5, 2, NULL, '0.0.0-beta-17639');
+             10, 5, 2, 0, 0, NULL, '0.0.0-beta-17639');
         INSERT INTO session_message VALUES
             ('m2-0','ocv2-0001','user',0,1786100000000,1786100000000,
              '{"text":"OpenCode v2 看看二维码组件","time":{"created":1786100000000},"files":[],"agents":[]}'),
@@ -1146,6 +1148,7 @@ pub fn build_opencode_next_db(path: &Path) {
             id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER, model TEXT,
             tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER,
             time_archived INTEGER, version TEXT
         );
         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
@@ -1158,7 +1161,7 @@ pub fn build_opencode_next_db(path: &Path) {
             ('ocnext-0001', NULL, '/Users/tester/Github/wakefx', 'OpenCode next real schema',
              1786200000000, 1786200300000,
              '{"id":"gpt-5.6","providerID":"openai","variant":"default"}',
-             20, 8, 4, NULL, '0.0.0-next-202606270058');
+             20, 8, 4, 0, 0, NULL, '0.0.0-next-202606270058');
         INSERT INTO session_message VALUES
             ('next-m0','ocnext-0001','user',0,1786200000000,1786200000000,
              '{"text":"OpenCode next 检查二维码组件","time":{"created":1786200000000},"files":[],"agents":[]}'),

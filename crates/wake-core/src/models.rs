@@ -409,6 +409,10 @@ pub struct SessionMeta {
     pub size_bytes: i64,
     pub git_branch: Option<String>,
     pub model: Option<String>,
+    /// 会话终身累计的 token,各家同一个口径:每次模型调用算一次,输入 + 输出 + 缓存写入 + **缓存
+    /// 读取**(2026-12-25 用户定:原先 Claude Code、OpenCode / Kilo、MiMo 不算缓存读取,Codex 等家的
+    /// 总数本来就含,加在一起、排在一张榜上没有意义;外面的统计工具也都算)。输入字段含不含缓存各家
+    /// 不同,别加重。None = 这家不记
     pub tokens_used: Option<i64>,
     pub archived: bool,
     pub source: Option<String>,

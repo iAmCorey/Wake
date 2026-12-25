@@ -69,11 +69,13 @@ struct OcDb {
     rows_cache: MtimeCache<Arc<Vec<OcRow>>>,
 }
 
-/// 两代 session 表的公共列(别名 s);更新时间与 content_len 随库里有哪些表而不同,由调用方给
+/// 两代 session 表的公共列(别名 s);更新时间与 content_len 随库里有哪些表而不同,由调用方给。
+/// tokens_input 不含缓存;五个 token 列是上游同一次迁移加的,要么都在要么都不在
 fn select_from(table: &str, updated: &str, content_len: &str, v2_messages: &str) -> String {
     format!(
         "SELECT s.id, s.directory, s.title, s.time_created, {updated},
-                s.model, s.tokens_input + s.tokens_output + s.tokens_reasoning,
+                s.model, s.tokens_input + s.tokens_output + s.tokens_reasoning
+                         + s.tokens_cache_read + s.tokens_cache_write,
                 s.time_archived, s.version, {content_len} AS content_len,
                 {v2_messages} AS v2_messages, s.parent_id
          FROM {table} s"

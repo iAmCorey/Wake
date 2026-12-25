@@ -709,7 +709,7 @@ pub fn optional_string(v: Option<&Value>) -> Option<String> {
 
 /// usage 对象 → 本次调用的 token 数:`total_tokens` 优先;否则 Anthropic 形
 /// input / output / cache 四项之和;再否则 OpenAI completions 形 prompt +
-/// completion(Qoder 与 CodeBuddy 的 rawUsage 共用)
+/// completion(`UsageLedger` 与 CodeBuddy 的 rawUsage 共用;口径见 `SessionMeta::tokens_used`)
 pub fn usage_tokens(usage: &Value) -> i64 {
     let total = usage
         .get("total_tokens")
@@ -734,6 +734,32 @@ pub fn usage_tokens(usage: &Value) -> i64 {
         .iter()
         .map(|key| usage.get(*key).and_then(Value::as_i64).unwrap_or(0))
         .sum()
+}
+
+/// 一份转录的 token 合计,**一次模型调用只算一次**:Claude 系转录(Claude Code、Qoder)把一条回复按
+/// 内容块拆成好几行,每行都带着同一次调用的 usage,逐行相加会重复计(本机 Claude Code 多出 1.6 倍,
+/// 2026-12-25)。同一个消息 id 的几行不全一样——先写下的行 output 还没数完、只增不减——所以取最大的
+/// 那份,不取头一份。没有 id 的各算各的
+#[derive(Default)]
+pub struct UsageLedger {
+    by_message: std::collections::HashMap<String, i64>,
+    unnamed: i64,
+}
+
+impl UsageLedger {
+    pub fn record(&mut self, message_id: Option<&str>, usage: &Value) {
+        let tokens = usage_tokens(usage);
+        let Some(id) = message_id.filter(|id| !id.trim().is_empty()) else {
+            self.unnamed += tokens;
+            return;
+        };
+        let largest = self.by_message.entry(id.to_string()).or_default();
+        *largest = tokens.max(*largest);
+    }
+
+    pub fn total(&self) -> i64 {
+        self.unnamed + self.by_message.values().sum::<i64>()
+    }
 }
 
 /// 递归枚举 `dir` 下的 `*.jsonl` 普通文件。file_type 来自 readdir、不额外
@@ -1776,9 +1802,10 @@ pub fn from_human(row: &Value) -> bool {
     })
 }
 
-/// IDE/CLI 注入型"用户"消息:非用户手打,详情里应归 Meta 折叠,不参与标题推导。
+/// IDE/CLI 注入型"用户"消息:非用户手打,详情里应归 Meta 折叠,不参与标题推导。开头的图片占位先跳过:
+/// 扫描不解码、详情解码,两边要判成一样
 pub fn is_injected_user_content(text: &str) -> bool {
-    let t = text.trim_start();
+    let t = after_image_placeholders(text);
     const PREFIXES: &[&str] = &[
         "<recommended_plugins",
         "<environment_context",
@@ -1802,6 +1829,16 @@ pub fn is_injected_user_content(text: &str) -> bool {
         // 用户按停时 Claude Code(与同一套转录格式的 Qoder、千问办公)补写的那一行:
         // `[Request interrupted by user]` / `… for tool use]`,不带 isMeta,也不是人打的字
         "[Request interrupted by user",
+        // 同一件事 Codex 的写法
+        "<turn_aborted>",
+        // Claude Code 里 `/model`、`/compact` 这类命令的输出与它的说明(命令本身是另一行)
+        "<local-command-",
+        // `!命令` 的输出单独成行时(桌面端与 `<bash-input>` 写在一行,那是用户敲的,不在此列)
+        "<bash-stdout>",
+        "<bash-stderr>",
+        // Codex 把用户点名的 skill 正文作为 user 消息喂进来(点名那句是另一条)。带上紧跟的 name 那行:
+        // 只认 `<skill>` 会把以这个标签开头的提问也藏掉
+        "<skill>\n<name>",
         // Codex 的 subagent / 分支线程:父会话的整段 transcript 被打包成
         // 一条 role=user 消息喂进来,里面含父会话的 assistant 输出。不认它
         // 的话,父会话里 AI 说的话会显示成这个会话里用户发的
@@ -1966,6 +2003,47 @@ mod tests {
         assert!(!is_injected_user_content(
             "为什么 <task-notification> 会被当成提问?"
         ));
+    }
+
+    /// 命令的输出、Codex 的中断标记与 skill 正文不是提问;命令本身与提到这些标签的话照算
+    #[test]
+    fn command_output_and_codex_markers_are_injected_content() {
+        for text in [
+            "<local-command-stdout>Set model to opus</local-command-stdout>",
+            "<local-command-stderr>Unknown model</local-command-stderr>",
+            "<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>",
+            "<turn_aborted>\nThe user interrupted the previous turn.\n</turn_aborted>",
+            "<skill>\n<name>review</name>\n# Review\n</skill>",
+            // 不解码图片时开头是占位,解码后没有,两种要判成一样
+            "[image]\n\n<bash-stdout>ok</bash-stdout>",
+        ] {
+            assert!(is_injected_user_content(text), "{text}");
+        }
+        for text in [
+            "<command-name>/model</command-name>",
+            "<bash-input>ls</bash-input><bash-stdout>ok</bash-stdout>",
+            "为什么会有 <turn_aborted> 这一行?",
+            "<skill>review</skill> 这个配置为什么不生效?",
+            "[image]\n\n这个按钮的颜色对不上",
+        ] {
+            assert!(!is_injected_user_content(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn usage_is_counted_once_per_message() {
+        let usage = |output: i64| serde_json::json!({"input_tokens": 10, "output_tokens": output, "cache_read_input_tokens": 100});
+        let mut ledger = UsageLedger::default();
+        for output in [1, 1, 30, 5] {
+            ledger.record(Some("a"), &usage(output)); // 取最大的那份,后到的小值不往回减
+        }
+        ledger.record(Some("b"), &usage(2));
+        ledger.record(Some("a"), &usage(30)); // 隔着别的回复再出现,照样不重复计
+        ledger.record(None, &usage(3)); // 没有 id 的各算各的
+        ledger.record(None, &usage(3));
+        ledger.record(Some(""), &usage(4)); // 空 id 就是没有 id
+        ledger.record(Some(" "), &usage(4));
+        assert_eq!(ledger.total(), 140 + 112 + 113 * 2 + 114 * 2);
     }
 
     /// 用户按停时补写的那一行不是提问;正文里引用到它的照算人话
