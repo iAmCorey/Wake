@@ -243,7 +243,7 @@ crates/
 └── wake             # GPUI app (three-pane workbench + ⌘K / Ctrl+K palette)
 plugins/wake         # the Claude Code and Codex plugin: session-start hook + MCP, no binaries of its own
 skills/wake          # the Wake skill, for agents that read skills
-npm/wake-wrapped     # `npx wake-wrapped`: downloads this version's wake-cli from the release and runs `wrapped`
+npm/wake-wrapped     # `npx wake-wrapped`: downloads the newest release's wake-cli and runs `wrapped`
 web/                 # wake.cool (Astro), built from docs/ and CHANGELOG.md
 ```
 

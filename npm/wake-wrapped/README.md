@@ -20,9 +20,11 @@ npx wake-wrapped --style orbit
 
 ## Privacy
 
-Nothing is uploaded and nothing is tracked. The only request it makes is one download from [Wake's GitHub releases](https://github.com/iAmCorey/Wake/releases): the command line tool that does the reading and drawing. Its hash is part of this package, and a file that doesn't match is deleted without being run.
+Nothing is uploaded and nothing is tracked. Its only requests go to [Wake's GitHub releases](https://github.com/iAmCorey/Wake/releases): it asks which release is the newest, then downloads that release's command line tool, which does the reading and drawing, and the hash published with it. A download that doesn't match its hash is not run.
 
-The tool is kept for next time in `~/Library/Caches/wake-wrapped` (macOS), `~/.cache/wake-wrapped` (Linux) or `%LOCALAPPDATA%\wake-wrapped` (Windows).
+It always draws with the newest Wake, so there is nothing to update. When the newest release can't be reached, it uses the newest one it already has.
+
+The tool is kept for next time in `~/Library/Caches/wake-wrapped` (macOS), `~/.cache/wake-wrapped` (Linux) or `%LOCALAPPDATA%\wake-wrapped` (Windows). Only the newest copy stays.
 
 ## Works on
 

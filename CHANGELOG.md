@@ -8,6 +8,7 @@
 - Update: The year in review counts tokens in the year they were spent, so a session that runs past New Year is split between the two years
 - Update: Insights and the numbers on the home page count archived sessions too
 - Update: Last 7 days in Insights shows increases in green and decreases in red
+- Update: `npx wake-wrapped` always draws with the newest Wake, so its numbers stay right without updating anything
 - Fix: Token counts for some long Codex sessions were too low
 
 ## [0.11.6] — 2026-12-25

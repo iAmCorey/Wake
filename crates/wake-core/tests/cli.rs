@@ -1140,8 +1140,9 @@ fn context_shows_where_each_agent_left_off_or_nothing() {
     assert_eq!(context_with(&project, Some("0")).0, text);
 }
 
-/// npm 包 `wake-wrapped` 按自己的版本号下载同版本 Release 里的 wake-cli:版本跟着 Wake 走
-/// (文件名与发版流程传上去的对不对得上,由 npm/wake-wrapped 自己的测试照 lib/builds.mjs 核对)
+/// npm 包 `wake-wrapped` 跑的是最新 Release 里的 wake-cli;最新的拿不到时退回与包同版本的那份
+/// (哈希随包发布),所以包的版本仍跟着 Wake 走(文件名与发版流程传上去的对不对得上,由
+/// npm/wake-wrapped 自己的测试照 lib/builds.mjs 核对)
 #[test]
 fn the_npm_launcher_downloads_what_a_release_uploads() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
