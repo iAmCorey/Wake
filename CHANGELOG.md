@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.7] — 2026-12-25
 
 - Update: Token figures now count tokens on the day they were spent. "Tokens this week" on the home page includes what older sessions used this week, and Last 7 days in Insights shows Tokens too
 - Update: The Models board in Insights credits each model with the tokens spent on it. A session that switched models used to count entirely toward the last one
