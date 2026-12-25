@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.6] — 2026-12-25
 
 - Fix: Token counts for Claude Code sessions were too high, because a reply saved as several lines was counted once per line. This also affected Insights and the year in review
 - Update: Token counts now include tokens read from cache for every agent, so agents can be compared with each other. Totals for Claude Code, OpenCode, Kilo Code and MiMo Code go up
