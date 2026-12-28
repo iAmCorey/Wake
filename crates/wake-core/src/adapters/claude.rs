@@ -926,19 +926,16 @@ fn parse_claude_jsonl(
                 _ => {}
             }
 
-            let is_meta = row.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
+            let mut is_meta = row.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
             let is_compact = row.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true);
-            // 桌面端垫在人说的话前面的状态("Linked sessions now…"):单独一条 Meta,话照常判
-            let human = !is_meta && from_human(&row);
-            let mut content = if human && !is_compact {
-                push_leading_context(parsed_message, ts, &mut messages)
-            } else {
-                parsed_message
-            };
-            // claude.ai 项目里的对话:人说的话外面包着一层 `<wake>`,取出原话;里面没有人说的话
-            // (定时、PR 事件之类叫醒的)整条是系统内容
-            let is_meta = is_meta || (human && !unwrap_project_wake(&mut content));
-            let ParsedContent { text, images } = content;
+            if !is_meta && !is_compact && from_human(&row) {
+                // 桌面端垫在人说的话前面的状态("Linked sessions now…"):单独一条 Meta,话照常判
+                parsed_message = push_leading_context(parsed_message, ts, &mut messages);
+                // claude.ai 项目里的对话:人说的话外面包着一层 `<wake>`,取出原话;里面没有人说的话
+                // (定时、PR 事件之类叫醒的)整条是系统内容
+                is_meta = !unwrap_project_wake(&mut parsed_message);
+            }
+            let ParsedContent { text, images } = parsed_message;
             if text.is_empty() && images.is_empty() {
                 continue;
             }

@@ -1226,24 +1226,39 @@ fn claude_project_sessions_show_what_was_said() {
         row.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        row.to_string()
+        row
     };
     let from_human = serde_json::json!({"turnOrigin": "human", "origin": {"kind": "human"}});
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOw7r75HwAFQwKfqX8r2gAAAABJRU5ErkJggg==";
     let lines = [
-        serde_json::json!({"type": "custom-title", "customTitle": "Local session (from a project)", "sessionId": "p"}).to_string(),
+        serde_json::json!({"type": "custom-title", "customTitle": "Local session (from a project)", "sessionId": "p"}),
         row(1, serde_json::json!({"isMeta": true}), relay.into()),
         row(2, from_human.clone(), asked.into()),
-        row(3, serde_json::json!({"turnOrigin": "peer", "origin": {"kind": "task-notification"}}), relay.into()),
-        row(4, from_human.clone(), wake("trigger=\"true\" from=\"webhook\" trust=\"relay\"", "CI failed").into()),
+        row(
+            3,
+            serde_json::json!({"turnOrigin": "peer", "origin": {"kind": "task-notification"}}),
+            relay.into(),
+        ),
+        row(
+            4,
+            from_human.clone(),
+            wake(
+                "trigger=\"true\" from=\"webhook\" trust=\"relay\"",
+                "CI failed",
+            )
+            .into(),
+        ),
         // 图片在前:扫描(不解码)与详情(解码)一样取
-        row(5, from_human, serde_json::json!([
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
-            {"type": "text", "text": wake(human, "再看这张")},
-        ])),
+        row(
+            5,
+            from_human,
+            serde_json::json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                {"type": "text", "text": wake(human, "再看这张")},
+            ]),
+        ),
     ];
     let path = dir.join("p.jsonl");
-    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    fs::write(&path, jsonl(&lines)).unwrap();
 
     let adapter = ClaudeAdapter::new().with_custom_root(tmp.path().join("projects"));
     let r = adapter.file_ref(&path).unwrap();
