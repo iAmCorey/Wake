@@ -1,4 +1,4 @@
-use super::claude_desktop::{DesktopIndex, Owned, PLACEHOLDER_TITLE};
+use super::claude_desktop::{is_placeholder_title, DesktopIndex, Owned};
 use super::parse_utils::*;
 use super::AgentAdapter;
 use crate::models::*;
@@ -221,7 +221,7 @@ fn read_head(path: &Path, born: Option<i64>) -> Head {
 /// `custom-title` 行里的名字。桌面端的占位名不算名字:它写在会话刚建好的时候,之后起的名字
 /// 只写进当时那一条 CLI 会话,/clear、resume 之前的那几条就一直顶着它
 fn custom_title_of(v: Option<&Value>) -> Option<String> {
-    optional_string(v).filter(|t| t != PLACEHOLDER_TITLE)
+    optional_string(v).filter(|t| !is_placeholder_title(t))
 }
 
 /// `ai-title` 行里命令行自己起的名字(2.1 起,#74)。解析与 read_lineage 都经这里取,分支的
@@ -929,11 +929,16 @@ fn parse_claude_jsonl(
             let is_meta = row.get("isMeta").and_then(|v| v.as_bool()) == Some(true);
             let is_compact = row.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true);
             // 桌面端垫在人说的话前面的状态("Linked sessions now…"):单独一条 Meta,话照常判
-            let ParsedContent { text, images } = if is_meta || is_compact || !from_human(&row) {
-                parsed_message
-            } else {
+            let human = !is_meta && from_human(&row);
+            let mut content = if human && !is_compact {
                 push_leading_context(parsed_message, ts, &mut messages)
+            } else {
+                parsed_message
             };
+            // claude.ai 项目里的对话:人说的话外面包着一层 `<wake>`,取出原话;里面没有人说的话
+            // (定时、PR 事件之类叫醒的)整条是系统内容
+            let is_meta = is_meta || (human && !unwrap_project_wake(&mut content));
+            let ParsedContent { text, images } = content;
             if text.is_empty() && images.is_empty() {
                 continue;
             }
@@ -1661,8 +1666,9 @@ mod tests {
             fs::write(&path, lines.join("\n") + "\n").unwrap();
             path
         };
-        let renamed_later = write("prior", PLACEHOLDER_TITLE);
-        let no_record = write("lone", PLACEHOLDER_TITLE);
+        let renamed_later = write("prior", "New session");
+        let no_record = write("lone", "New session");
+        let project = write("project", "Local session (from a project)");
         let named = write("named", "Real name");
 
         let desktop = tmp.path().join("desktop");
@@ -1685,6 +1691,13 @@ mod tests {
         assert_eq!(renamed, "图片下载");
         assert_eq!(title(&no_record).1, "why does login time out");
         assert_eq!(title(&named).1, "Real name", "转录里起过的名字照用");
+        assert_eq!(title(&project).1, "why does login time out");
+        write_record("Local session (from a project)");
+        assert_eq!(
+            title(&renamed_later).1,
+            "why does login time out",
+            "项目会话的占位名不算名字"
+        );
 
         write_record("Image downloads");
         let (after, renamed) = title(&renamed_later);

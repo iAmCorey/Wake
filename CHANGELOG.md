@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix: Claude Code sessions started from a project all showed as "Local session (from a project)". They now use the title Claude gave them, or the first thing you said, and your messages no longer show the markup around them
+- Fix: Messages passed along by a project's coordinator no longer count as prompts you sent
+
 ## [0.11.7] — 2026-12-25
 
 - Update: Token figures now count tokens on the day they were spent. "Tokens this week" on the home page includes what older sessions used this week, and Last 7 days in Insights shows Tokens too

@@ -339,7 +339,9 @@ CREATE TABLE IF NOT EXISTS usage_floors (
 /// "30" = 用量明细(usage 表):逐次记 token 的家按每次调用的时间与模型入库;Codex 的累计计数器
 ///       中途归零重数的会话不再只取最后一个累计值。老行开库时先按会话合计各补一行,这一轮
 ///       重解析换成明细
-pub const FTS_FORMAT: &str = "30";
+/// "31" = claude.ai 项目里的本机会话:占位名不当标题,人说的话从 `<wake>` 包装里取出来,协调者转来的
+///       `<relay>` 归进隐藏内容
+pub const FTS_FORMAT: &str = "31";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,

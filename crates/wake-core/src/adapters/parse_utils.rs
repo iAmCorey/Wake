@@ -866,6 +866,17 @@ pub struct ParsedContent {
 }
 
 impl ParsedContent {
+    /// 把正文的一段换成 `with`:落在这段里的图片挪到段首,之后的随之平移
+    fn replace_range(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        for image in &mut self.images {
+            image.text_offset = match image.text_offset {
+                offset if offset >= range.end => offset - range.end + range.start + with.len(),
+                offset => offset.min(range.start),
+            };
+        }
+    }
+
     /// 追加一个正文块，并保持已经记录的图片偏移不变。
     pub fn push_text(&mut self, value: &str) {
         self.push_text_with_separator(value, "\n\n");
@@ -1821,13 +1832,7 @@ pub fn push_leading_context(
     messages.push(context);
     let start = content.text.len() - rest.len();
     let end = content.text.len() - said.len();
-    content.text.replace_range(start..end, "");
-    for image in &mut content.images {
-        image.text_offset = match image.text_offset {
-            offset if offset >= end => offset - (end - start),
-            offset => offset.min(start),
-        };
-    }
+    content.replace_range(start..end, "");
     content
 }
 
@@ -1844,6 +1849,82 @@ pub fn after_image_placeholders(text: &str) -> &str {
         text = rest.trim_start();
     }
     text
+}
+
+/// claude.ai 项目里的对话在本机跑时,人说的话外面包着一层
+/// `<wake …><project …><message trigger="true" from="human" …>话<attachment …/></message>…</wake>`,
+/// 带附件时前面还有 `@"上传到本机的路径"`。把这一段就地换成原话(附件留 `[image]` / `[file: 名字]`
+/// 占位),图片偏移随之平移。返回 false = 是这种包装、里面却没有人触发的话(PR 事件、别的 Claude 发来的),
+/// 原文不动,调用方归 Meta。不是这种包装、或没有收尾标签(格式变了)的一律不动,宁可露出标记也不藏话
+pub fn unwrap_project_wake(content: &mut ParsedContent) -> bool {
+    const CLOSE: &str = "</wake>";
+    let rest = after_image_placeholders(&content.text);
+    let start = content.text.len() - rest.len();
+    let mut wake = rest;
+    while let Some(path) = wake.strip_prefix("@\"") {
+        let Some(end) = path.find('"') else {
+            return true;
+        };
+        wake = path[end + 1..].trim_start();
+    }
+    if !wake.starts_with("<wake reason=\"") {
+        return true;
+    }
+    let Some(len) = wake.find(CLOSE).map(|at| at + CLOSE.len()) else {
+        return true;
+    };
+    let said = triggering_words(&wake[..len]);
+    if said.is_empty() {
+        return false;
+    }
+    let end = content.text.len() - wake.len() + len;
+    content.replace_range(start..end, &said);
+    true
+}
+
+/// `<wake>` 里人触发的那几条消息的话,空行隔开;给上下文看的消息(没有 trigger)不算。
+/// 正文是转义过的,里面不会有真的标签,按标签开头切开即可
+fn triggering_words(wake: &str) -> String {
+    let mut said: Vec<String> = Vec::new();
+    let messages = wake.split("<message ").skip(1);
+    for (attrs, after) in messages.filter_map(|m| m.split_once('>')) {
+        if tag_attr(attrs, "trigger") != Some("true") || tag_attr(attrs, "from") != Some("human") {
+            continue;
+        }
+        let body = after.split("</message>").next().unwrap_or_default();
+        let mut pieces = body.split("<attachment ");
+        let mut parts = vec![unescape_xml(pieces.next().unwrap_or_default().trim())];
+        parts.extend(pieces.map(|attrs| match tag_attr(attrs, "kind") {
+            Some("image") => IMAGE_PLACEHOLDER.to_string(),
+            _ => {
+                let name = tag_attr(attrs, "name").unwrap_or("attachment");
+                format!("[file: {}]", unescape_xml(name))
+            }
+        }));
+        parts.retain(|part| !part.is_empty());
+        if !parts.is_empty() {
+            said.push(parts.join("\n"));
+        }
+    }
+    said.join("\n\n")
+}
+
+fn tag_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("{name}=\"");
+    let at = attrs
+        .match_indices(&open)
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || attrs[..at].ends_with(char::is_whitespace))?;
+    attrs[at + open.len()..].split('"').next()
+}
+
+/// `&amp;` 最后换,`&amp;lt;` 才还原成用户打的 `&lt;`
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Claude Code 系转录(Claude、Qoder)的一行是不是人说的:`turnOrigin` / `origin.kind` 记了 human
@@ -1880,6 +1961,8 @@ pub fn is_injected_user_content(text: &str) -> bool {
         // Claude Code 的后台任务(子代理、后台命令)结束时以 user 行注入的通知,不是人打的字;
         // 不认它的话它会当成提问进 Insights、给分支会话起出 "b69tgbuwc toolu_…" 这种标题
         "<task-notification",
+        // claude.ai 项目里的协调者转来的话(开场那条带 isMeta,中途来的不带)
+        "<relay from=\"",
         // 用户按停时 Claude Code(与同一套转录格式的 Qoder、千问办公)补写的那一行:
         // `[Request interrupted by user]` / `… for tool use]`,不带 isMeta,也不是人打的字
         "[Request interrupted by user",

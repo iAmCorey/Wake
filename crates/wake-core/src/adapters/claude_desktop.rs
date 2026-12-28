@@ -12,9 +12,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 桌面端新建会话时先往转录里写的占位标题(`custom-title`),之后起的名字只写进当时那一条
-/// CLI 会话——/clear、resume 之前的那几条就一直叫这个。它不是标题
-pub(crate) const PLACEHOLDER_TITLE: &str = "New session";
+/// 桌面端先往转录里写的占位标题(`custom-title`),不是名字:
+/// - "New session":新建会话时写的,之后起的名字只写进当时那一条 CLI 会话——/clear、resume 之前的
+///   那几条就一直叫这个
+/// - "Local session (from a project)":从 claude.ai 的项目里在本机起的会话,每条都叫这个,有的一直
+///   不改(2026-12-28 本机 4 条里 3 条)
+const PLACEHOLDER_TITLES: [&str; 2] = ["New session", "Local session (from a project)"];
+
+pub(crate) fn is_placeholder_title(title: &str) -> bool {
+    PLACEHOLDER_TITLES.contains(&title)
+}
 
 /// 桌面端记的一条 CLI 会话:归档了没有、桌面会话叫什么
 #[derive(Debug)]
@@ -68,7 +75,7 @@ impl Record {
             current: text("cliSessionId"),
             cli_ids,
             archived: true_at(&v, "isArchived"),
-            title: text("title").filter(|t| t != PLACEHOLDER_TITLE),
+            title: text("title").filter(|t| !is_placeholder_title(t)),
             spawned_from: local(v.pointer("/spawnedFrom/sessionId").and_then(Value::as_str)),
         })
     }
@@ -406,7 +413,7 @@ mod tests {
             write_test_record(tmp.path(), stem, fields);
         };
         record("a", "图片下载", false, &["cli-a", "cli-a0"]);
-        record("b", PLACEHOLDER_TITLE, false, &["cli-b"]);
+        record("b", PLACEHOLDER_TITLES[0], false, &["cli-b"]);
         record("c", "Old name", true, &["cli-c", "cli-a0"]);
         let owned = index.owned();
         let title = |id: &str| owned[id].title.as_deref();

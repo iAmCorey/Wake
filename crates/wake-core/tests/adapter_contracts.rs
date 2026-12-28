@@ -1200,6 +1200,70 @@ fn desktop_status_does_not_hide_the_question() {
     }
 }
 
+/// claude.ai 项目里起的本机会话:人说的话包在 `<wake>` 里,取原话当正文与标题;协调者转来的
+/// `<relay>`(开场那条带 isMeta,中途来的不带)与没有人说话的 `<wake>` 都是隐藏内容
+#[test]
+fn claude_project_sessions_show_what_was_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects/-w");
+    fs::create_dir_all(&dir).unwrap();
+    let relay =
+        "<relay from=\"coordinator\" session=\"s\">\n  <note>coordinator note</note>\n</relay>";
+    let wake = |attrs: &str, body: &str| {
+        format!("<wake reason=\"mention\" current-time=\"2026-12-28T01:00:00Z\">\n  <project id=\"chan_1\" type=\"project\">\n    <message {attrs} id=\"cmsg_1\">{body}</message>\n  </project>\n</wake>\n")
+    };
+    let human = "trigger=\"true\" from=\"human\" trust=\"principal\"";
+    let asked = format!(
+        "@\"/Users/tester/.claude/uploads/x/shot.png\" {}",
+        wake(human, "标题里的 &lt;T&gt; 丢了\n      <attachment kind=\"image\" name=\"shot.png\" id=\"file_1\"></attachment>\n    ")
+    );
+    let row = |n: usize, extra: serde_json::Value, content: serde_json::Value| {
+        let mut row = serde_json::json!({
+            "type": "user", "uuid": format!("u{n}"), "sessionId": "p", "cwd": "/w",
+            "timestamp": format!("2026-12-28T01:00:0{n}.000Z"),
+            "message": {"role": "user", "content": content},
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        row.to_string()
+    };
+    let from_human = serde_json::json!({"turnOrigin": "human", "origin": {"kind": "human"}});
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOw7r75HwAFQwKfqX8r2gAAAABJRU5ErkJggg==";
+    let lines = [
+        serde_json::json!({"type": "custom-title", "customTitle": "Local session (from a project)", "sessionId": "p"}).to_string(),
+        row(1, serde_json::json!({"isMeta": true}), relay.into()),
+        row(2, from_human.clone(), asked.into()),
+        row(3, serde_json::json!({"turnOrigin": "peer", "origin": {"kind": "task-notification"}}), relay.into()),
+        row(4, from_human.clone(), wake("trigger=\"true\" from=\"webhook\" trust=\"relay\"", "CI failed").into()),
+        // 图片在前:扫描(不解码)与详情(解码)一样取
+        row(5, from_human, serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
+            {"type": "text", "text": wake(human, "再看这张")},
+        ])),
+    ];
+    let path = dir.join("p.jsonl");
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    let adapter = ClaudeAdapter::new().with_custom_root(tmp.path().join("projects"));
+    let r = adapter.file_ref(&path).unwrap();
+    assert_seq_contract(adapter.as_ref(), &r);
+    let t = adapter.parse_transcript(&r).unwrap();
+    use MessageKind::{Meta, Text};
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        [Meta, Text, Meta, Meta, Text].map(|kind| (Role::User, kind))
+    );
+    assert_eq!(t.mainline[1].text, "标题里的 <T> 丢了\n[image]");
+    assert_eq!(t.mainline[4].text.trim(), "再看这张");
+    let s = adapter.parse_session(&r).unwrap();
+    assert!(s.meta.title.starts_with("标题里的"), "{}", s.meta.title);
+    let indexed: String = s.units.iter().map(|u| u.text.as_str()).collect();
+    for hidden in ["<wake", "coordinator note", "CI failed", "uploads"] {
+        assert!(!indexed.contains(hidden), "{hidden} 不进搜索");
+    }
+}
+
 /// Claude Code 2.1 起命令行自己给会话起名(`ai-title`,#74):没有 custom-title 时它就是标题,
 /// 不算未知行;分支照抄原件的 AI 标题与 custom-title 一样不用;用户改过的名字照旧压过它
 #[test]
