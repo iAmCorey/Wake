@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.8] — 2026-12-28
 
 - Fix: Claude Code sessions started from a project all showed as "Local session (from a project)". They now use the title Claude gave them, or the first thing you said, and your messages no longer show the markup around them
 - Fix: Messages passed along by a project's coordinator no longer count as prompts you sent
