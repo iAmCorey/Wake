@@ -341,7 +341,9 @@ CREATE TABLE IF NOT EXISTS usage_floors (
 ///       重解析换成明细
 /// "31" = claude.ai 项目里的本机会话:占位名不当标题,人说的话从 `<wake>` 包装里取出来,协调者转来的
 ///       `<relay>` 归进隐藏内容
-pub const FTS_FORMAT: &str = "31";
+/// "32" = Pi / Oh My Pi 读上 `/name` 起的名字(原先标题一律是首条提问)、压缩与分支摘要、`!` 命令与
+///       扩展给人看的消息:标题变了、中间多出几条,后面的 seq 跟着后移
+pub const FTS_FORMAT: &str = "32";
 
 /// 正文里中日韩字符的两字组索引(issue #79):trigram 对两个字的词 MATCH 不出东西,而中文最常搜的
 /// 恰恰是两字词。只收有两个以上相连中日韩字符的行,文本是 `cjk_bigrams` 切好、空格隔开的两字组,

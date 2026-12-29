@@ -3523,6 +3523,112 @@ fn pi_parse_contract() {
     );
 }
 
+/// Pi 自己会写的每种条目都认得(认不全的会话 Clean Up 不收):名字、摘要、`!` 命令与扩展消息
+/// 进标题与转录,给模型看的和内部状态不进。条目形状照 Pi 的 docs/session-format.md
+#[test]
+fn pi_reads_every_entry_type_pi_writes() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("2026-12-01T10-00-00-000Z_66666666-aaaa-bbbb-cccc-000000000032.jsonl");
+    let rows = [
+        r#"{"type":"session","version":3,"id":"66666666-aaaa-bbbb-cccc-000000000032","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/Users/tester/Github/wakefx"}"#,
+        r#"{"type":"session_info","id":"e01","parentId":null,"timestamp":"2026-12-01T10:00:01.000Z","name":"Old name"}"#,
+        r#"{"type":"message","id":"e02","parentId":"e01","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"system","content":"","sections":{"preamble":"You are a coding assistant"},"toolsAdded":[]}}"#,
+        r#"{"type":"message","id":"e03","parentId":"e02","timestamp":"2026-12-01T10:00:03.000Z","message":{"role":"user","content":"Why does the scanner leak?"}}"#,
+        r#"{"type":"message","id":"e04","parentId":"e03","timestamp":"2026-12-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"The watcher is never closed."}],"model":"gpt-5.5","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15}}}"#,
+        r#"{"type":"message","id":"e05","parentId":"e04","timestamp":"2026-12-01T10:00:05.000Z","message":{"role":"bashExecution","command":"npm test","output":"1 failing","exitCode":1,"cancelled":false,"truncated":false}}"#,
+        r#"{"type":"custom","id":"e06","parentId":"e05","timestamp":"2026-12-01T10:00:06.000Z","customType":"todo","data":{"open":1}}"#,
+        r#"{"type":"custom_message","id":"e07","parentId":"e06","timestamp":"2026-12-01T10:00:07.000Z","customType":"todo","content":"1 todo open","display":true}"#,
+        r#"{"type":"custom_message","id":"e08","parentId":"e07","timestamp":"2026-12-01T10:00:08.000Z","customType":"todo","content":"for the model only","display":false}"#,
+        r#"{"type":"label","id":"e09","parentId":"e08","timestamp":"2026-12-01T10:00:09.000Z","targetId":"e04","label":"cause"}"#,
+        r#"{"type":"context_edit","id":"e10","parentId":"e09","timestamp":"2026-12-01T10:00:10.000Z","targetId":"e05","replacement":null}"#,
+        r#"{"type":"usage","id":"e11","parentId":"e10","timestamp":"2026-12-01T10:00:11.000Z","kind":"cache_warm","provider":"openai","model":"gpt-5.5","usage":{"input":0,"output":0,"cacheRead":50,"cacheWrite":0,"totalTokens":50}}"#,
+        r#"{"type":"compaction","id":"e12","parentId":"e11","timestamp":"2026-12-01T10:00:12.000Z","summary":"Found the leaking watcher","firstKeptEntryId":"e04","tokensBefore":900}"#,
+        r#"{"type":"branch_summary","id":"e13","parentId":"e12","timestamp":"2026-12-01T10:00:13.000Z","fromId":"e12","summary":"Tried an AbortController"}"#,
+        r#"{"type":"session_info","id":"e14","parentId":"e13","timestamp":"2026-12-01T10:00:14.000Z","name":"Scanner leak"}"#,
+    ];
+    fs::write(&path, rows.join("\n") + "\n").unwrap();
+    let adapter = PiAdapter::new();
+    let r = adapter.file_ref(&path).expect("pi file_ref");
+    let s = adapter.parse_session(&r).expect("pi parse_session");
+    let t = adapter.parse_transcript(&r).expect("pi parse_transcript");
+
+    assert_eq!(s.unknown_line_count, 0);
+    assert_eq!(t.unknown_line_count, 0);
+    assert_eq!(s.meta.title, "Scanner leak");
+    assert_eq!(s.meta.tokens_used, Some(15));
+    assert_eq!(s.meta.updated_at, ms("2026-12-01T10:00:13Z"));
+    assert_eq!(
+        roles_kinds(&t.mainline),
+        vec![
+            (Role::User, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::Assistant, MessageKind::Text),
+            (Role::System, MessageKind::Meta),
+            (Role::System, MessageKind::CompactSummary),
+            (Role::System, MessageKind::CompactSummary),
+        ]
+    );
+    let command = &t.mainline[2].tool_calls[0];
+    assert_eq!(command.name, "bash");
+    assert_eq!(command.output.as_deref(), Some("1 failing"));
+    assert!(command.is_error);
+    assert_eq!(t.mainline[3].text, "1 todo open");
+    assert_eq!(t.mainline[4].text, "Found the leaking watcher");
+    assert_eq!(t.mainline[5].text, "Tried an AbortController");
+
+    // `/name` 清空后退回首条提问
+    let cleared = r#"{"type":"session_info","id":"e15","parentId":"e14","timestamp":"2026-12-01T10:00:15.000Z","name":""}"#;
+    fs::write(&path, rows.join("\n") + "\n" + cleared + "\n").unwrap();
+    let s = adapter.parse_session(&adapter.file_ref(&path).unwrap());
+    assert_eq!(s.unwrap().meta.title, "Why does the scanner leak?");
+}
+
+/// 类型认得、该有的字段却读不出来的条目照样计 unknown:Wake 没读到的,Clean Up 不能放行
+#[test]
+fn pi_counts_known_entries_it_cannot_read() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("2026-12-01T10-00-00-000Z_66666666-aaaa-bbbb-cccc-000000000033.jsonl");
+    let adapter = PiAdapter::new();
+    for row in [
+        r#"{"type":"compaction","firstKeptEntryId":"e01","tokensBefore":900}"#,
+        r#"{"type":"branch_summary","fromId":"e01","summary":["not a string"]}"#,
+        r#"{"type":"custom_message","customType":"todo","content":"1 todo open"}"#,
+        r#"{"type":"custom_message","customType":"todo","display":true}"#,
+        r#"{"type":"custom_message","customType":"todo","content":[{"type":"chart"}],"display":true}"#,
+        r#"{"type":"message","message":{"role":"bashExecution","output":"1 failing"}}"#,
+        r#"{"type":"message","message":{"role":"bashExecution","command":"npm test"}}"#,
+    ] {
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let r = adapter.file_ref(&path).expect("pi file_ref");
+        let t = adapter.parse_transcript(&r).expect("pi parse_transcript");
+        assert_eq!(t.unknown_line_count, 1, "{row}");
+        assert!(t.mainline.is_empty(), "{row}");
+    }
+}
+
+/// 渲染核心与 Pi 共用,但 `role:"system"` 只在 Pi 的解析里认:OpenClaw 转录里出现仍计 unknown
+#[test]
+fn openclaw_still_counts_system_messages() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = openclaw_copy(tmp.path())
+        .join("sessions")
+        .join("dddddddd-aaaa-bbbb-cccc-000000000018.jsonl");
+    let row = r#"{"type":"message","id":"s1","parentId":"u1","timestamp":"2026-08-07T10:00:06.000Z","message":{"role":"system","content":"prompt"}}"#;
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{}\n{row}\n", text.trim_end())).unwrap();
+    let adapter = OpenclawAdapter::new().with_custom_root(tmp.path().join("agents"));
+    let r = adapter.file_ref(&path).expect("openclaw file_ref");
+    let s = adapter.parse_session(&r).expect("openclaw parse_session");
+    assert_eq!(s.unknown_line_count, 1);
+}
+
 #[test]
 fn finch_parse_contract() {
     setup();
