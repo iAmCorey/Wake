@@ -27,6 +27,12 @@ int main(int argc, char **argv) {
     require(chdir(root) == 0 && chdir(host) == 0, "cannot enter synthetic home");
     require(arg < argc, "missing remote command");
 
+    /* OS detection (detect_remote_os) asks `uname -s` first. */
+    if (arg == argc - 1 && strcmp(argv[arg], "uname -s") == 0) {
+        puts("Linux");
+        return 0;
+    }
+
     if (arg == argc - 1 && strncmp(argv[arg], "sh -c ", 6) == 0) {
         require(strstr(argv[arg], ".claude/projects") != NULL, "unexpected probe");
         struct stat st;

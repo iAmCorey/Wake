@@ -11,6 +11,7 @@
 
 use crate::adapters::{AgentAdapter, EnvVar};
 use crate::models::{AgentId, SessionMeta};
+use crate::remote::RemoteOs;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -314,13 +315,22 @@ pub(crate) fn sh_command_line(
     }
 }
 
-/// 远程会话的 resume 命令(阶段 1 只复制到剪贴板,不代起终端):
-/// `ssh -t <host> 'exec $SHELL -lic '\''cd <远程cwd> && <agent CLI> <resume args>'\'''`。
+/// 远程会话的 resume 命令(阶段 1 只复制到剪贴板,不代起终端)。
 /// CLI 用**裸名**交远端 PATH 解析——本地 resolve_cli 的绝对路径对远端无意义,
 /// 远端没装该 CLI 时由远端 shell 报 command not found(本地无从探测)。
-/// 内层永远是 POSIX 方言;外层整条给用户贴进本地终端(POSIX/PowerShell 的
-/// 单引号语义都兼容,cmd.exe 不支持)。
-pub fn ssh_resume_command(meta: &SessionMeta) -> Option<String> {
+/// 外层整条给用户贴进本地终端(POSIX/PowerShell 的单引号语义都兼容,
+/// cmd.exe 不支持);内层按远端系统家族分方言:
+///
+/// - POSIX:`exec $SHELL -lic '…cd <远程cwd> && <agent CLI> <resume args>…'`。
+///   sshd 给远端起的是非交互 shell:zsh 只读 .zshenv,bash 的 .bashrc 开头就对
+///   非交互 return——nvm/volta/fnm 装的 claude、codex 全靠那些 rc 文件进 PATH,
+///   直接跑就是 command not found(0.4.0 已知,用远程的人第一条就撞)。所以让
+///   远端先起一个登录 + 交互 shell 再执行:`$SHELL` 由远端那个初始 shell 展开,
+///   是该用户的登录 shell;-l 读 profile、-i 读 rc,PATH 与用户自己 ssh 进去
+///   敲命令时一致;`-t` 给了 tty,交互 shell 不会抱怨。exec 不留一层空壳。
+///   于是引号有三层(本地 shell → ssh → 远端 $SHELL -c),测试用 sh 逐层剥
+/// - Windows:见 `windows_resume_command`
+pub fn ssh_resume_command(meta: &SessionMeta, os: RemoteOs) -> Option<String> {
     if meta.host.is_empty() {
         return None;
     }
@@ -328,20 +338,42 @@ pub fn ssh_resume_command(meta: &SessionMeta) -> Option<String> {
     let bin = session_bin(meta)?;
     // cwd 是远程路径,本地 is_dir 判据无意义:非空就 cd,空则落 ssh 默认 home
     let cwd = (!meta.project_path.is_empty()).then_some(meta.project_path.as_str());
-    let inner = sh_command_line(bin, &args, cwd, &[]);
-    // sshd 给远端起的是非交互 shell:zsh 只读 .zshenv,bash 的 .bashrc 开头就对
-    // 非交互 return——nvm/volta/fnm 装的 claude、codex 全靠那些 rc 文件进 PATH,
-    // 直接跑就是 command not found(0.4.0 已知,用远程的人第一条就撞)。所以让
-    // 远端先起一个登录 + 交互 shell 再执行:`$SHELL` 由远端那个初始 shell 展开,
-    // 是该用户的登录 shell;-l 读 profile、-i 读 rc,PATH 与用户自己 ssh 进去
-    // 敲命令时一致;`-t` 给了 tty,交互 shell 不会抱怨。exec 不留一层空壳。
-    // 于是引号有三层(本地 shell → ssh → 远端 $SHELL -c),测试用 sh 逐层剥
-    let remote = format!("exec $SHELL -lic {}", sh_quote(&inner));
+    let remote = match os {
+        RemoteOs::Posix => format!(
+            "exec $SHELL -lic {}",
+            sh_quote(&sh_command_line(bin, &args, cwd, &[]))
+        ),
+        RemoteOs::Windows => windows_resume_command(bin, &args, cwd),
+    };
     Some(format!(
         "ssh -t {} {}",
         sh_quote(&meta.host),
         sh_quote(&remote)
     ))
+}
+
+/// Windows 远端的恢复命令:
+/// `powershell -NoProfile -Command "Set-Location -LiteralPath 'C:\…'; & 'claude' '--resume' '<id>'"`。
+/// Windows 上没有 `$SHELL`/`-lic`,PowerShell 才是远端默认方言(远端默认 shell
+/// 是 cmd 还是 PowerShell 都认这条 `powershell …` 调用)。内层按 PowerShell
+/// 规则转义:路径与参数一律单引号(`'` 写作 `''`),`&` 调用运算符让带引号的
+/// 程序名也被当成命令;`-NoProfile` 不读 profile(与 `-lic` 的登录 shell 不同,
+/// Windows 的 CLI 由系统/用户 PATH 解析,不靠 profile)。外层仍是 `sh_quote`,
+/// 与 POSIX 分支同形
+fn windows_resume_command(bin: &str, args: &[String], cwd: Option<&str>) -> String {
+    fn ps_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+    let call = std::iter::once(bin.to_string())
+        .chain(args.iter().cloned())
+        .map(|a| ps_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let inner = match cwd {
+        Some(dir) => format!("Set-Location -LiteralPath {}; & {call}", ps_quote(dir)),
+        None => format!("& {call}"),
+    };
+    format!("powershell -NoProfile -Command \"{inner}\"")
 }
 
 /// 一个会话的可用恢复目标。"这个会话能怎么恢复"的知识只在这一层:本地是
@@ -381,22 +413,25 @@ pub fn resume_targets(adapters: &[Box<dyn AgentAdapter>], meta: &SessionMeta) ->
     }
 }
 
-/// 环境变量与 resume_targets 同一个来源:命令要带上会话所在 location 的目录(#83)
+/// 环境变量与 resume_targets 同一个来源:命令要带上会话所在 location 的目录(#83)。
+/// `host_os` 是远程主机的系统家族(本地会话忽略),决定复制出来的 ssh 命令
+/// 内层用 POSIX 还是 PowerShell 方言
 pub fn resume_target(
     adapters: &[Box<dyn AgentAdapter>],
     meta: &SessionMeta,
     target: ResumeTarget,
+    host_os: RemoteOs,
 ) -> ResumeOutcome {
     match target {
         ResumeTarget::App(term) => {
             resume_session_in(meta, term, &crate::adapters::resume_env(adapters, meta))
         }
-        ResumeTarget::CopySshCommand => copy_ssh_outcome(meta),
+        ResumeTarget::CopySshCommand => copy_ssh_outcome(meta, host_os),
     }
 }
 
-fn copy_ssh_outcome(meta: &SessionMeta) -> ResumeOutcome {
-    let Some(command) = ssh_resume_command(meta) else {
+fn copy_ssh_outcome(meta: &SessionMeta, host_os: RemoteOs) -> ResumeOutcome {
+    let Some(command) = ssh_resume_command(meta, host_os) else {
         return resume_unavailable(meta);
     };
     if platform::copy_to_clipboard(&command) {
@@ -611,6 +646,7 @@ fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
 mod tests {
     use super::{cli_not_found_error, resolve_clis_with};
     use crate::models::AgentId;
+    use crate::remote::RemoteOs;
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -742,8 +778,9 @@ mod tests {
                 let mut meta = remote_meta(agent, id, "");
                 assert!(super::resume_args(&meta).is_none(), "{agent:?}: {id:?}");
                 assert!(super::resume_targets(&[], &meta).is_empty());
-                assert!(super::ssh_resume_command(&meta).is_none());
-                let copied = super::resume_target(&[], &meta, ResumeTarget::CopySshCommand);
+                assert!(super::ssh_resume_command(&meta, RemoteOs::Posix).is_none());
+                let copied =
+                    super::resume_target(&[], &meta, ResumeTarget::CopySshCommand, RemoteOs::Posix);
                 assert!(!copied.ok);
                 assert!(copied.command.is_empty());
                 assert!(copied.error.unwrap().contains("invalid session id"));
@@ -800,7 +837,7 @@ mod tests {
                 super::resume_targets(&[], &meta),
                 vec![super::ResumeTarget::CopySshCommand]
             );
-            assert!(super::ssh_resume_command(&meta).is_some());
+            assert!(super::ssh_resume_command(&meta, RemoteOs::Posix).is_some());
         }
     }
 
@@ -826,7 +863,7 @@ mod tests {
     #[test]
     fn ssh_resume_command_quotes_nested_layers() {
         let meta = remote_meta(AgentId::Codex, "abc-123", "/home/dev/my project");
-        let cmd = super::ssh_resume_command(&meta).unwrap();
+        let cmd = super::ssh_resume_command(&meta, RemoteOs::Posix).unwrap();
         // 三层:本地 shell 剥一层给 ssh,远端登录 shell 剥一层给 exec 的
         // $SHELL -lic,再剥一层才是 cd && codex;每层的单引号都以 '\'' 逐级转义
         assert_eq!(
@@ -849,7 +886,7 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         }
         let meta = remote_meta(AgentId::Codex, "abc-123", "/home/dev/my project");
-        let cmd = super::ssh_resume_command(&meta).unwrap();
+        let cmd = super::ssh_resume_command(&meta, RemoteOs::Posix).unwrap();
         let remote = unquote(cmd.strip_prefix("ssh -t devbox ").unwrap());
         let inner = unquote(remote.strip_prefix("exec $SHELL -lic ").unwrap());
         assert_eq!(inner, "cd '/home/dev/my project' && codex resume abc-123");
@@ -898,19 +935,70 @@ mod tests {
         // 无 cwd:落 ssh 默认 home,不产出空 cd
         let meta = remote_meta(AgentId::ClaudeCode, "u-1", "");
         assert_eq!(
-            super::ssh_resume_command(&meta).unwrap(),
+            super::ssh_resume_command(&meta, RemoteOs::Posix).unwrap(),
             r"ssh -t devbox 'exec $SHELL -lic '\''claude --resume u-1'\'''"
         );
         // opencode2 会话换二进制,与本地 resume 同一分流
         let mut meta = remote_meta(AgentId::Opencode, "s1", "/w");
         meta.source = Some("opencode2".into());
         assert_eq!(
-            super::ssh_resume_command(&meta).unwrap(),
+            super::ssh_resume_command(&meta, RemoteOs::Posix).unwrap(),
             r"ssh -t devbox 'exec $SHELL -lic '\''cd /w && opencode2 --session s1'\'''"
         );
         // 本地会话不产出 ssh 命令
         let mut meta = remote_meta(AgentId::Codex, "abc", "/w");
         meta.host = String::new();
-        assert!(super::ssh_resume_command(&meta).is_none());
+        assert!(super::ssh_resume_command(&meta, RemoteOs::Posix).is_none());
+    }
+
+    /// Windows 远端:内层是 PowerShell 方言(Set-Location -LiteralPath + & 调用),
+    /// 路径与参数单引号包裹、`'` 写作 `''`;外层仍是 sh_quote,本地 shell 剥一层
+    /// 之后就是原样的 powershell 命令,交给远端默认 shell(cmd / PowerShell)
+    #[test]
+    fn ssh_resume_command_windows_uses_powershell() {
+        let meta = remote_meta(AgentId::Codex, "abc-123", r"C:\Users\dev\my project");
+        let cmd = super::ssh_resume_command(&meta, RemoteOs::Windows).unwrap();
+        assert_eq!(
+            cmd,
+            r#"ssh -t devbox 'powershell -NoProfile -Command "Set-Location -LiteralPath '\''C:\Users\dev\my project'\''; & '\''codex'\'' '\''resume'\'' '\''abc-123'\''"'"#
+        );
+        // 无 cwd:不产出 Set-Location
+        let meta = remote_meta(AgentId::ClaudeCode, "u-1", "");
+        assert_eq!(
+            super::ssh_resume_command(&meta, RemoteOs::Windows).unwrap(),
+            r#"ssh -t devbox 'powershell -NoProfile -Command "& '\''claude'\'' '\''--resume'\'' '\''u-1'\''"'"#
+        );
+        // 路径里的单引号按 PowerShell 规则写成 ''(看内层命令:外层还套着
+        // sh_quote,单引号会被再转义一层)
+        let remote = super::windows_resume_command(
+            "codex",
+            &["resume".into(), "abc-123".into()],
+            Some(r"C:\Users\o'neil\proj"),
+        );
+        assert!(
+            remote.contains(r"C:\Users\o''neil\proj"),
+            "single quote must be doubled for PowerShell: {remote}"
+        );
+    }
+
+    /// Windows 命令经本地 sh 剥一层外层引号后,应与 `windows_resume_command`
+    /// 生成的 PowerShell 命令逐字相同
+    #[cfg(unix)]
+    #[test]
+    fn ssh_resume_command_windows_unquotes_outer_layer() {
+        let meta = remote_meta(AgentId::Codex, "abc-123", r"C:\Users\dev\my project");
+        let cmd = super::ssh_resume_command(&meta, RemoteOs::Windows).unwrap();
+        let remote = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s' {}",
+                cmd.strip_prefix("ssh -t devbox ").unwrap()
+            ))
+            .output()
+            .expect("sh");
+        assert_eq!(
+            String::from_utf8(remote.stdout).unwrap(),
+            r#"powershell -NoProfile -Command "Set-Location -LiteralPath 'C:\Users\dev\my project'; & 'codex' 'resume' 'abc-123'""#
+        );
     }
 }

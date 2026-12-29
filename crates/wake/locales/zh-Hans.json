@@ -224,6 +224,7 @@
   "Remote host enabled": "远程主机已启用",
   "Remote host removed": "远程主机已移除",
   "Remote hosts": "远程主机",
+  "Needs non-interactive SSH (key in your agent). Linux/macOS hosts sync with rsync on both ends; Windows hosts use PowerShell and the built-in tar.exe (Windows 10 1803+). Connect once from a terminal first to trust the host key. Sessions sync on launch, refresh, and Sync now.": "需要免交互的 SSH(密钥已在 agent 里)。Linux/macOS 主机两端都要有 rsync;Windows 主机走 PowerShell 和系统自带的 tar.exe(Windows 10 1803+)。先在终端里连一次以信任主机密钥。启动、刷新和「立即同步」时都会同步会话。",
   "Remote sessions are read-only — files stay on the remote host": "远程会话只读 —— 文件仍留在远程主机上",
   "Remove": "移除",
   "Remove failed": "移除失败",

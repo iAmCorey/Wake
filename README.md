@@ -95,9 +95,10 @@ Not supported: Windsurf and Trae (encrypted), Amp and Warp (cloud only).
 Add a machine in Settings → Remote hosts (an `~/.ssh/config` alias or `user@host`) and its sessions show up next to yours with an `@host` badge, searchable and resumable through a copied `ssh -t` command. Wake syncs on launch, on refresh and on Sync now.
 
 - SSH has to work without prompts: your key loaded in an agent, the host key already trusted
-- `rsync` is needed on both ends; on Windows, take `rsync` and `ssh` from the same Cygwin/cwRsync install and put it ahead of Windows OpenSSH in `PATH` ([why](https://cygwin.com/pipermail/cygwin/2022-March/251153.html))
+- Linux/macOS hosts: `rsync` is needed on both ends; on a Windows **client**, take `rsync` and `ssh` from the same Cygwin/cwRsync install and put it ahead of Windows OpenSSH in `PATH` ([why](https://cygwin.com/pipermail/cygwin/2022-March/251153.html))
+- Windows hosts: no rsync needed — Wake probes with PowerShell and mirrors with the `tar.exe` that ships with Windows 10 1803+. Hosts are detected automatically on first sync
 - Only session data is copied, never credentials, and nothing on the remote is ever written
-- Remotes are assumed to use default paths; Windows remotes aren't supported
+- Remotes are assumed to use default paths (`%USERPROFILE%` on Windows)
 
 ## Connect your agents
 

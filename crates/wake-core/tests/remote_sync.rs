@@ -45,6 +45,10 @@ fn host_row(store: &Store, name: &str) -> RemoteHost {
 
 mod common;
 
+/// PATH / WAKE_HOME 是进程级环境:本文件的端到端用例都改它,并行跑会互相踩
+/// (两个用例各自 `set_var("PATH", …)`),所以统一拿这把锁串行
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 把合成 fixtures 摆成一台远程机器的 home(与契约测试同一份搭建),再把
 /// Copilot 整个拿掉:`.copilot` 是白名单里唯一"连父目录都不存在"的形状,
 /// 且排在 cursor…dsh 之前——正是截断 bug 的触发条件,也是"远端只装了一部分
@@ -95,6 +99,7 @@ const DSH_LOG: &str =
 
 #[test]
 fn remote_pipeline_end_to_end() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::process::Command::new("rsync")
         .arg("--version")
         .output()
@@ -373,6 +378,246 @@ fn remote_pipeline_end_to_end() {
     wake_core::remote::purge_orphan_caches(&store);
     assert!(!cache.exists(), "移除 host 的缓存目录没清");
     assert!(down_cache.exists(), "仍配置着的 host 缓存被误清");
+}
+
+/// Windows 远端(fake ssh 模拟 Windows 的 OpenSSH:认不出 uname、探测走
+/// powershell、镜像走 tar.exe 流):系统家族探测与缓存、
+/// PowerShell 探测、整树 tar 快照、树内删除传播、整棵源消失、exclude 挡凭证、
+/// 连不上不误判,全部在一条管线上成立。tar 用本机 bsdtar(与 Windows 自带
+/// tar.exe 同族);GNU tar 的 --exclude 匹配语义不同,复现不了这条管线,跳过。
+#[test]
+fn windows_remote_end_to_end() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bsdtar = std::process::Command::new("tar")
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("bsdtar"))
+        .unwrap_or(false);
+    if !bsdtar {
+        eprintln!("bsdtar not available; skipping windows remote sync e2e");
+        return;
+    }
+
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    // 家目录带空格:ssh 把参数拼成一条远端命令,Windows 路径要自带双引号
+    let home = tmp.path().join("remote home");
+    let bin = tmp.path().join("bin");
+    let local_home = tmp.path().join("local-home");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&local_home).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    // 假 ssh:host 为 down 模拟连不上(ssh 的 255);uname 报"无法识别"、
+    // powershell 探测直接吐测试写好的探测输出(真实脚本的形状由 remote.rs
+    // 单测卡);tar 流交给本机 bsdtar 在假 home 里跑
+    write_exec(
+        &bin.join("ssh"),
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do case \"$1\" in -*) shift;; *) break;; esac; done\n\
+         host=$1; shift\n\
+         cmd=\"$*\"\n\
+         if [ -n \"$WAKE_TEST_WIN_SSH_LOG\" ]; then printf '%s\\n' \"$cmd\" >> \"$WAKE_TEST_WIN_SSH_LOG\"; fi\n\
+         if [ \"$host\" = down ]; then\n\
+           echo 'ssh: connect to host down port 22: Connection refused' >&2; exit 255\n\
+         fi\n\
+         case \"$cmd\" in\n\
+           \"uname -s\") echo \"uname : The term 'uname' is not recognized as the name of a cmdlet.\" >&2; exit 1;;\n\
+           powershell\\ *) cat \"$WAKE_TEST_WIN_PROBE\";;\n\
+           tar\\ *) exec sh -c \"$cmd\";;\n\
+           *) echo \"fake ssh: unexpected command: $cmd\" >&2; exit 97;;\n\
+         esac\n",
+    );
+    let probe_file = tmp.path().join("win-probe.txt");
+    let ssh_log = tmp.path().join("ssh.log");
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    common::isolate_home(&local_home);
+    std::env::set_var("WAKE_TEST_WIN_PROBE", &probe_file);
+    std::env::set_var("WAKE_TEST_WIN_SSH_LOG", &ssh_log);
+
+    let claude_rel =
+        ".claude/projects/-C-Users-dev-proj/11111111-aaaa-bbbb-cccc-000000000001.jsonl";
+    let added_rel = ".claude/projects/-C-Users-dev-proj/eeeeeeee-aaaa-bbbb-cccc-00000000000e.jsonl";
+    touch(&home.join(claude_rel), "{}\n");
+    touch(
+        &home.join(".codex/sessions/2026/12/29/rollout-2222.jsonl"),
+        "{}\n",
+    );
+    // 凭证在白名单外,必须留在远端
+    touch(&home.join(".codex/auth.json"), "NOT-A-REAL-SECRET");
+    touch(&home.join(".openclaw/agents/a1/sessions/x.jsonl"), "{}\n");
+    touch(
+        &home.join(".openclaw/agents/a1/agent/auth-profiles.json"),
+        "NOT-A-REAL-SECRET",
+    );
+    touch(
+        &home.join(".openclaw/agents/a1/agent/openclaw-agent.sqlite"),
+        "db",
+    );
+    touch(
+        &home.join(".craft-agent/workspaces/w1/sessions/s1/session.jsonl"),
+        "{}\n",
+    );
+    touch(
+        &home.join(".craft-agent/workspaces/w1/sessions/s1/attachments/x.png"),
+        "png",
+    );
+    touch(
+        &home.join(".craft-agent/workspaces/w1/sources/s.json"),
+        "secret",
+    );
+    touch(&home.join(".grok/sessions/abc/updates.jsonl"), "{}\n");
+    touch(
+        &home.join(".grok/sessions/abc/session_search.sqlite"),
+        "index",
+    );
+    let present = [
+        ".claude/projects",
+        ".codex/sessions",
+        ".openclaw/agents",
+        ".craft-agent/workspaces",
+        ".grok/sessions",
+    ];
+    write_windows_probe(&probe_file, &home, &present);
+
+    let store = Arc::new(Store::open(&tmp.path().join("wake.db")).unwrap());
+    store.add_remote_host("winbox").unwrap();
+    store.add_remote_host("down").unwrap();
+    let db_dir = store.db_dir().unwrap();
+    let cache = wake_core::remote::host_cache_dir(&db_dir, "winbox");
+    let winbox = || host_row(&store, "winbox");
+
+    // ① 首次同步:先探系统家族(uname 失败 → PowerShell 探测脚本跑通即
+    // Windows),再 tar 流镜像
+    wake_core::remote::sync_hosts(&store, &["winbox".to_string()]);
+    assert_eq!(winbox().last_sync_error, None);
+    assert!(winbox().last_sync_at.is_some());
+    assert_eq!(
+        store.remote_host_os("winbox"),
+        Some(wake_core::remote::RemoteOs::Windows),
+        "系统家族没有记进库"
+    );
+    let log = fs::read_to_string(&ssh_log).unwrap();
+    assert!(log.contains("uname -s"), "{log}");
+    assert!(
+        log.contains("powershell -NoProfile -NonInteractive -EncodedCommand"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("tar -cf - -C \"{}\"", home.to_string_lossy())),
+        "带空格的家目录没带双引号: {log}"
+    );
+    assert!(cache.join(claude_rel).is_file());
+    assert!(cache
+        .join(".codex/sessions/2026/12/29/rollout-2222.jsonl")
+        .is_file());
+    assert!(!cache.join(".codex/auth.json").exists(), "凭证进了缓存");
+    assert!(cache.join(".openclaw/agents/a1/sessions/x.jsonl").is_file());
+    assert!(
+        !cache
+            .join(".openclaw/agents/a1/agent/auth-profiles.json")
+            .exists(),
+        "OpenClaw 凭证进了缓存"
+    );
+    assert!(
+        !cache
+            .join(".openclaw/agents/a1/agent/openclaw-agent.sqlite")
+            .exists(),
+        "OpenClaw 带凭证的库进了缓存"
+    );
+    assert!(cache
+        .join(".craft-agent/workspaces/w1/sessions/s1/session.jsonl")
+        .is_file());
+    assert!(!cache.join(".craft-agent/workspaces/w1/sources").exists());
+    assert!(!cache
+        .join(".craft-agent/workspaces/w1/sessions/s1/attachments")
+        .exists());
+    assert!(cache.join(".grok/sessions/abc/updates.jsonl").is_file());
+    assert!(!cache
+        .join(".grok/sessions/abc/session_search.sqlite")
+        .exists());
+    assert!(!cache.join(".wake-incoming").exists(), "暂存目录没清");
+
+    // ② 第二次同步:系统家族已缓存,不再试错 uname
+    fs::write(&ssh_log, "").unwrap();
+    wake_core::remote::sync_hosts(&store, &["winbox".to_string()]);
+    assert_eq!(winbox().last_sync_error, None);
+    let log = fs::read_to_string(&ssh_log).unwrap();
+    assert!(!log.contains("uname -s"), "缓存了还试 uname: {log}");
+    assert!(log.contains("powershell"), "{log}");
+    assert!(log.contains("tar -cf -"), "{log}");
+
+    // ③ 远端变化:树内删文件、新增文件、整棵源消失(探测列表里也拿掉)都要
+    // 传播到缓存(整树快照 + 缺席清理)
+    fs::remove_file(home.join(claude_rel)).unwrap();
+    touch(&home.join(added_rel), "{}\n");
+    fs::remove_dir_all(home.join(".grok/sessions")).unwrap();
+    write_windows_probe(
+        &probe_file,
+        &home,
+        &[
+            ".claude/projects",
+            ".codex/sessions",
+            ".openclaw/agents",
+            ".craft-agent/workspaces",
+        ],
+    );
+    wake_core::remote::sync_hosts(&store, &["winbox".to_string()]);
+    assert_eq!(winbox().last_sync_error, None);
+    assert!(!cache.join(claude_rel).exists(), "树内删除未传播");
+    assert!(cache.join(added_rel).is_file(), "新增文件没同步到缓存");
+    assert!(
+        !cache.join(".grok/sessions").exists(),
+        "整棵源消失未传播到缓存"
+    );
+
+    // ④ 探测输出缺 %USERPROFILE%:报错,缓存一字不动
+    fs::write(&probe_file, "Welcome\r\n.claude/projects\r\n").unwrap();
+    wake_core::remote::sync_hosts(&store, &["winbox".to_string()]);
+    let err = winbox()
+        .last_sync_error
+        .expect("probe without home must record an error");
+    assert!(err.contains("USERPROFILE"), "{err}");
+    assert!(cache.join(added_rel).is_file(), "探测失败不得清缓存");
+
+    // ⑤ 连不上的 host:ssh 255 直接报错,不会误判成 POSIX 或 Windows
+    wake_core::remote::sync_hosts(&store, &["down".to_string()]);
+    let down = host_row(&store, "down");
+    let err = down
+        .last_sync_error
+        .expect("unreachable host must record an error");
+    assert!(err.contains("Connection refused"), "{err}");
+    assert!(down.last_sync_at.is_none());
+    assert_eq!(store.remote_host_os("down"), None);
+}
+
+/// 写一份 Windows 探测输出:`WAKE_HOME_B64=<home>` + 存在的白名单路径
+fn write_windows_probe(path: &Path, home: &Path, present: &[&str]) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("base64")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("base64");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(home.to_string_lossy().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let b64 = String::from_utf8(out.stdout).unwrap();
+    let mut text = format!("WAKE_HOME_B64={}\r\n", b64.trim());
+    for p in present {
+        text.push_str(p);
+        text.push_str("\r\n");
+    }
+    fs::write(path, text).unwrap();
 }
 
 fn count_files(dir: &Path) -> usize {

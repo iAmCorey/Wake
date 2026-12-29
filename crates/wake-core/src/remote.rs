@@ -376,6 +376,34 @@ pub fn cache_bytes(db_dir: &Path) -> u64 {
 /// 探测过了 rsync 就不会再卡在认证上
 const SSH_OPTS: [&str; 2] = ["-oBatchMode=yes", "-oConnectTimeout=10"];
 
+/// 远程主机的系统家族。POSIX(Linux/macOS)沿用 `sh -c` 探测 + rsync 镜像;
+/// Windows 的 OpenSSH 默认 shell 是 cmd.exe 或 PowerShell,没有 sh、也没有
+/// rsync,所以探测改走 PowerShell、镜像改走系统自带的 `tar.exe`(bsdtar,
+/// Windows 10 1803+ 随系统提供)流式快照。探测结果缓存在 `remote_hosts.os`,
+/// 不每次同步都试错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOs {
+    Posix,
+    Windows,
+}
+
+impl RemoteOs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteOs::Posix => "posix",
+            RemoteOs::Windows => "windows",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "posix" => Some(RemoteOs::Posix),
+            "windows" => Some(RemoteOs::Windows),
+            _ => None,
+        }
+    }
+}
+
 /// 白名单全部 sync_paths,按 REMOTE_LAYOUTS 顺序(探测脚本、rsync 源列表、
 /// 缺席清理三处同序)
 fn all_sync_paths() -> impl Iterator<Item = &'static str> {
@@ -394,11 +422,152 @@ fn probe_args(host: &str) -> Vec<String> {
     let list = all_sync_paths().collect::<Vec<_>>().join(" ");
     let script =
         format!("for p in {list}; do if [ -e \"$p\" ]; then printf \"%s\\n\" \"$p\"; fi; done");
+    ssh_args(host, &format!("sh -c {}", sh_quote(&script)))
+}
+
+/// 一条远端命令的 ssh 参数:`SSH_OPTS` + host + 远端命令。ssh 把参数用空格
+/// 拼成一条命令串交给远端登录 shell,所以带空格的远端路径要由调用方自己带引号
+fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     SSH_OPTS
         .iter()
         .map(|s| s.to_string())
-        .chain([host.to_string(), format!("sh -c {}", sh_quote(&script))])
+        .chain([host.to_string(), remote.to_string()])
         .collect()
+}
+
+/// 远端是 POSIX 还是 Windows。先问 `uname -s`:POSIX 上必成功;Windows 的
+/// 默认 shell(cmd / PowerShell)认不出 uname,非零退出后再跑一遍 PowerShell
+/// 探测脚本本身——能跑通并报出家目录的就是 Windows(POSIX 远端没有
+/// powershell,同样非零退出)。ssh 自己的失败(255 = 连接/认证)直接报错,
+/// 不当成"不是 POSIX"。
+///
+/// 不用 `cmd /c ver` 判 Windows:Windows OpenSSH 把命令串交给 `cmd.exe /c`
+/// 时会再套一层引号,`cmd /c ver` 被拆成 `'ver"'`(2026-12-29 真机实测)。
+fn detect_remote_os(host: &str) -> Result<RemoteOs, String> {
+    let output = run_tool("ssh", "OpenSSH", &ssh_args(host, "uname -s"), None)?;
+    if output.status.success() {
+        return Ok(RemoteOs::Posix);
+    }
+    if output.status.code() == Some(255) {
+        return Err(exit_error("ssh", &output));
+    }
+    let output = run_tool("ssh", "OpenSSH", &windows_probe_args(host), None)?;
+    if output.status.success()
+        && parse_windows_probe(&String::from_utf8_lossy(&output.stdout)).is_ok()
+    {
+        return Ok(RemoteOs::Windows);
+    }
+    Err(exit_error("ssh", &output))
+}
+
+/// PowerShell 脚本 → `-EncodedCommand` 参数(UTF-16LE + base64)。编码后的参数
+/// 只有 base64 字符,不依赖远端默认 shell 是 cmd 还是 PowerShell 的引号规则,
+/// 也不怕脚本里的 `$`、引号被外层 PowerShell 提前展开
+fn powershell_encoded(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "\"{}\"",
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    )
+}
+
+/// Windows 探测脚本。存在的路径按行回显(白名单项都是 ASCII,不受远端代码页
+/// 影响);家目录 `%USERPROFILE%` 可能含中文,以 base64(UTF-8)回传,避免
+/// PowerShell 5.1 重定向输出的代码页把非 ASCII 字符编坏
+fn windows_probe_script() -> String {
+    let list = all_sync_paths()
+        .map(|p| format!("'{p}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
+         Write-Output ('WAKE_HOME_B64=' + [Convert]::ToBase64String(\
+         [System.Text.Encoding]::UTF8.GetBytes($env:USERPROFILE))); \
+         foreach ($p in @({list})) {{ \
+         if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $p)) {{ Write-Output $p }} }}"
+    )
+}
+
+fn windows_probe_args(host: &str) -> Vec<String> {
+    SSH_OPTS
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            host.to_string(),
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-EncodedCommand".to_string(),
+            powershell_encoded(&windows_probe_script()),
+        ])
+        .collect()
+}
+
+/// Windows 探测的输出:`%USERPROFILE%` 与按白名单顺序确认存在的路径
+struct WindowsProbe {
+    home: String,
+    present: Vec<&'static str>,
+}
+
+fn parse_windows_probe(stdout: &str) -> Result<WindowsProbe, String> {
+    use base64::Engine as _;
+    let home = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("WAKE_HOME_B64="))
+        .and_then(|b64| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "remote Windows probe did not report %USERPROFILE%".to_string())?;
+    Ok(WindowsProbe {
+        home,
+        present: present_remote_paths(stdout),
+    })
+}
+
+/// 远端路径要经 ssh 拼成一条命令串,含空格/特殊字符时自带双引号(cmd 与
+/// PowerShell 都按双引号切参数);Windows 路径里的 `"` 非法,直接去掉
+fn quote_remote_arg(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-'));
+    if safe {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', ""))
+    }
+}
+
+/// 单 host 的 Windows tar 参数(不含程序名)。`tar -cf - -C <home> …` 把
+/// 探测确认存在的源整树流到 stdout,不写远端任何东西。`--exclude` 的语义
+/// 与 rsync 那套模式对齐(bsdtar 按路径后缀/通配匹配,已按同一份 exclude
+/// 实测);tar.exe 在 Windows 10 1803+ 随系统提供。
+fn windows_tar_args(host: &str, home: &str, paths: &[&str]) -> Vec<String> {
+    let mut args = SSH_OPTS
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            host.to_string(),
+            "tar".to_string(),
+            "-cf".to_string(),
+            "-".to_string(),
+            "-C".to_string(),
+            quote_remote_arg(home),
+        ])
+        .collect::<Vec<_>>();
+    args.extend(
+        REMOTE_LAYOUTS
+            .iter()
+            .flat_map(|l| l.exclude.iter())
+            .map(|pat| format!("--exclude={pat}")),
+    );
+    args.extend(paths.iter().map(|p| p.to_string()));
+    args
 }
 
 /// 探测输出 → 白名单顺序的存在路径。只认与白名单**逐字相等**的行:远端
@@ -454,7 +623,14 @@ pub fn sync_hosts(store: &Store, names: &[String]) {
             scope.spawn(move || {
                 // 已入库的 host 也再卡一道:老库可能被未来版本写入过更宽的名字
                 let error = if valid_host_name(name) {
-                    sync_host(name, &dest).err()
+                    match sync_host(name, &dest, store.remote_host_os(name)) {
+                        Ok(os) => {
+                            // 探测出的系统家族记进库:后续同步不再多花一轮 ssh 试错
+                            let _ = store.set_remote_host_os(name, os);
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
                 } else {
                     Some("invalid host name".to_string())
                 };
@@ -464,15 +640,30 @@ pub fn sync_hosts(store: &Store, names: &[String]) {
     });
 }
 
-/// 单 host 的一次同步:探测 → 缺席清理 → rsync。探测失败即整体失败,缓存
-/// 一字不动(不能把"连不上"当成"远端空了"去清缓存)。探测到 rsync 之间隔着
-/// 一次握手,远端 agent 恰好在这个空档退出会把 `-wal` 之类删掉,rsync 对
-/// 命令行源 link_stat 失败报 23 且整轮跳过 --delete——只含 ENOENT 的 23
-/// 重探一轮再镜像(第二轮拿到的源集合已经是消失后的),第二轮结果照实报。
-fn sync_host(host: &str, dest: &Path) -> Result<(), String> {
+/// 单 host 的一次同步:探测 → 缺席清理 → 镜像(POSIX 走 rsync,Windows 走
+/// tar 流)。探测失败即整体失败,缓存一字不动(不能把"连不上"当成"远端空了"
+/// 去清缓存)。返回本次使用的系统家族,由调用方写回 `remote_hosts.os`。
+///
+/// POSIX 分支:探测到 rsync 之间隔着一次握手,远端 agent 恰好在这个空档
+/// 退出会把 `-wal` 之类删掉,rsync 对命令行源 link_stat 失败报 23 且整轮
+/// 跳过 --delete——只含 ENOENT 的 23 重探一轮再镜像(第二轮拿到的源集合
+/// 已经是消失后的),第二轮结果照实报。
+fn sync_host(host: &str, dest: &Path, os: Option<RemoteOs>) -> Result<RemoteOs, String> {
     if let Err(e) = std::fs::create_dir_all(dest) {
         return Err(format!("cannot create cache dir {}: {e}", dest.display()));
     }
+    let os = match os {
+        Some(os) => os,
+        None => detect_remote_os(host)?,
+    };
+    match os {
+        RemoteOs::Posix => sync_host_posix(host, dest)?,
+        RemoteOs::Windows => sync_host_windows(host, dest)?,
+    }
+    Ok(os)
+}
+
+fn sync_host_posix(host: &str, dest: &Path) -> Result<(), String> {
     let mut retried = false;
     loop {
         let present = probe_remote(host)?;
@@ -491,6 +682,122 @@ fn sync_host(host: &str, dest: &Path) -> Result<(), String> {
             Err(RsyncError::SourcesVanished(_)) if !retried => retried = true,
             Err(RsyncError::SourcesVanished(msg) | RsyncError::Other(msg)) => return Err(msg),
         }
+    }
+}
+
+/// Windows 分支:PowerShell 探测 → 缺席清理 → `tar -cf -` 流式快照。
+/// 快照是整树传输(不是增量),换来的是不依赖远端装任何东西(Windows 10
+/// 1803+ 自带 tar.exe),且远端只读。
+fn sync_host_windows(host: &str, dest: &Path) -> Result<(), String> {
+    let probe = probe_windows_remote(host)?;
+    for path in all_sync_paths() {
+        if !probe.present.contains(&path) {
+            remove_cached(&dest.join(path))?;
+        }
+    }
+    if probe.present.is_empty() {
+        return Ok(());
+    }
+    pull_windows_snapshot(host, dest, &probe.home, &probe.present)
+}
+
+fn probe_windows_remote(host: &str) -> Result<WindowsProbe, String> {
+    let output = run_tool("ssh", "OpenSSH", &windows_probe_args(host), None)?;
+    classify("ssh", &output, &[])?;
+    parse_windows_probe(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 把 Windows 远端的白名单源拉成一份 tar 快照,解到缓存里的暂存目录,
+/// 成功后逐项替换旧缓存。等价于 rsync 的 `--delete`:远端删掉的文件不会
+/// 留在缓存里;中途任何一步失败,旧缓存一字不动。
+fn pull_windows_snapshot(
+    host: &str,
+    dest: &Path,
+    home: &str,
+    present: &[&'static str],
+) -> Result<(), String> {
+    let staging = dest.join(".wake-incoming");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("cannot create staging dir {}: {e}", staging.display()))?;
+    if let Err(e) = pull_tar_stream(host, home, present, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    for path in present {
+        let staged = staging.join(path);
+        if std::fs::symlink_metadata(&staged).is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("remote tar stream is missing {path}"));
+        }
+        let target = dest.join(path);
+        remove_cached(&target)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create cache dir {}: {e}", parent.display()))?;
+        }
+        std::fs::rename(&staged, &target)
+            .map_err(|e| format!("cannot move synced {} into place: {e}", target.display()))?;
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+/// 起 `ssh … tar -cf -` 与本地 `tar -xf -`,把远端 tar 流直接解进 `staging`。
+/// 两条 stderr 各自在后台线程里收,避免任一边写满管道互相卡死。
+fn pull_tar_stream(host: &str, home: &str, present: &[&str], staging: &Path) -> Result<(), String> {
+    let mut ssh = std::process::Command::new("ssh")
+        .args(windows_tar_args(host, home, present))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error("ssh", "OpenSSH", &e))?;
+    let ssh_stdout = ssh.stdout.take().expect("ssh stdout is piped");
+    let ssh_stderr = drain_pipe(ssh.stderr.take().expect("ssh stderr is piped"));
+    let mut tar = std::process::Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(staging)
+        .stdin(std::process::Stdio::from(ssh_stdout))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error("tar", "tar", &e))?;
+    let tar_stderr = drain_pipe(tar.stderr.take().expect("tar stderr is piped"));
+    let tar_status = tar.wait().map_err(|e| format!("failed to run tar: {e}"))?;
+    let ssh_status = ssh.wait().map_err(|e| format!("failed to run ssh: {e}"))?;
+    let tar_err = tar_stderr.join().unwrap_or_default();
+    let ssh_err = ssh_stderr.join().unwrap_or_default();
+    // 远端 tar 出错时 ssh 非零退出、stderr 带远端原话,比本地 tar 报的
+    // "Unrecognized archive format" 有用;本地 tar 自己出错(磁盘满等)且
+    // 远端正常时,报 tar 的错误
+    if !ssh_status.success() && !ssh_err.is_empty() {
+        return Err(status_error("ssh", ssh_status.code(), &ssh_err));
+    }
+    if !tar_status.success() {
+        return Err(status_error("tar", tar_status.code(), &tar_err));
+    }
+    if !ssh_status.success() {
+        return Err(status_error("ssh", ssh_status.code(), &ssh_err));
+    }
+    Ok(())
+}
+
+/// 后台读空一条管道(ssh / tar 的 stderr)
+fn drain_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        buf
+    })
+}
+
+/// 起子进程失败:不在 PATH 给安装提示,其余给原因(与 run_tool 同一套口径)
+fn spawn_error(bin: &str, install_hint: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!("{bin} not found on PATH — install {install_hint} to sync remote hosts")
+    } else {
+        format!("failed to run {bin}: {e}")
     }
 }
 
@@ -608,11 +915,15 @@ fn classify(bin: &str, output: &std::process::Output, soft_ok: &[i32]) -> Result
 /// `<bin> exited with N: <stderr 末几行>`——ssh/rsync 都把决定性错误留在
 /// 最后,字符封顶防单行巨量输出
 fn exit_error(bin: &str, output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    status_error(bin, output.status.code(), &output.stderr)
+}
+
+fn status_error(bin: &str, code: Option<i32>, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
     let mut lines: Vec<&str> = stderr.trim().lines().rev().take(3).collect();
     lines.reverse();
     let tail: String = lines.join("; ").chars().take(500).collect();
-    match output.status.code() {
+    match code {
         Some(c) => format!("{bin} exited with {c}: {tail}"),
         None => format!("{bin} terminated by signal: {tail}"),
     }
@@ -807,5 +1118,99 @@ mod tests {
         }
         assert!(args.contains(&"--exclude=openclaw-agent.sqlite*".to_string()));
         assert!(args.contains(&"--exclude=workspaces/*/sources".to_string()));
+    }
+
+    #[test]
+    fn windows_probe_args_encode_script_with_every_whitelisted_path() {
+        let args = windows_probe_args("winbox");
+        assert_eq!(
+            args[..3].to_vec(),
+            ["-oBatchMode=yes", "-oConnectTimeout=10", "winbox"]
+        );
+        assert_eq!(
+            args[3..7].to_vec(),
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand"
+            ]
+        );
+        // 编码参数自带双引号(ssh 拼命令串,base64 里的 '=' 在 cmd 下要引起来)
+        let quoted = &args[7];
+        let encoded = quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("encoded command must be quoted");
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let script = String::from_utf16(&units).unwrap();
+        for path in all_sync_paths() {
+            assert!(
+                script.contains(&format!("'{path}'")),
+                "{path} 不在探测脚本里"
+            );
+        }
+        assert!(script.contains("Test-Path -LiteralPath"));
+        assert!(script.contains("Join-Path $env:USERPROFILE"));
+        assert!(script.contains("WAKE_HOME_B64="));
+    }
+
+    #[test]
+    fn parse_windows_probe_reads_home_and_present_paths() {
+        use base64::Engine as _;
+        let home = r"C:\Users\唐伟";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(home);
+        let out = format!(
+            "Welcome\r\nWAKE_HOME_B64={b64}\r\n.grok/sessions\r\n.codex/sessions\r\n\
+             .codex\r\n  .claude/projects  \r\n.claude/projects/evil\r\n"
+        );
+        let probe = parse_windows_probe(&out).unwrap();
+        assert_eq!(probe.home, home);
+        assert_eq!(
+            probe.present,
+            vec![".claude/projects", ".codex/sessions", ".grok/sessions"]
+        );
+        // 缺家目录行:报错,不能把空 home 交给 tar -C
+        assert!(parse_windows_probe("Welcome\n.claude/projects\n").is_err());
+        // base64 解出来不是 UTF-8:同样报错
+        assert!(parse_windows_probe("WAKE_HOME_B64=//8=\n").is_err());
+    }
+
+    #[test]
+    fn windows_tar_args_shape() {
+        let present = [".claude/projects", ".codex/state_5.sqlite"];
+        let args = windows_tar_args("winbox", r"C:\Users\dev", &present);
+        assert_eq!(
+            args[..3].to_vec(),
+            ["-oBatchMode=yes", "-oConnectTimeout=10", "winbox"]
+        );
+        assert_eq!(
+            args[3..8].to_vec(),
+            ["tar", "-cf", "-", "-C", r"C:\Users\dev"]
+        );
+        // 各家声明的 exclude 全部落到 tar 参数(Windows 分支挡凭证同样靠它)
+        for pat in REMOTE_LAYOUTS.iter().flat_map(|l| l.exclude.iter()) {
+            assert!(
+                args.contains(&format!("--exclude={pat}")),
+                "{pat} 未进 tar 参数"
+            );
+        }
+        assert_eq!(
+            args[args.len() - present.len()..].to_vec(),
+            [".claude/projects", ".codex/state_5.sqlite"]
+        );
+        // 带空格的家目录自带双引号:ssh 把参数用空格拼成一条远端命令,
+        // 远端 shell(cmd / PowerShell)按双引号切参数
+        let spaced = windows_tar_args("winbox", r"C:\Users\John Doe", &present);
+        assert!(spaced.contains(&r#""C:\Users\John Doe""#.to_string()));
+        // 无空格的反斜杠路径不加引号
+        assert!(args.contains(&r"C:\Users\dev".to_string()));
     }
 }

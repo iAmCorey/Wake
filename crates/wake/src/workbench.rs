@@ -4004,9 +4004,7 @@ impl Workbench {
                                 .text_size(FONT_CAPTION)
                                 .text_color(theme.muted_foreground)
                                 .child(
-                                    "Needs non-interactive SSH (key in your agent) and rsync on \
-                                     both ends. Connect once from a terminal first to trust the \
-                                     host key. Sessions sync on launch, refresh, and Sync now.",
+                                    t("Needs non-interactive SSH (key in your agent). Linux/macOS hosts sync with rsync on both ends; Windows hosts use PowerShell and the built-in tar.exe (Windows 10 1803+). Connect once from a terminal first to trust the host key. Sessions sync on launch, refresh, and Sync now."),
                                 ),
                         ),
                 )
@@ -6230,8 +6228,19 @@ impl Workbench {
         }
         let meta = detail.meta.clone();
         let adapters = self.adapters.clone();
-        let task =
-            cx.background_spawn(async move { terminal::resume_target(&adapters, &meta, target) });
+        // 远程会话复制出来的 ssh 命令内层按远端系统家族分方言(POSIX sh / Windows
+        // PowerShell);系统家族在同步时探测并缓存在 remote_hosts.os,还没探测过
+        // 的按 POSIX 处理(与旧行为一致)
+        let host_os = if meta.host.is_empty() {
+            wake_core::remote::RemoteOs::Posix
+        } else {
+            self.store
+                .remote_host_os(&meta.host)
+                .unwrap_or(wake_core::remote::RemoteOs::Posix)
+        };
+        let task = cx.background_spawn(async move {
+            terminal::resume_target(&adapters, &meta, target, host_os)
+        });
         Self::notify_when_done(window, cx, task, move |outcome| {
             if outcome.ok {
                 Notification::success(match target {

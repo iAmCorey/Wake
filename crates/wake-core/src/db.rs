@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS remote_hosts (
   enabled         INTEGER DEFAULT 1,
   added_at        INTEGER,
   last_sync_at    INTEGER,
-  last_sync_error TEXT
+  last_sync_error TEXT,
+  os              TEXT NOT NULL DEFAULT ''
 );
 
 -- 标题的全文索引。独立一张表而不挂在 messages 上:标题不是转录消息、没有 seq
@@ -469,6 +470,14 @@ fn open_conn(path: &Path) -> Result<Connection> {
             params![CJK_FORMAT],
         )?;
         tx.commit()?;
+    }
+    // 远程 host 的系统家族(2026-12-29 Windows 远端支持):第一次同步探测后
+    // 写回 'posix' / 'windows',后续同步与恢复命令都按它分流;空串 = 还没探测过
+    if !table_has_column(&conn, "remote_hosts", "os")? {
+        conn.execute(
+            "ALTER TABLE remote_hosts ADD COLUMN os TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
     // host 迁移(2026-09-01 远程会话加列;空串 = 本地)。老库首扫时既有行
     // 全部落 '',与远程装饰器生产的非空 host 天然分域,无需回填
@@ -2118,6 +2127,31 @@ impl Store {
         conn.execute(
             "UPDATE remote_hosts SET enabled = ?2 WHERE name = ?1",
             params![name, enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    /// 已探测出的远端系统家族;None = 还没探测过(新加的 host 或老库)
+    pub fn remote_host_os(&self, name: &str) -> Option<crate::remote::RemoteOs> {
+        let conn = self.read.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT os FROM remote_hosts WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| crate::remote::RemoteOs::parse(&s))
+    }
+
+    /// 记下探测出的系统家族(第一次成功同步时写)
+    pub fn set_remote_host_os(&self, name: &str, os: crate::remote::RemoteOs) -> Result<()> {
+        let conn = self.write.lock().unwrap();
+        conn.execute(
+            "UPDATE remote_hosts SET os = ?2 WHERE name = ?1",
+            params![name, os.as_str()],
         )?;
         Ok(())
     }
