@@ -86,6 +86,30 @@ impl PiRender {
                 }
                 append_images_to_message_end(message, parsed.images);
             }
+            // 用户用 `!` 跑的命令:同 OpenCode 的 shell,单独一条只有工具调用的消息。
+            // 命令或输出读不出来就当不认识,别让 Clean Up 以为读全了
+            Some("bashExecution") => {
+                let (Some(command), Some(output)) = (
+                    msg.get("command").and_then(Value::as_str),
+                    msg.get("output").and_then(Value::as_str),
+                ) else {
+                    return false;
+                };
+                let failed = msg.get("cancelled").and_then(Value::as_bool) == Some(true)
+                    || msg
+                        .get("exitCode")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0);
+                let mut message = text_msg(Role::Assistant, "", ts);
+                message.tool_calls.push(tool_call_view(
+                    String::new(),
+                    "bash",
+                    &serde_json::json!({ "command": command }),
+                    (!output.is_empty()).then(|| output.to_string()),
+                    failed,
+                ));
+                self.messages.push(message);
+            }
             _ => return false,
         }
         true

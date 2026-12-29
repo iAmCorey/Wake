@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix: Clean Up no longer refuses Pi sessions written by Pi 0.86 or later, or sessions that were compacted, named or used by an extension
+- Fix: Pi sessions show the name given with `/name`, mark where a session was compacted or a branch was summarized, and show the commands you ran with `!`
+
 ## [0.11.8] — 2026-12-28
 
 - Fix: Claude Code sessions started from a project all showed as "Local session (from a project)". They now use the title Claude gave them, or the first thing you said, and your messages no longer show the markup around them
